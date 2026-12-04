@@ -524,7 +524,7 @@ export function SettingsView({
         <section className="space-y-4 rounded-xl border border-border-subtle bg-surface p-5">
           <div className="flex items-center justify-between">
             <h3 className="font-display text-sm font-semibold text-ink">Runtime Environment</h3>
-            <span className="font-mono text-xs text-ink-faint">v2.0.7</span>
+            <span className="font-mono text-xs text-ink-faint">v2.0.8</span>
           </div>
 
           <div className="divide-y divide-border-subtle border-y border-border-subtle">

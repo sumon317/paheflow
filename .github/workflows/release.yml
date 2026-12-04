@@ -1,4 +1,4 @@
-name: Build & Publish Release APK
+name: Build & Publish Android APK (Tauri v2)
 
 on:
   push:
@@ -7,108 +7,142 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v2.0.7)'
+        description: 'Optional GitHub Release tag to attach the APK to (blank = artifact-only test build)'
         required: false
-        default: 'v2.0.7'
+        default: ''
 
 jobs:
   build-release-apk:
-    name: Build & Release Android APK
+    name: Build & Release Signed Android APK
     runs-on: ubuntu-latest
     permissions:
       contents: write
 
     steps:
-      - name: Checkout Code
+      - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
       - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
-          distribution: 'temurin'
+          distribution: temurin
           java-version: '17'
 
-      - name: Locate Android NDK
-        run: |
-          if [ -d "$ANDROID_SDK_ROOT/ndk" ]; then
-            NDK_PATH=$(find "$ANDROID_SDK_ROOT/ndk" -maxdepth 1 -mindepth 1 | sort -V | tail -n 1)
-          fi
-          if [ -z "$NDK_PATH" ]; then
-            echo "y" | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --install "ndk;26.3.11579264"
-            NDK_PATH="$ANDROID_SDK_ROOT/ndk/26.3.11579264"
-          fi
-          echo "Using Android NDK at: $NDK_PATH"
-          echo "ANDROID_NDK_HOME=$NDK_PATH" >> $GITHUB_ENV
-          echo "NDK_HOME=$NDK_PATH" >> $GITHUB_ENV
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
 
-      - name: Install Rust Toolchain
+      - name: Set up Rust with Android targets
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android, armv7-linux-androideabi, x86_64-linux-android
+          targets: aarch64-linux-android, armv7-linux-androideabi, i686-linux-android, x86_64-linux-android
 
-      - name: Cache Cargo & NDK Build Tools
-        uses: actions/cache@v4
+      - name: Cache Cargo dependencies
+        uses: swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-cargo-ndk-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-ndk-
+          workspaces: './src-tauri -> target'
 
-      - name: Install cargo-ndk
+      - name: Install Android SDK packages
         run: |
-          which cargo-ndk || cargo install cargo-ndk
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platform-tools" "platforms;android-35" "build-tools;35.0.0" \
+            "ndk;26.3.11579264" > /dev/null
+          echo "ANDROID_HOME=$ANDROID_HOME" >> $GITHUB_ENV
+          echo "NDK_HOME=$ANDROID_HOME/ndk/26.3.11579264" >> $GITHUB_ENV
 
-      - name: Build Rust Android JNI Libraries
+      - name: Install Tauri Linux build dependencies
         run: |
-          RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384 --remap-path-prefix=${{ github.workspace }}=/workspace" cargo ndk \
-            -t arm64-v8a -t armeabi-v7a -t x86_64 \
-            -o android/app/src/main/jniLibs \
-            build --release
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file \
+            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
 
-      - name: Setup Keystore & Signing Properties
+      - name: Install web dependencies and build frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Initialize Tauri Android project
+        run: npx --yes @tauri-apps/cli android init --ci --skip-targets-install
+
+      - name: Prepare Android signing keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ] || [ -z "$STORE_PASS" ] || [ -z "$ALIAS" ] || [ -z "$KEY_PASS" ]; then
+            echo "Android signing secrets are missing" >&2
+            exit 1
+          fi
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/paheflow-release.jks"
+
+      - name: Build Android APK with Tauri CLI
+        run: npx --yes @tauri-apps/cli android build --apk --ci
+
+      - name: Align, sign and verify APK
         env:
           STORE_PASS: ${{ secrets.RELEASE_STORE_PASSWORD }}
           ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
           KEY_PASS: ${{ secrets.RELEASE_KEY_PASSWORD }}
         run: |
-          echo "${{ secrets.RELEASE_KEYSTORE_BASE64 }}" | base64 -d > android/app/paheflow-release.keystore
-          printf "storeFile=paheflow-release.keystore\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n" \
-            "$STORE_PASS" "$ALIAS" "$KEY_PASS" > android/app/keystore.properties
+          set -euo pipefail
+          mkdir -p release-assets
+          BUILD_TOOLS=$(dirname "$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -name zipalign | sort -V | tail -n 1)")
+          UNSIGNED=$(find src-tauri/gen/android/app/build/outputs/apk/release -type f -name '*-unsigned.apk' | head -n 1)
+          if [ -z "$UNSIGNED" ]; then
+            UNSIGNED=$(find src-tauri/gen/android/app/build/outputs/apk/release -type f -name '*.apk' | head -n 1)
+          fi
+          echo "Unsigned APK: $UNSIGNED"
+          "$BUILD_TOOLS/zipalign" -p -f 4 "$UNSIGNED" "$RUNNER_TEMP/aligned.apk"
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks "$RUNNER_TEMP/paheflow-release.jks" \
+            --ks-key-alias "$ALIAS" \
+            --ks-pass "pass:$STORE_PASS" \
+            --key-pass "pass:$KEY_PASS" \
+            --out release-assets/paheflow.apk \
+            "$RUNNER_TEMP/aligned.apk"
+          "$BUILD_TOOLS/apksigner" verify --print-certs release-assets/paheflow.apk
 
-      - name: Assemble Release APK
-        working-directory: android
-        run: |
-          chmod +x gradlew
-          ./gradlew assembleRelease
-
-      - name: Package Release Assets
-        id: package_assets
+      - name: Package release assets
+        id: package
         run: |
           TAG="${{ github.event.inputs.tag }}"
-          if [ -z "$TAG" ]; then
+          if [ -z "$TAG" ] && [[ "${{ github.ref }}" == refs/tags/* ]]; then
             TAG="${{ github.ref_name }}"
           fi
-          APK_NAME="paheflow-${TAG}.apk"
-          cp android/app/build/outputs/apk/release/app-release.apk "${APK_NAME}"
-          sha256sum "${APK_NAME}" > "${APK_NAME}.sha256"
-          echo "tag=${TAG}" >> $GITHUB_OUTPUT
-          echo "apk_name=${APK_NAME}" >> $GITHUB_OUTPUT
+          APK_NAME="paheflow${TAG:+-${TAG}}.apk"
+          if [ -n "$TAG" ]; then
+            mv release-assets/paheflow.apk "release-assets/$APK_NAME"
+            (cd release-assets && sha256sum "$APK_NAME" > "$APK_NAME.sha256")
+          else
+            APK_NAME="paheflow-test.apk"
+            mv release-assets/paheflow.apk "release-assets/$APK_NAME"
+            (cd release-assets && sha256sum "$APK_NAME" > "$APK_NAME.sha256")
+          fi
+          echo "tag=$TAG" >> $GITHUB_OUTPUT
+          echo "apk_name=$APK_NAME" >> $GITHUB_OUTPUT
+          ls -lh release-assets
 
-      - name: Upload APK Assets to GitHub Release
+      - name: Upload APK workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: paheflow-android-apk
+          path: release-assets/*
+
+      - name: Upload signed APK to GitHub Release
+        if: steps.package.outputs.tag != ''
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="${{ steps.package_assets.outputs.tag }}"
-          APK_NAME="${{ steps.package_assets.outputs.apk_name }}"
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" "${APK_NAME}" "${APK_NAME}.sha256" --clobber
+          TAG="${{ steps.package.outputs.tag }}"
+          APK_NAME="${{ steps.package.outputs.apk_name }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "release-assets/$APK_NAME" "release-assets/$APK_NAME.sha256" --clobber
           else
-            gh release create "${TAG}" "${APK_NAME}" "${APK_NAME}.sha256" --title "${TAG}" --generate-notes
+            gh release create "$TAG" "release-assets/$APK_NAME" "release-assets/$APK_NAME.sha256" \
+              --title "$TAG" --generate-notes --prerelease
           fi
