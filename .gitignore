@@ -36,3 +36,10 @@ android/**/build/
 android/app/src/main/jniLibs/
 *.apk
 *.apk.sha256
+
+# Node / Vite / Desktop build outputs
+node_modules/
+dist/
+downloads/
+release-assets/
+
