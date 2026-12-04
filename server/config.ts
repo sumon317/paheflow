@@ -7,7 +7,11 @@ export const MIN_FRAGMENTS = 1;
 export const MAX_FRAGMENTS = 64;
 export const APP_VERSION = '2.0.7';
 export const DEFAULT_UA =
-  'Mozilla/5.0 (X11; Linux x86_64; rv:158.0) Gecko/20100101 Firefox/158.0';
+  process.platform === 'win32'
+    ? 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:158.0) Gecko/20100101 Firefox/158.0'
+    : process.platform === 'darwin'
+      ? 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:158.0) Gecko/20100101 Firefox/158.0'
+      : 'Mozilla/5.0 (X11; Linux x86_64; rv:158.0) Gecko/20100101 Firefox/158.0';
 
 export interface AppConfig {
   cf: string;

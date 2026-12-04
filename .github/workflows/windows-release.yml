@@ -1,0 +1,40 @@
+name: Build Windows Installers (.exe & .msi)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install web dependencies
+        run: npm ci
+
+      - name: Build web frontend & verify types
+        run: npm run build
+
+      - name: Install desktop packager dependencies
+        run: npm --prefix desktop install
+
+      - name: Build Windows .exe (NSIS + Portable) and .msi installers
+        run: npm --prefix desktop run dist:win
+
+      - name: Upload Windows installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: paheflow-windows-installers
+          path: |
+            dist/installers/*.exe
+            dist/installers/*.msi

@@ -21,6 +21,14 @@ interface AndroidBridgeLike {
   openCloudflareSolver?: () => void;
 }
 
+interface DesktopBridgeLike {
+  platform?: string;
+  openVerificationWindow?: () => Promise<{ opened?: boolean }>;
+  pickFolder?: (currentPath?: string) => Promise<{ cancelled?: boolean; path?: string }>;
+  openPath?: (targetPath: string) => Promise<{ ok?: boolean }>;
+  closeApp?: () => Promise<void>;
+}
+
 interface CloudflareModalProps {
   open: boolean;
   config: PublicConfig;
@@ -82,9 +90,13 @@ export function CloudflareModal({
 
   const getAndroidBridge = () =>
     (window as unknown as { AndroidBridge?: AndroidBridgeLike }).AndroidBridge;
+  const getDesktopBridge = () =>
+    (window as unknown as { DesktopBridge?: DesktopBridgeLike }).DesktopBridge;
   const hasAndroidInAppSolver =
     typeof getAndroidBridge()?.openGeckoViewSolver === 'function' ||
     typeof getAndroidBridge()?.openCloudflareSolver === 'function';
+  const hasDesktopInAppSolver =
+    typeof getDesktopBridge()?.openVerificationWindow === 'function';
 
   const stopPolling = useCallback(() => {
     if (pollTimerRef.current !== null) {
@@ -157,6 +169,25 @@ export function CloudflareModal({
       toast.info(msg);
     } finally {
       setDetecting(false);
+    }
+  };
+
+  const handleOpenDesktopWindow = async () => {
+    const desktopBridge = getDesktopBridge();
+    if (!desktopBridge || typeof desktopBridge.openVerificationWindow !== 'function') return;
+    stopPolling();
+    setPhase('solving');
+    setLaunchedExternally(true);
+    setStatusMessage(
+      'Opened built-in verification window inside PaheFlow. Complete the human check to auto-detect cf_clearance (if blocked by Chromium check, use Solve in Firefox instead).',
+    );
+    try {
+      await desktopBridge.openVerificationWindow();
+    } catch (err) {
+      setPhase('error');
+      setStatusMessage(
+        err instanceof Error ? err.message : 'Could not open built-in verification window.',
+      );
     }
   };
 
@@ -312,7 +343,11 @@ export function CloudflareModal({
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="space-y-0.5">
                   <h3 className="text-sm font-semibold text-ink">
-                    {hasAndroidInAppSolver ? 'In-App Firefox Verification' : 'Firefox Verification'}
+                    {hasAndroidInAppSolver
+                      ? 'In-App Firefox Verification'
+                      : hasDesktopInAppSolver
+                        ? 'In-App & Firefox Verification'
+                        : 'Firefox Verification'}
                   </h3>
                   <p className="text-xs text-ink-muted">
                     {hasAndroidInAppSolver ? (
@@ -321,6 +356,13 @@ export function CloudflareModal({
                         engine without leaving the app. Complete the human check and{' '}
                         <code className="font-mono text-ink">cf_clearance</code> is captured
                         automatically.
+                      </>
+                    ) : hasDesktopInAppSolver ? (
+                      <>
+                        Open the built-in verification window inside PaheFlow or verify in Firefox —
+                        PaheFlow automatically captures{' '}
+                        <code className="font-mono text-ink">cf_clearance</code> once you finish
+                        the human check.
                       </>
                     ) : (
                       <>
@@ -334,11 +376,27 @@ export function CloudflareModal({
               </div>
 
               <div className="mt-3.5 flex flex-wrap items-center gap-2.5">
+                {hasDesktopInAppSolver && (
+                  <button
+                    type="button"
+                    disabled={phase === 'verifying' || detecting}
+                    onClick={() => void handleOpenDesktopWindow()}
+                    className="inline-flex items-center gap-2 rounded-lg bg-accent px-4 py-2 text-xs font-semibold text-on-accent transition-colors hover:bg-accent-hover disabled:opacity-60"
+                  >
+                    <ShieldCheck className="h-3.5 w-3.5" />
+                    In-App Verification Window
+                  </button>
+                )}
+
                 <button
                   type="button"
                   disabled={phase === 'solving' || phase === 'verifying' || detecting}
                   onClick={() => void handleSolveCloudflare()}
-                  className="inline-flex items-center gap-2 rounded-lg bg-accent px-4 py-2 text-xs font-semibold text-on-accent transition-colors hover:bg-accent-hover disabled:opacity-60"
+                  className={
+                    hasDesktopInAppSolver
+                      ? 'inline-flex items-center gap-2 rounded-lg border border-border-strong bg-surface px-3.5 py-2 text-xs font-semibold text-ink transition-colors hover:border-accent disabled:opacity-60'
+                      : 'inline-flex items-center gap-2 rounded-lg bg-accent px-4 py-2 text-xs font-semibold text-on-accent transition-colors hover:bg-accent-hover disabled:opacity-60'
+                  }
                 >
                   {phase === 'solving' || phase === 'verifying' ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -349,7 +407,9 @@ export function CloudflareModal({
                     ? 'Waiting for Verification…'
                     : phase === 'verifying'
                       ? 'Verifying…'
-                      : 'Solve Cloudflare'}
+                      : hasDesktopInAppSolver
+                        ? 'Solve in Firefox'
+                        : 'Solve Cloudflare'}
                 </button>
 
                 <button
