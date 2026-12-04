@@ -24,6 +24,7 @@ export interface PublicConfig {
   ua: string;
   concurrentFragments: number;
   concurrent_fragments: number;
+  concurrentEpisodes: number;
   downloadDir: string;
   defaultDownloadDir: string;
   cfConfigured: boolean;
@@ -138,6 +139,7 @@ export function publicConfig(cfg: AppConfig): PublicConfig {
     ua: cfg.ua || DEFAULT_UA,
     concurrentFragments: frags,
     concurrent_fragments: frags,
+    concurrentEpisodes: 1,
     downloadDir,
     defaultDownloadDir: def,
     cfConfigured: cfTrimmed.length > 0,
