@@ -349,7 +349,7 @@ impl HttpClient {
                             }
                             if !is_cloudflare_error(&err) && !err.contains("403") {
                                 if lower.contains("timed out") || lower.contains("network error") {
-                                    last_err = err;
+                                    last_err = err.clone();
                                     if attempt < 3 {
                                         tokio::time::sleep(Duration::from_millis(
                                             600 * attempt as u64,
@@ -360,7 +360,7 @@ impl HttpClient {
                                 }
                                 prefer_flag.store(false, Ordering::Relaxed);
                             }
-                            return Err(err);
+                            return Err(last_err);
                         }
                     }
                 }
