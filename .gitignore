@@ -8,6 +8,7 @@ keystore.properties
 
 # Generated data
 cache/
+queue.json
 .uv/
 .venv/
 venv/
@@ -19,6 +20,7 @@ __pycache__/
 .mimosa/
 .idea/
 .vscode/
+android/local.properties
 
 # Editor and OS noise
 .DS_Store
