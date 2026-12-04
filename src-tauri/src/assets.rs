@@ -10,6 +10,8 @@ pub const ICON_SVG_RAW: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/icon.s
 pub const ICON_SVG_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/icon.svg.gz"));
 pub const ANIME_LIST_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/anime.list.gz"));
 
+include!(concat!(env!("OUT_DIR"), "/dist_assets.rs"));
+
 pub struct EmbeddedAsset {
     pub content_type: &'static str,
     pub raw: &'static [u8],

@@ -224,7 +224,12 @@ async fn serve_index(headers: HeaderMap, State(state): State<Arc<AppState>>) -> 
     let res_root = resource_dir();
     let html = fs::read_to_string(res_root.join("dist").join("client").join("index.html"))
         .or_else(|_| fs::read_to_string(res_root.join("static").join("index.html")))
-        .unwrap_or_else(|_| {
+        .ok()
+        .or_else(|| {
+            crate::assets::lookup_dist_asset("index.html")
+                .and_then(|b| std::str::from_utf8(b).ok().map(str::to_string))
+        })
+        .unwrap_or_else(|| {
             "<!DOCTYPE html><html><head><meta name=\"app-token\" content=\"__APP_TOKEN__\"></head><body><h1>PaheFlow frontend not built. Run npm run build.</h1></body></html>".to_string()
         });
     let replaced = html.replace("__APP_TOKEN__", &state.token);
@@ -249,34 +254,50 @@ async fn serve_client_asset(
     headers: HeaderMap,
     axum::extract::Path(path): axum::extract::Path<String>,
 ) -> impl IntoResponse {
+    let clean_rel = path.trim_start_matches(['/', '\\']);
+    if clean_rel.is_empty() || clean_rel.contains("..") {
+        return Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .body(Body::from("Asset not found"))
+            .unwrap();
+    }
+
     let assets_root = resource_dir().join("dist").join("client").join("assets");
-    let Some(file_path) = resolve_static_in(&assets_root, &path) else {
+    let loaded = if let Some(file_path) = resolve_static_in(&assets_root, clean_rel) {
+        let mime = mime_guess::from_path(&file_path).first_or_octet_stream();
+        fs::read(&file_path)
+            .ok()
+            .map(|bytes| (mime.to_string(), bytes))
+    } else {
+        None
+    }
+    .or_else(|| {
+        let key = format!("assets/{}", clean_rel.replace('\\', "/"));
+        crate::assets::lookup_dist_asset(&key).map(|bytes| {
+            let mime = mime_guess::from_path(&key).first_or_octet_stream();
+            (mime.to_string(), bytes.to_vec())
+        })
+    });
+
+    let Some((mime, bytes)) = loaded else {
         return Response::builder()
             .status(StatusCode::NOT_FOUND)
             .body(Body::from("Asset not found"))
             .unwrap();
     };
-    let mime = mime_guess::from_path(&file_path).first_or_octet_stream();
-    match fs::read(&file_path) {
-        Ok(bytes) => {
-            let mut builder = Response::builder()
-                .header(header::CONTENT_TYPE, mime.as_ref())
-                .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
-                .header(header::VARY, "Accept-Encoding")
-                .header("X-Content-Type-Options", "nosniff");
-            if accepts_gzip(&headers) && should_gzip_mime(mime.as_ref()) {
-                if let Some(gz) = crate::assets::gzip_dynamic(&bytes) {
-                    builder = builder.header(header::CONTENT_ENCODING, "gzip");
-                    return builder.body(Body::from(gz)).unwrap();
-                }
-            }
-            builder.body(Body::from(bytes)).unwrap()
+
+    let mut builder = Response::builder()
+        .header(header::CONTENT_TYPE, mime.as_str())
+        .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+        .header(header::VARY, "Accept-Encoding")
+        .header("X-Content-Type-Options", "nosniff");
+    if accepts_gzip(&headers) && should_gzip_mime(mime.as_str()) {
+        if let Some(gz) = crate::assets::gzip_dynamic(&bytes) {
+            builder = builder.header(header::CONTENT_ENCODING, "gzip");
+            return builder.body(Body::from(gz)).unwrap();
         }
-        Err(_) => Response::builder()
-            .status(StatusCode::INTERNAL_SERVER_ERROR)
-            .body(Body::from("Error reading asset"))
-            .unwrap(),
     }
+    builder.body(Body::from(bytes)).unwrap()
 }
 
 /// Resolve a request path below `static/`, rejecting traversal and symlink

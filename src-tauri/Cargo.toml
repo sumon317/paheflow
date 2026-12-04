@@ -10,6 +10,7 @@ default-run = "paheflow"
 [lib]
 name = "paheflow_core"
 path = "src/lib.rs"
+crate-type = ["staticlib", "cdylib", "rlib"]
 
 [[bin]]
 name = "paheflow"
@@ -25,7 +26,6 @@ flate2 = "1"
 
 [dependencies]
 tauri = { version = "2", features = ["unstable"] }
-rfd = "0.15"
 tokio = { version = "1", features = ["full"] }
 axum = { version = "0.7", features = ["tokio"] }
 tower-http = { version = "0.6", features = ["cors"] }
@@ -45,6 +45,9 @@ base64 = "0.22"
 mime_guess = "2"
 urlencoding = "2"
 url = "2"
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+rfd = "0.15"
 
 [profile.release]
 panic = "abort"
