@@ -1,0 +1,54 @@
+[package]
+name = "paheflow-desktop"
+version = "2.0.7"
+description = "Fast, lightweight native AnimePahe stream extractor, catalog browser, and concurrent downloader."
+authors = ["PaheFlow Contributors"]
+license = "GPL-3.0-or-later"
+edition = "2021"
+default-run = "paheflow"
+
+[lib]
+name = "paheflow_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "paheflow"
+path = "src/main.rs"
+
+[[bin]]
+name = "paheflow_server"
+path = "src/bin/paheflow_server.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+flate2 = "1"
+
+[dependencies]
+tauri = { version = "2", features = ["unstable"] }
+rfd = "0.15"
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.7", features = ["tokio"] }
+tower-http = { version = "0.6", features = ["cors"] }
+flate2 = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "http2", "gzip"] }
+aes = "0.8"
+cbc = { version = "0.1", features = ["block-padding"] }
+regex = "1"
+futures-util = "0.3"
+fastrand = "2"
+chrono = "0.4"
+async-stream = "0.3"
+which = "7"
+base64 = "0.22"
+mime_guess = "2"
+urlencoding = "2"
+url = "2"
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = "thin"
+opt-level = 3
+strip = true

@@ -9,11 +9,11 @@
     "build": "vite build && tsc --noEmit",
     "start": "NODE_ENV=production node server.ts",
     "lint": "tsc --noEmit",
-    "desktop:install": "npm --prefix desktop install",
-    "desktop:start": "npm --prefix desktop start",
-    "dist:win": "npm run build && npm --prefix desktop run dist:win",
-    "dist:win-exe": "npm run build && npm --prefix desktop run dist:win-exe",
-    "dist:win-msi": "npm run build && npm --prefix desktop run dist:win-msi"
+    "test:parity": "node --test tests/api-parity.test.mjs",
+    "tauri:dev": "npm run build && npx @tauri-apps/cli dev",
+    "dist:win": "npx @tauri-apps/cli build --bundles nsis,msi",
+    "dist:win-exe": "npx @tauri-apps/cli build --bundles nsis",
+    "dist:win-msi": "npx @tauri-apps/cli build --bundles msi"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.5",
