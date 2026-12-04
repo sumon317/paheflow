@@ -165,6 +165,7 @@ pub fn save_queue_file(path: &Path, file: &QueueFile) -> Result<(), String> {
     std::fs::write(&tmp, &json).map_err(|e| e.to_string())?;
     let mut last_err = None;
     for attempt in 0..4 {
+        let _ = attempt;
         match std::fs::rename(&tmp, path) {
             Ok(()) => {
                 last_err = None;
@@ -1397,10 +1398,11 @@ impl Runner {
                 }
             }
             drop(q);
-            self.queue_hold.store(false, Ordering::Relaxed);
             self.queue_failures.store(0, Ordering::Relaxed);
             self.queue_persist().await;
-            self.pump_notify.notify_one();
+            if !self.queue_hold.load(Ordering::Relaxed) {
+                self.pump_notify.notify_one();
+            }
             let message = format!(
                 "'{}' already queued — options updated (position {}).",
                 resolved_title,
@@ -1429,10 +1431,11 @@ impl Runner {
             expanded_from_releases: false,
         });
         drop(q);
-        self.queue_hold.store(false, Ordering::Relaxed);
         self.queue_failures.store(0, Ordering::Relaxed);
         self.queue_persist().await;
-        self.pump_notify.notify_one();
+        if !self.queue_hold.load(Ordering::Relaxed) {
+            self.pump_notify.notify_one();
+        }
         let message = format!("'{}' queued (position {}).", resolved_title, position);
         self.add_log("info", &message).await;
         Ok((message, false))
