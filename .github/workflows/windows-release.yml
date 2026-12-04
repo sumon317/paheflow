@@ -38,9 +38,11 @@ jobs:
 
       - name: Install web build dependencies & compile React frontend
         run: |
-          # npm ci on Windows misses platform-specific rolldown optional bindings
-          # when the lockfile was generated on Linux; npm install resolves them.
-          npm install
+          # The Linux-generated lockfile omits Windows rolldown optional binaries.
+          # Resolve dependencies fresh for this platform instead of reusing it.
+          Remove-Item -Recurse -Force node_modules -ErrorAction SilentlyContinue
+          Remove-Item -Force package-lock.json -ErrorAction SilentlyContinue
+          npm install --no-package-lock
           npm run build
 
       - name: Build pure-Rust Tauri v2 Windows .exe (NSIS) and .msi (WiX) installers
