@@ -821,6 +821,12 @@ export default function App() {
                     onShutdown={async () => {
                       const res = await apiPost<{ message?: string }>('/api/shutdown', {});
                       toast.info(res.message || 'Active downloads stopped');
+                      const desktopBridge = (
+                        window as unknown as { DesktopBridge?: { closeApp?: () => Promise<void> } }
+                      ).DesktopBridge;
+                      if (desktopBridge && typeof desktopBridge.closeApp === 'function') {
+                        await desktopBridge.closeApp();
+                      }
                     }}
                   />
                 )}

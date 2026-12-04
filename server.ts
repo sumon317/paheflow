@@ -36,9 +36,9 @@ import { Runner, type JobState, type LogEntry } from './server/runner.ts';
 import { StreamError, StreamManager, type StreamResolveRequest } from './server/stream.ts';
 
 const PORT = Number(process.env.PORT || process.env.ANIMEPAHE_GUI_PORT || 3000);
-const HOST = '0.0.0.0';
+const HOST = process.env.ANIMEPAHE_GUI_HOST || '0.0.0.0';
 
-const TOKEN = crypto.randomBytes(18).toString('base64url');
+const TOKEN = process.env.ANIMEPAHE_APP_TOKEN?.trim() || crypto.randomBytes(18).toString('base64url');
 const runner = new Runner();
 const streamManager = new StreamManager();
 let lastCredentialSyncAt = 0;

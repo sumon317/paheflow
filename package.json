@@ -8,7 +8,12 @@
     "dev": "tsx server.ts",
     "build": "vite build && tsc --noEmit",
     "start": "NODE_ENV=production node server.ts",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "desktop:install": "npm --prefix desktop install",
+    "desktop:start": "npm --prefix desktop start",
+    "dist:win": "npm run build && npm --prefix desktop run dist:win",
+    "dist:win-exe": "npm run build && npm --prefix desktop run dist:win-exe",
+    "dist:win-msi": "npm run build && npm --prefix desktop run dist:win-msi"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.5",

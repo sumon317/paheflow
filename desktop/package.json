@@ -1,0 +1,85 @@
+{
+  "name": "paheflow-desktop",
+  "productName": "PaheFlow",
+  "version": "2.0.7",
+  "private": true,
+  "description": "Native Windows & Desktop wrapper for PaheFlow with .exe and .msi installer support",
+  "main": "main.cjs",
+  "scripts": {
+    "build:server": "node build-server.mjs",
+    "start": "electron .",
+    "dist:win": "npm run build:server && electron-builder --win nsis msi portable --x64",
+    "dist:win-msi": "npm run build:server && electron-builder --win msi --x64",
+    "dist:win-exe": "npm run build:server && electron-builder --win nsis portable --x64"
+  },
+  "devDependencies": {
+    "electron": "^35.1.5",
+    "electron-builder": "^26.0.12",
+    "esbuild": "^0.25.2"
+  },
+  "build": {
+    "appId": "com.animepahe.paheflow",
+    "productName": "PaheFlow",
+    "directories": {
+      "output": "../dist/installers"
+    },
+    "files": [
+      "main.cjs",
+      "preload.cjs"
+    ],
+    "extraResources": [
+      {
+        "from": "../dist/client",
+        "to": "app-bundle/dist/client"
+      },
+      {
+        "from": "../dist/server",
+        "to": "app-bundle/dist/server"
+      },
+      {
+        "from": "../static",
+        "to": "app-bundle/static"
+      },
+      {
+        "from": "../anime.list",
+        "to": "app-bundle/anime.list"
+      }
+    ],
+    "win": {
+      "icon": "../static/icon.png",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        },
+        {
+          "target": "msi",
+          "arch": ["x64"]
+        },
+        {
+          "target": "portable",
+          "arch": ["x64"]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "PaheFlow",
+      "artifactName": "PaheFlow-Setup-${version}-${arch}.exe"
+    },
+    "msi": {
+      "oneClick": false,
+      "perMachine": false,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "PaheFlow",
+      "artifactName": "PaheFlow-${version}-${arch}.msi"
+    },
+    "portable": {
+      "artifactName": "PaheFlow-Portable-${version}-${arch}.exe"
+    }
+  }
+}

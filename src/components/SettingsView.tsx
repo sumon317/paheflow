@@ -144,6 +144,23 @@ export function SettingsView({
 
   const handlePickFolder = async () => {
     try {
+      const desktopBridge = (
+        window as unknown as {
+          DesktopBridge?: {
+            pickFolder?: (current?: string) => Promise<{ cancelled?: boolean; path?: string }>;
+          };
+        }
+      ).DesktopBridge;
+      if (desktopBridge && typeof desktopBridge.pickFolder === 'function') {
+        const picked = await desktopBridge.pickFolder(downloadDir);
+        if (picked && !picked.cancelled && picked.path) {
+          setDownloadDir(picked.path);
+          await onSaveConfig({ download_dir: picked.path });
+          toast.success('Download folder updated');
+        }
+        return;
+      }
+
       const res = await apiPost<{ ok: boolean; cancelled?: boolean; path?: string }>(
         '/api/pick-folder',
         { current: downloadDir },

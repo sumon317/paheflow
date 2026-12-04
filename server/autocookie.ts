@@ -58,6 +58,7 @@ function listFirefoxProfileCookieFiles(): Array<{ browser: string; file: string 
   if (appData) {
     roots.push(
       { browser: 'Firefox', dir: path.join(appData, 'Mozilla', 'Firefox', 'Profiles') },
+      { browser: 'LibreWolf', dir: path.join(appData, 'librewolf', 'Profiles') },
       { browser: 'Zen Browser', dir: path.join(appData, 'zen', 'Profiles') },
     );
   }
@@ -91,11 +92,17 @@ function listFirefoxProfileCookieFiles(): Array<{ browser: string; file: string 
 }
 
 function detectFirefoxUserAgent(): string | undefined {
+  const localAppData = process.env.LOCALAPPDATA || '';
   const candidates =
     process.platform === 'darwin'
       ? ['/Applications/Firefox.app/Contents/MacOS/firefox', 'firefox']
       : process.platform === 'win32'
-        ? ['C:\\Program Files\\Mozilla Firefox\\firefox.exe', 'firefox']
+        ? [
+            'C:\\Program Files\\Mozilla Firefox\\firefox.exe',
+            'C:\\Program Files (x86)\\Mozilla Firefox\\firefox.exe',
+            ...(localAppData ? [path.join(localAppData, 'Mozilla Firefox', 'firefox.exe')] : []),
+            'firefox',
+          ]
         : ['firefox', 'firefox-esr', 'librewolf'];
 
   for (const bin of candidates) {
@@ -247,6 +254,13 @@ export function launchCfSolverBrowser(): LaunchSolverResult {
     return { launched: false, url: TARGET_URL };
   }
 
+  const localAppData = process.env.LOCALAPPDATA || '';
+  const winFirefoxBins = [
+    'C:\\Program Files\\Mozilla Firefox\\firefox.exe',
+    'C:\\Program Files (x86)\\Mozilla Firefox\\firefox.exe',
+    ...(localAppData ? [path.join(localAppData, 'Mozilla Firefox', 'firefox.exe')] : []),
+  ].filter((p) => fs.existsSync(p));
+
   const commands: Array<{ bin: string; args: string[]; label: string }> =
     process.platform === 'darwin'
       ? [
@@ -254,7 +268,10 @@ export function launchCfSolverBrowser(): LaunchSolverResult {
           { bin: 'open', args: [TARGET_URL], label: 'Default Browser' },
         ]
       : process.platform === 'win32'
-        ? [{ bin: 'cmd', args: ['/c', 'start', '', TARGET_URL], label: 'Default Browser' }]
+        ? [
+            ...winFirefoxBins.map((bin) => ({ bin, args: ['-new-tab', TARGET_URL], label: 'Firefox' })),
+            { bin: 'cmd', args: ['/c', 'start', '', TARGET_URL], label: 'Default Browser' },
+          ]
         : [
             { bin: 'firefox', args: ['--new-tab', TARGET_URL], label: 'Firefox' },
             { bin: 'xdg-open', args: [TARGET_URL], label: 'Default Browser' },
