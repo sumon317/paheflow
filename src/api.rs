@@ -801,8 +801,13 @@ pub async fn release_with_status(
     }
 
     if last_page > 1 {
-        let target_pages: Vec<u32> = (2..=last_page.min(MAX_RELEASE_PAGES)).collect();
+        let total_pages = last_page.min(MAX_RELEASE_PAGES);
+        let pace_ms = if total_pages > 3 { 120 } else { 0 };
+        let target_pages: Vec<u32> = (2..=total_pages).collect();
         for &page in &target_pages {
+            if pace_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(pace_ms)).await;
+            }
             match release_page(client, slug, page, cfg).await {
                 Ok((page_items, _)) => {
                     for item in page_items {
@@ -817,22 +822,36 @@ pub async fn release_with_status(
                         || lower_err.contains("rate-limit")
                         || lower_err.contains("rate limit")
                         || lower_err.contains("1015");
-                    if already_rate_limited {
+                    if crate::client::is_cloudflare_error(&err) {
                         page_errors.push(format!("page {}: {}", page, err));
-                    } else {
-                        // Back off 1.5s on transient error and retry once
-                        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-                        match release_page(client, slug, page, cfg).await {
-                            Ok((page_items, _)) => {
-                                for item in page_items {
-                                    if !item.session.is_empty()
-                                        && seen_sessions.insert(item.session.clone())
-                                    {
-                                        all_episodes.push(item);
-                                    }
+                        break;
+                    }
+                    let wait_ms = if already_rate_limited { 3500 } else { 1500 };
+                    if already_rate_limited {
+                        client.enforce_backoff(wait_ms);
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+                    match release_page(client, slug, page, cfg).await {
+                        Ok((page_items, _)) => {
+                            for item in page_items {
+                                if !item.session.is_empty()
+                                    && seen_sessions.insert(item.session.clone())
+                                {
+                                    all_episodes.push(item);
                                 }
                             }
-                            Err(_) => page_errors.push(format!("page {}: {}", page, err)),
+                        }
+                        Err(retry_err) => {
+                            page_errors.push(format!("page {}: {}", page, retry_err));
+                            let retry_lower = retry_err.to_lowercase();
+                            if retry_lower.contains("429")
+                                || retry_lower.contains("rate-limit")
+                                || retry_lower.contains("rate limit")
+                                || retry_lower.contains("1015")
+                                || crate::client::is_cloudflare_error(&retry_err)
+                            {
+                                break;
+                            }
                         }
                     }
                 }
@@ -949,6 +968,24 @@ pub fn parse_sources_from_html(html: &str) -> Vec<PlaySource> {
                 }
             }
 
+            if audio.is_empty() {
+                if let Some(ref a_re) = audio_re {
+                    if let Some(c) = a_re
+                        .captures(inner_text)
+                        .or_else(|| a_re.captures(tag_attrs))
+                    {
+                        if let Some(m) = c.get(1) {
+                            let l = m.as_str().to_lowercase();
+                            if l == "dub" || l == "eng" {
+                                audio = "eng".to_string();
+                            } else if l == "sub" || l == "jpn" {
+                                audio = "jpn".to_string();
+                            }
+                        }
+                    }
+                }
+            }
+
             let mut filesize = None;
             if let Some(ref sz_re) = size_re {
                 if let Some(m) = sz_re
@@ -1034,6 +1071,11 @@ pub fn parse_sources_from_html(html: &str) -> Vec<PlaySource> {
                                 if s.filesize.is_none() {
                                     s.filesize = Some(sz.clone());
                                 }
+                                if s.audio.is_empty() {
+                                    if let Some(ref a) = audio_tag {
+                                        s.audio = a.clone();
+                                    }
+                                }
                                 matched = true;
                             }
                         }
@@ -1118,6 +1160,9 @@ pub async fn play_sources(
                                     {
                                         if s.filesize.is_none() {
                                             s.filesize = size_str.clone();
+                                        }
+                                        if s.audio.is_empty() && !audio.is_empty() {
+                                            s.audio = audio.to_string();
                                         }
                                         matched = true;
                                     }
@@ -1250,26 +1295,59 @@ pub async fn episode_options_by_session(
     Ok(res)
 }
 
+pub fn audio_matches_pref(ep_audio: &str, audio_pref: &str) -> bool {
+    let pref = audio_pref.trim().to_lowercase();
+    if pref.is_empty() || pref == "all" || pref == "default" {
+        return true;
+    }
+    let a = ep_audio.trim().to_lowercase();
+    if pref == "eng" || pref == "dub" {
+        a == "eng" || a == "dub"
+    } else if pref == "jpn" || pref == "sub" {
+        a == "jpn" || a == "sub" || a.is_empty()
+    } else {
+        a == pref
+    }
+}
+
 pub async fn available_options(
     client: &HttpClient,
     slug: &str,
     episode_num: &str,
+    audio_filter: &str,
     cfg: &AppConfig,
 ) -> Result<AvailableOptions, String> {
     // 1. Fast path: check disk cache first!
     let (cached_eps, _) = load_release_cache_with_meta(slug);
-    let target = if let Some(target_ep) = cached_eps.iter().find(|e| {
-        let ep_str = episode_value_str(&e.episode);
-        ep_matches(&ep_str, episode_num)
-    }) {
+    let target = if let Some(target_ep) = cached_eps
+        .iter()
+        .find(|e| {
+            let ep_str = episode_value_str(&e.episode);
+            ep_matches(&ep_str, episode_num) && audio_matches_pref(&e.audio, audio_filter)
+        })
+        .or_else(|| {
+            cached_eps.iter().find(|e| {
+                let ep_str = episode_value_str(&e.episode);
+                ep_matches(&ep_str, episode_num)
+            })
+        }) {
         target_ep.clone()
     } else {
         // 2. Not in disk cache: fetch page 1 first (most requested episodes are on page 1)
         let (p1_items, last_page) = release_page(client, slug, 1, cfg).await?;
-        if let Some(target_ep) = p1_items.iter().find(|e| {
-            let ep_str = episode_value_str(&e.episode);
-            ep_matches(&ep_str, episode_num)
-        }) {
+        if let Some(target_ep) = p1_items
+            .iter()
+            .find(|e| {
+                let ep_str = episode_value_str(&e.episode);
+                ep_matches(&ep_str, episode_num) && audio_matches_pref(&e.audio, audio_filter)
+            })
+            .or_else(|| {
+                p1_items.iter().find(|e| {
+                    let ep_str = episode_value_str(&e.episode);
+                    ep_matches(&ep_str, episode_num)
+                })
+            })
+        {
             if last_page <= 1 && !p1_items.is_empty() {
                 save_release_cache(slug, &p1_items);
             }
@@ -1277,12 +1355,24 @@ pub async fn available_options(
         } else {
             // 3. Fallback: fetch full release list
             let list = release(client, slug, cfg).await?;
-            list.into_iter()
-                .find(|e| {
+            let mut matched = None;
+            for e in &list {
+                let ep_str = episode_value_str(&e.episode);
+                if ep_matches(&ep_str, episode_num) && audio_matches_pref(&e.audio, audio_filter) {
+                    matched = Some(e.clone());
+                    break;
+                }
+            }
+            if matched.is_none() {
+                for e in &list {
                     let ep_str = episode_value_str(&e.episode);
-                    ep_matches(&ep_str, episode_num)
-                })
-                .ok_or_else(|| format!("Episode {} not found for this anime", episode_num))?
+                    if ep_matches(&ep_str, episode_num) {
+                        matched = Some(e.clone());
+                        break;
+                    }
+                }
+            }
+            matched.ok_or_else(|| format!("Episode {} not found for this anime", episode_num))?
         }
     };
 
@@ -1306,22 +1396,32 @@ pub fn catalog_path() -> PathBuf {
 fn ensure_catalog_seeded() {
     let path = catalog_path();
     let bundled = resource_dir().join("anime.list");
-    if !bundled.is_file() || bundled == path {
-        return;
-    }
-    if !path.exists() {
-        if fs::copy(&bundled, &path).is_ok() {
-            invalidate_catalog_cache();
+    if bundled.is_file() && bundled != path {
+        if !path.exists() {
+            if fs::copy(&bundled, &path).is_ok() {
+                invalidate_catalog_cache();
+            }
+            return;
+        }
+
+        // If the app/APK was upgraded with a newer bundled anime.list (for example,
+        // after site-wide slug rotations), update the seeded data_dir copy as long
+        // as the user hasn't refreshed anime.list more recently than the bundle.
+        if let (Ok(b_meta), Ok(p_meta)) = (fs::metadata(&bundled), fs::metadata(&path)) {
+            if let (Ok(b_mtime), Ok(p_mtime)) = (b_meta.modified(), p_meta.modified()) {
+                if b_mtime > p_mtime && fs::copy(&bundled, &path).is_ok() {
+                    invalidate_catalog_cache();
+                }
+            }
         }
         return;
     }
 
-    // If the app/APK was upgraded with a newer bundled anime.list (for example,
-    // after site-wide slug rotations), update the seeded data_dir copy as long
-    // as the user hasn't refreshed anime.list more recently than the bundle.
-    if let (Ok(b_meta), Ok(p_meta)) = (fs::metadata(&bundled), fs::metadata(&path)) {
-        if let (Ok(b_mtime), Ok(p_mtime)) = (b_meta.modified(), p_meta.modified()) {
-            if b_mtime > p_mtime && fs::copy(&bundled, &path).is_ok() {
+    // Standalone binary fallback: seed from the embedded compressed catalog
+    // when no external `anime.list` file ships beside the executable.
+    if !path.exists() {
+        if let Ok(bytes) = crate::assets::decompress_embedded_catalog() {
+            if fs::write(&path, bytes).is_ok() {
                 invalidate_catalog_cache();
             }
         }
@@ -1570,7 +1670,20 @@ pub async fn refresh_catalog(
 
 pub fn is_rotated_or_missing_error(err: &str) -> bool {
     let lower = err.to_lowercase();
-    if lower.contains("cloudflare") || lower.contains("cf_clearance") || lower.contains("403") {
+    if lower.contains("cloudflare")
+        || lower.contains("cf_clearance")
+        || lower.contains("403")
+        || lower.contains("429")
+        || lower.contains("too many requests")
+        || lower.contains("rate limit")
+        || lower.contains("rate-limit")
+        || lower.contains("server error")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("502")
+        || lower.contains("503")
+        || lower.contains("504")
+    {
         return false;
     }
     lower.contains("404")

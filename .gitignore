@@ -8,6 +8,7 @@ keystore.properties
 
 # Generated data
 cache/
+queue.json
 .uv/
 .venv/
 venv/
@@ -19,6 +20,7 @@ __pycache__/
 .mimosa/
 .idea/
 .vscode/
+android/local.properties
 
 # Editor and OS noise
 .DS_Store
@@ -34,3 +36,10 @@ android/**/build/
 android/app/src/main/jniLibs/
 *.apk
 *.apk.sha256
+*.msi
+*.msi.sha256
+*.AppImage
+*.AppImage.sha256
+*.tar.gz.sha256
+*.zip.sha256
+*.exe.sha256

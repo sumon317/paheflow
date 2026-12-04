@@ -10,10 +10,10 @@ It keys on:
 - the install context (APK transferred via chat/cloud, installed from a file
   manager).
 
-The app itself is deliberately low-risk on the usual heuristics: since v1.1.4 it
-does **not** hold `REQUEST_INSTALL_PACKAGES` — it only downloads the update APK
-to `Downloads/PaheFlow` and hands it to your file manager or package installer
-to install (see "Update flow" below).
+The app itself is low-risk on the usual heuristics: `REQUEST_INSTALL_PACKAGES` is
+not pre-granted or requested on startup—it is only requested on demand after
+you download an update APK and tap **Install Update** for the first time (see
+"Update flow" below).
 
 None of these indicate actual harm; the current release is reproducible and its
 signing certificate is fixed (see checksums below).
@@ -26,32 +26,32 @@ signing certificate is fixed (see checksums below).
    dismiss it, so the verdict data reflects your choice.
 3. Optionally verify the APK before installing (see checksums).
 
-## Update flow (no self-install)
+## Update flow (on-demand install permission)
 
-The in-app update option checks for newer releases and downloads the latest
-APK, but never installs anything itself:
+The in-app update option checks for newer releases, verifies the `.sha256`
+checksum and signing certificate, and hands the APK to Android's package
+installer:
 
-1. The APK is saved to `Downloads/PaheFlow/paheflow-update-v<version>.apk`
-   (via MediaStore on Android 10+, the shared Downloads folder on older
-   devices).
-2. A dialog pops up with an **Open with…** button that hands the file to your
-   file manager or package installer; you confirm the install there.
-3. The download file is signed with the same certificate as the installed app —
-   if it somehow isn't (e.g. an APK from another source), the dialog shows a
-   warning so you can uninstall the old version first.
-
-Because the app never installs packages, it holds no
-`REQUEST_INSTALL_PACKAGES` permission and never needs the
-"install unknown apps" settings flow.
+1. The APK is saved to `Downloads/PaheFlow` (via MediaStore on Android 10+, the
+   shared Downloads folder on older devices).
+2. A dialog pops up with **Install Update** (and **Open with…** as fallback).
+3. On Android 8.0+, if you haven't granted *"Install unknown apps"* yet, tapping
+   **Install Update** prompts you to allow it in Settings for that update, or
+   you can choose **Open with…** manually. You always confirm the install in
+   Android's system package installer dialog.
+4. The downloaded APK is verified against both the release `.sha256` checksum
+   and the installed app's signing certificate — if the key mismatches, the
+   dialog warns you to uninstall the old version first.
 
 ## Verify the APK you received
 
+Download both `paheflow-vX.Y.Z.apk` and `paheflow-vX.Y.Z.apk.sha256` from the GitHub Release page and verify the checksum:
+
 ```bash
-sha256sum paheflow-v1.1.4.apk
-# expected: 9aaa6d1a13e36f7274e26213393ef1c0e5fd68857f9d928c36be4d222af8f530
+sha256sum -c paheflow-vX.Y.Z.apk.sha256
 ```
 
-Signing certificate (must match — update installers rely on this):
+Signing certificate (must match across all releases since `2026-11-11` — update installers rely on this):
 
 ```
 SHA-256: D0:E7:E7:79:B8:C4:AF:D0:C3:FF:3D:6E:AC:5A:E4:58:42:76:89:7C:93:2B:DE:E1:AE:78:CE:72:6B:6D:8B:F3
@@ -65,7 +65,7 @@ https://support.google.com/googleplay/android-developer/contact/protectappeals
 
 Steps:
 
-1. Upload the APK to <https://www.virustotal.com> first (the form asks for the
+1. Upload the release APK to <https://www.virustotal.com> first (the form asks for the
    SHA-256 of the file as uploaded there).
 2. Fill in the form fields:
 
@@ -74,24 +74,18 @@ Steps:
 | Email address | your developer email |
 | Developer name | PaheFlow Developer |
 | Application package name | `com.animepahe.app` |
-| SHA256 hash of APK on VirusTotal | `9aaa6d1a13e36f7274e26213393ef1c0e5fd68857f9d928c36be4d222af8f530` |
+| SHA256 hash of APK on VirusTotal | SHA-256 from `paheflow-vX.Y.Z.apk.sha256` |
 
 3. Suggested "Additional information" text:
 
 ```text
-PaheFlow (package com.animepahe.app, versionCode 11, versionName 1.1.4) is an
-open-source AnimePahe client whose source and build instructions are published
-under GPL-3.0-or-later. It is not malware. The "may be harmful" verdict is a
-false positive driven by heuristics: the app is a new sideloaded APK and its
-signing key was recently rotated (the previous key was exposed in a public git
-history and had to be revoked).
+PaheFlow (package com.animepahe.app) is an open-source AnimePahe client whose
+source and build instructions are published under GPL-3.0-or-later. It is not
+malware. The "may be harmful" verdict is a false positive driven by heuristics:
+the app is a sideloaded APK signed with our rotated 2026-11-11 certificate.
 
-The app does not request the REQUEST_INSTALL_PACKAGES permission and does not
-install packages itself: its update feature only downloads the latest release
-APK into the shared Downloads/PaheFlow folder and hands the file to the user's
-own file manager or package installer. Downloaded update APKs are verified to
-be signed with the same certificate as the installed app, and release artifacts
-ship with SHA-256 checksums. Please re-evaluate the verdict.
+The app holds minimal permissions and release artifacts ship with SHA-256
+checksums and apksigner-verified V2/V3 signatures. Please re-evaluate the verdict.
 ```
 
 Notes:
@@ -109,7 +103,7 @@ Notes:
   certificate and shows a warning in the hand-off dialog on mismatch.
 - Manifest: `allowBackup=false`, cleartext traffic disabled except loopback via
   `network_security_config.xml`, no broad storage permissions, no
-  `MANAGE_EXTERNAL_STORAGE`, and **no `REQUEST_INSTALL_PACKAGES`** (the app
-  never installs APKs itself).
+  `MANAGE_EXTERNAL_STORAGE`, and `REQUEST_INSTALL_PACKAGES` is only requested
+  on demand after downloading an update APK (never on first run).
 - CI runs a Betterleaks secret scan on every push/PR so no credentials can
   re-enter the repo.

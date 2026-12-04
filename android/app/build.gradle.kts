@@ -24,9 +24,17 @@ android {
         }
     }
 
+    ndkVersion = "26.3.11579264"
+
     packaging {
         jniLibs {
             useLegacyPackaging = true
+        }
+        resources {
+            excludes += listOf(
+                "META-INF/*.version",
+                "META-INF/version-control-info.textproto"
+            )
         }
     }
 
@@ -37,24 +45,27 @@ android {
             keystoreProperties.load(stream)
         }
     } else {
-        logger.warn("android/app/keystore.properties not found. Signing credentials must be provided in that file; see README.")
+        logger.warn("android/app/keystore.properties not found. Release builds require keystore.properties; debug builds will use the default debug keystore.")
     }
 
     signingConfigs {
-        create("release") {
-            fun signingProp(name: String): String =
-                checkNotNull(keystoreProperties.getProperty(name)) {
-                    "android/app/keystore.properties is missing '$name'. Signing credentials must come " +
-                        "from keystore.properties — hardcoded fallback passwords are not allowed."
-                }
+        if (keystorePropertiesFile.exists()) {
+            create("release") {
+                fun signingProp(name: String): String =
+                    checkNotNull(keystoreProperties.getProperty(name)) {
+                        "android/app/keystore.properties is missing '$name'. Signing credentials must come " +
+                            "from keystore.properties — hardcoded fallback passwords are not allowed."
+                    }
 
-            storeFile = file(signingProp("storeFile"))
-            storePassword = signingProp("storePassword")
-            keyAlias = signingProp("keyAlias")
-            keyPassword = signingProp("keyPassword")
-            enableV1Signing = true
-            enableV2Signing = true
-            enableV3Signing = true
+                storeFile = file(signingProp("storeFile"))
+                storePassword = signingProp("storePassword")
+                keyAlias = signingProp("keyAlias")
+                keyPassword = signingProp("keyPassword")
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
+                enableV4Signing = true
+            }
         }
     }
 
@@ -62,14 +73,13 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            signingConfig = signingConfigs.getByName("release")
+            signingConfig = signingConfigs.findByName("release")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
         }
         debug {
-            signingConfig = signingConfigs.getByName("release")
             isDebuggable = true
         }
     }
@@ -98,9 +108,20 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.activity:activity-ktx:1.9.3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+}
 
-    val media3Version = "1.5.1"
-    implementation("androidx.media3:media3-exoplayer:$media3Version")
-    implementation("androidx.media3:media3-exoplayer-hls:$media3Version")
-    implementation("androidx.media3:media3-ui:$media3Version")
+gradle.taskGraph.whenReady {
+    val needsReleaseSigning = allTasks.any { task ->
+        task.project == project &&
+            task.name.contains("Release") &&
+            (task.name.startsWith("assemble") ||
+                task.name.startsWith("bundle") ||
+                task.name.startsWith("package") ||
+                task.name.startsWith("sign"))
+    }
+    if (needsReleaseSigning && !file("keystore.properties").exists()) {
+        throw GradleException(
+            "android/app/keystore.properties not found. Release builds require signing credentials in keystore.properties."
+        )
+    }
 }

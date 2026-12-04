@@ -8,8 +8,12 @@ on:
 
 jobs:
   rust-tests:
-    name: Rust Backend Tests & Lint
-    runs-on: ubuntu-latest
+    name: Rust Backend Tests & Lint (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
@@ -35,11 +39,11 @@ jobs:
       - name: Check Code Formatting
         run: cargo fmt --all --check
 
-      - name: Run Cargo Check
-        run: cargo check --all-targets
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
 
       - name: Run Unit & Integration Tests
-        run: cargo test --verbose
+        run: cargo test --all-targets --verbose
 
   python-tests:
     name: Python Regression Suite

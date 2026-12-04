@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.DocumentsContract
+import android.provider.Settings
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
@@ -47,6 +48,29 @@ class MainActivity : AppCompatActivity() {
     private lateinit var webView: WebView
     private var serverPort: Int = 8765
     private var lastBackPressTime: Long = 0L
+    private var pendingInstallUri: Uri? = null
+    private var pendingSharedUri: Uri? = null
+
+    private val installUnknownAppsLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        val installUri = pendingInstallUri
+        val sharedUri = pendingSharedUri
+        pendingInstallUri = null
+        pendingSharedUri = null
+        if (installUri != null) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || packageManager.canRequestPackageInstalls()) {
+                launchPackageInstaller(installUri, sharedUri)
+            } else {
+                Toast.makeText(
+                    this,
+                    "Permission not granted — choose an app to open the APK",
+                    Toast.LENGTH_LONG
+                ).show()
+                openApkWithChooser(sharedUri ?: installUri)
+            }
+        }
+    }
 
     private val openDocumentTreeLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocumentTree()
@@ -223,19 +247,14 @@ class MainActivity : AppCompatActivity() {
             @JavascriptInterface
             fun downloadLatestUpdate(apkUrl: String) {
                 runOnUiThread {
-                    this@MainActivity.downloadLatestUpdate(apkUrl)
+                    this@MainActivity.downloadLatestUpdate(apkUrl, "")
                 }
             }
 
             @JavascriptInterface
-            fun hasNativePlayer(): Boolean {
-                return true
-            }
-
-            @JavascriptInterface
-            fun openStreamPlayer(payloadJson: String) {
+            fun downloadLatestUpdateWithHash(apkUrl: String, sha256Url: String) {
                 runOnUiThread {
-                    launchNativeStreamPlayer(payloadJson)
+                    this@MainActivity.downloadLatestUpdate(apkUrl, sha256Url)
                 }
             }
 
@@ -545,7 +564,7 @@ class MainActivity : AppCompatActivity() {
         checkAndNotifyStoragePermission()
     }
 
-    fun downloadLatestUpdate(apkUrl: String) {
+    fun downloadLatestUpdate(apkUrl: String, sha256Url: String = "") {
         lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             val cacheFolder = externalCacheDir ?: getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: cacheDir
             val destFile = File(cacheFolder, "paheflow-update.apk")
@@ -560,7 +579,7 @@ class MainActivity : AppCompatActivity() {
                     destFile.delete()
                 }
 
-                if (!isTrustedUpdateUrl(apkUrl)) {
+                if (!isTrustedUpdateUrl(apkUrl) || (sha256Url.isNotBlank() && !isTrustedUpdateUrl(sha256Url))) {
                     runOnUiThread {
                         Toast.makeText(this@MainActivity, "Untrusted update URL rejected", Toast.LENGTH_LONG).show()
                         webView.evaluateJavascript(
@@ -569,6 +588,23 @@ class MainActivity : AppCompatActivity() {
                         )
                     }
                     return@launch
+                }
+
+                val expectedSha256 = if (sha256Url.isNotBlank()) {
+                    val fetched = fetchTrustedSha256(sha256Url)
+                    if (fetched == null) {
+                        runOnUiThread {
+                            Toast.makeText(this@MainActivity, "Could not fetch SHA-256 checksum", Toast.LENGTH_LONG).show()
+                            webView.evaluateJavascript(
+                                "if (typeof window.onUpdateDownloadFailed === 'function') window.onUpdateDownloadFailed('SHA-256 fetch failed');",
+                                null
+                            )
+                        }
+                        return@launch
+                    }
+                    fetched
+                } else {
+                    null
                 }
 
                 var currentUrl = apkUrl
@@ -656,7 +692,22 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
+                if (expectedSha256 != null) {
+                    val actualSha = fileSha256Hex(destFile)
+                    if (!actualSha.equals(expectedSha256, ignoreCase = true)) {
+                        runOnUiThread {
+                            Toast.makeText(this@MainActivity, "Update SHA-256 verification failed", Toast.LENGTH_LONG).show()
+                            webView.evaluateJavascript(
+                                "if (typeof window.onUpdateDownloadFailed === 'function') window.onUpdateDownloadFailed('SHA-256 mismatch');",
+                                null
+                            )
+                        }
+                        return@launch
+                    }
+                }
+
                 val sharedUri = publishApkToSharedDownloads(destFile, apkUrl)
+                val installUri = stageApkForPackageInstaller(destFile, apkUrl) ?: sharedUri
                 val signatureMatches = isApkSignedWithSameKey(destFile)
                 runOnUiThread {
                     webView.evaluateJavascript(
@@ -667,7 +718,7 @@ class MainActivity : AppCompatActivity() {
                         "if (typeof window.onUpdateDownloadComplete === 'function') window.onUpdateDownloadComplete();",
                         null
                     )
-                    showUpdateReadyDialog(sharedUri, signatureMatches)
+                    showUpdateReadyDialog(installUri, sharedUri, signatureMatches)
                 }
             } catch (e: Exception) {
                 runOnUiThread {
@@ -743,36 +794,165 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun showUpdateReadyDialog(apkUri: Uri?, signatureMatches: Boolean) {
-        val note = if (signatureMatches) {
-            "Open it with your file manager or package installer to install the update."
-        } else {
-            "Note: this file was signed with a different key than the installed app. If you are upgrading " +
+    private fun stageApkForPackageInstaller(tempFile: File, apkUrl: String): Uri? {
+        return try {
+            val updatesDir = File(cacheDir, "updates")
+            if (updatesDir.exists()) {
+                updatesDir.listFiles()?.forEach { it.delete() }
+            } else {
+                updatesDir.mkdirs()
+            }
+            val staged = File(updatesDir, updateDisplayName(apkUrl))
+            tempFile.copyTo(staged, overwrite = true)
+            androidx.core.content.FileProvider.getUriForFile(
+                this,
+                "${packageName}.fileprovider",
+                staged
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun fetchTrustedSha256(sha256Url: String): String? {
+        return try {
+            var currentUrl = sha256Url
+            var connection: java.net.HttpURLConnection? = null
+            var redirects = 0
+            while (redirects < 8) {
+                if (!isTrustedUpdateUrl(currentUrl)) return null
+                val urlObj = java.net.URL(currentUrl)
+                connection = urlObj.openConnection() as java.net.HttpURLConnection
+                connection.instanceFollowRedirects = false
+                connection.setRequestProperty("User-Agent", "PaheFlow-Updater")
+                connection.connectTimeout = 10000
+                connection.readTimeout = 10000
+                val status = connection.responseCode
+                if (status == java.net.HttpURLConnection.HTTP_MOVED_PERM ||
+                    status == java.net.HttpURLConnection.HTTP_MOVED_TEMP ||
+                    status == 307 || status == 308
+                ) {
+                    val location = connection.getHeaderField("Location") ?: break
+                    currentUrl = if (location.startsWith("http")) location else java.net.URL(urlObj, location).toString()
+                    redirects++
+                    connection.disconnect()
+                } else {
+                    break
+                }
+            }
+            if (connection == null || connection.responseCode != 200) return null
+            val text = connection.inputStream.bufferedReader().use { it.readText() }
+            val token = text.trim().split(Regex("\\s+")).firstOrNull().orEmpty()
+            if (token.matches(Regex("^[0-9a-fA-F]{64}$"))) token.lowercase(java.util.Locale.US) else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun fileSha256Hex(file: File): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(32 * 1024)
+        file.inputStream().use { input ->
+            var read: Int
+            while (input.read(buf).also { read = it } != -1) {
+                digest.update(buf, 0, read)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun showUpdateReadyDialog(installUri: Uri?, sharedUri: Uri?, signatureMatches: Boolean) {
+        if (!signatureMatches) {
+            val note = "Note: this file was signed with a different key than the installed app. If you are upgrading " +
                 "from v1.1.0 or older, uninstall the old version first, then install this file with your " +
                 "file manager or package installer."
+            AlertDialog.Builder(this)
+                .setTitle("Update downloaded")
+                .setMessage("The update APK was saved to your Downloads/PaheFlow folder.\n\n$note")
+                .setPositiveButton("Open with…") { _, _ ->
+                    openApkWithChooser(sharedUri ?: installUri)
+                }
+                .setNegativeButton("Later", null)
+                .show()
+            return
         }
+
         AlertDialog.Builder(this)
             .setTitle("Update downloaded")
-            .setMessage("The update APK was saved to your Downloads/PaheFlow folder.\n\n$note")
-            .setPositiveButton("Open with…") { _, _ ->
-                if (apkUri == null) {
+            .setMessage("The update APK was verified and saved to your Downloads/PaheFlow folder. Ready to install?")
+            .setPositiveButton("Install Update") { _, _ ->
+                val targetUri = installUri ?: sharedUri
+                if (targetUri == null) {
                     Toast.makeText(this, "Could not share the file - open Downloads/PaheFlow manually", Toast.LENGTH_LONG).show()
                     return@setPositiveButton
                 }
-                try {
-                    val view = Intent(Intent.ACTION_VIEW).apply {
-                        setDataAndType(apkUri, "application/vnd.android.package-archive")
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        clipData = android.content.ClipData.newRawUri("update_apk", apkUri)
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    }
-                    startActivity(Intent.createChooser(view, "Open update with…"))
-                } catch (e: Exception) {
-                    Toast.makeText(this, "No app can open the APK: ${e.message}", Toast.LENGTH_LONG).show()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+                    promptInstallUnknownAppsPermission(targetUri, sharedUri)
+                } else {
+                    launchPackageInstaller(targetUri, sharedUri)
                 }
+            }
+            .setNeutralButton("Open with…") { _, _ ->
+                openApkWithChooser(sharedUri ?: installUri)
             }
             .setNegativeButton("Later", null)
             .show()
+    }
+
+    private fun promptInstallUnknownAppsPermission(installUri: Uri, sharedUri: Uri?) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            launchPackageInstaller(installUri, sharedUri)
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Allow app updates")
+            .setMessage("To launch the Android installer directly, allow PaheFlow to install app updates in Android Settings. You only need to grant this once, or you can tap \"Open with…\" to install manually.")
+            .setPositiveButton("Allow in Settings") { _, _ ->
+                pendingInstallUri = installUri
+                pendingSharedUri = sharedUri
+                val intent = Intent(
+                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:$packageName")
+                )
+                installUnknownAppsLauncher.launch(intent)
+            }
+            .setNeutralButton("Open with…") { _, _ ->
+                openApkWithChooser(sharedUri ?: installUri)
+            }
+            .setNegativeButton("Later", null)
+            .show()
+    }
+
+    private fun launchPackageInstaller(installUri: Uri, fallbackUri: Uri?) {
+        try {
+            val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(installUri, "application/vnd.android.package-archive")
+                clipData = android.content.ClipData.newRawUri("update_apk", installUri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(installIntent)
+        } catch (_: Exception) {
+            openApkWithChooser(fallbackUri ?: installUri)
+        }
+    }
+
+    private fun openApkWithChooser(apkUri: Uri?) {
+        if (apkUri == null) {
+            Toast.makeText(this, "Could not share the file - open Downloads/PaheFlow manually", Toast.LENGTH_LONG).show()
+            return
+        }
+        try {
+            val view = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(apkUri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                clipData = android.content.ClipData.newRawUri("update_apk", apkUri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(view, "Open update with…"))
+        } catch (e: Exception) {
+            Toast.makeText(this, "No app can open the APK: ${e.message}", Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun isTrustedUpdateUrl(rawUrl: String): Boolean {
@@ -879,37 +1059,6 @@ class MainActivity : AppCompatActivity() {
                 "if (typeof window.onFolderPicked === 'function') { window.onFolderPicked(null); }"
             }
             webView.evaluateJavascript(js, null)
-        }
-    }
-
-    private fun launchNativeStreamPlayer(payloadJson: String) {
-        if (isFinishing || isDestroyed) return
-        try {
-            val json = org.json.JSONObject(payloadJson)
-            val slug = json.optString("slug", "").trim()
-            val episode = json.optString("episode", "").trim()
-            if (slug.isEmpty() || episode.isEmpty()) {
-                Toast.makeText(this, "Missing episode information for streaming", Toast.LENGTH_SHORT).show()
-                return
-            }
-            val title = json.optString("title", slug).trim()
-            val session = json.optString("session", "").trim()
-            val resolution = json.optString("resolution", "").trim()
-            val audio = json.optString("audio", "").trim()
-            val episodesJson = json.optJSONArray("episodes")?.toString() ?: "[]"
-            val intent = StreamPlayerActivity.createIntent(
-                context = this,
-                slug = slug,
-                title = title,
-                episode = episode,
-                session = session,
-                resolution = resolution,
-                audio = audio,
-                episodesJson = episodesJson
-            )
-            startActivity(intent)
-        } catch (e: Exception) {
-            Toast.makeText(this, "Could not launch player: ${e.message}", Toast.LENGTH_SHORT).show()
         }
     }
 

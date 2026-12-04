@@ -161,6 +161,17 @@ class CurlHelperTests(unittest.TestCase):
         self.assertEqual(result.returncode, 22)
         self.assertIn(b"HTTP error", result.stderr)
 
+    def test_short_fail_and_firefox_ua_avoid_chrome_client_hints(self):
+        fail_res = self.run_helper("-sSf", f"{self.base}/missing")
+        self.assertEqual(fail_res.returncode, 22)
+
+        ff_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:160.0) Gecko/20100101 Firefox/160.0"
+        res = self.run_helper("-sS", "-A", ff_ua, f"{self.base}/ff")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        headers = {k.lower(): v for k, v in self.server.capture["headers"].items()}
+        self.assertEqual(headers.get("user-agent"), ff_ua)
+        self.assertNotIn("sec-ch-ua", headers)
+
     def test_timeout_is_bounded_and_reported(self):
         result = self.run_helper("-sS", "--max-time", "0.2", f"{self.base}/slow")
         self.assertEqual(result.returncode, 28, result.stderr)

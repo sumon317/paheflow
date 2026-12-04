@@ -248,6 +248,20 @@ fn require_top_level_folder(path: &Path, root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn display_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{}", rest);
+        }
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            return rest.to_string();
+        }
+    }
+    raw.into_owned()
+}
+
 pub fn delete_file(path_str: &str) -> Result<serde_json::Value, String> {
     let root = canonical_root()?;
     let path = safe_path(path_str, &root)?;
@@ -260,7 +274,7 @@ pub fn delete_file(path_str: &str) -> Result<serde_json::Value, String> {
     require_top_level_folder(&path, &root)?;
     fs::remove_file(&path).map_err(|e| format!("Failed to delete file: {}", e))?;
     Ok(serde_json::json!({
-        "deleted": path.to_string_lossy().to_string(),
+        "deleted": display_path(&path),
         "remaining": scan()
     }))
 }
@@ -296,7 +310,7 @@ pub fn delete_folder(path_str: &str) -> Result<serde_json::Value, String> {
 
     fs::remove_dir_all(&path).map_err(|e| format!("Failed to delete folder: {}", e))?;
     Ok(serde_json::json!({
-        "deleted": path.to_string_lossy().to_string(),
+        "deleted": display_path(&path),
         "remaining": scan()
     }))
 }
@@ -307,26 +321,58 @@ pub fn open_path(path_str: &str) -> Result<serde_json::Value, String> {
     if !path.exists() {
         return Err("Path does not exist.".to_string());
     }
-    let p_str = path.to_string_lossy().to_string();
+    let p_str = display_path(&path);
 
-    let candidates: [(&str, &[&str]); 4] = [
-        ("xdg-open", &[p_str.as_str()]),
-        ("kioclient5", &["exec", p_str.as_str()]),
-        ("kioclient", &["exec", p_str.as_str()]),
-        ("open", &[p_str.as_str()]),
-    ];
-
-    for (command, args) in candidates {
-        if std::process::Command::new(command)
-            .args(args)
-            .spawn()
-            .is_ok()
-        {
-            return Ok(serde_json::json!({ "opened": p_str }));
+    #[cfg(target_os = "windows")]
+    {
+        if path.is_dir() {
+            if std::process::Command::new("explorer.exe")
+                .arg(&p_str)
+                .spawn()
+                .is_ok()
+            {
+                return Ok(serde_json::json!({ "opened": p_str }));
+            }
+        } else {
+            if std::process::Command::new("rundll32.exe")
+                .args(["url.dll,FileProtocolHandler", &p_str])
+                .spawn()
+                .is_ok()
+            {
+                return Ok(serde_json::json!({ "opened": p_str }));
+            }
+            if std::process::Command::new("explorer.exe")
+                .arg(&p_str)
+                .spawn()
+                .is_ok()
+            {
+                return Ok(serde_json::json!({ "opened": p_str }));
+            }
         }
+        Err("Failed to open path with Windows Shell (explorer/rundll32).".to_string())
     }
 
-    Err("No tool available to open path (xdg-open or kioclient).".to_string())
+    #[cfg(not(target_os = "windows"))]
+    {
+        let candidates: [(&str, &[&str]); 4] = [
+            ("xdg-open", &[p_str.as_str()]),
+            ("kioclient5", &["exec", p_str.as_str()]),
+            ("kioclient", &["exec", p_str.as_str()]),
+            ("open", &[p_str.as_str()]),
+        ];
+
+        for (command, args) in candidates {
+            if std::process::Command::new(command)
+                .args(args)
+                .spawn()
+                .is_ok()
+            {
+                return Ok(serde_json::json!({ "opened": p_str }));
+            }
+        }
+
+        Err("No tool available to open path (xdg-open or kioclient).".to_string())
+    }
 }
 
 #[cfg(test)]
@@ -366,6 +412,19 @@ mod tests {
         assert_eq!(human_size(512.0), "512 B");
         assert_eq!(human_size(1536.0), "1.5 KB");
         assert_eq!(human_size(2.0 * 1024.0 * 1024.0), "2.0 MB");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn strips_windows_verbatim_path_prefix() {
+        assert_eq!(
+            display_path(Path::new(r"\\?\D:\Downloads\PaheFlow\1.mp4")),
+            r"D:\Downloads\PaheFlow\1.mp4"
+        );
+        assert_eq!(
+            display_path(Path::new(r"\\?\UNC\server\share\1.mp4")),
+            r"\\server\share\1.mp4"
+        );
     }
 
     #[test]
