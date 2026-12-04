@@ -1,0 +1,34 @@
+{
+  "name": "paheflow",
+  "version": "2.0.7",
+  "private": true,
+  "type": "module",
+  "description": "Fast, lightweight AnimePahe stream extractor, catalog browser, and concurrent downloader.",
+  "scripts": {
+    "dev": "tsx server.ts",
+    "build": "vite build && tsc --noEmit",
+    "start": "NODE_ENV=production node server.ts",
+    "lint": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "express": "^4.21.2",
+    "hls.js": "^1.7.4",
+    "lucide-react": "^1.87.0",
+    "motion": "^14.14.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "sonner": "^2.0.8",
+    "tailwindcss": "^4.3.5",
+    "vite": "^8.4.1"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.0",
+    "@types/node": "^22.10.2",
+    "tsx": "^4.19.2",
+    "typescript": "^5.8.2"
+  }
+}

@@ -5,13 +5,13 @@
 </p>
 
 <p align="center">
-  <strong>Fast, lightweight native AnimePahe stream extractor and concurrent downloader for Android, Windows & Linux.</strong>
+  <strong>Fast, lightweight native AnimePahe stream extractor and concurrent downloader for Android & Linux.</strong>
 </p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-blue.svg" alt="License: GPLv3" /></a>
   <img src="https://img.shields.io/badge/Rust-1.75+-orange.svg?logo=rust" alt="Rust Version" />
-  <img src="https://img.shields.io/badge/Platform-Android%20%7C%20Windows%20%7C%20Linux-success.svg" alt="Platform" />
+  <img src="https://img.shields.io/badge/Platform-Android%20%7C%20Linux-success.svg" alt="Platform" />
   <img src="https://img.shields.io/badge/Architecture-ARM64%20%7C%20x86__64-informational.svg" alt="Architecture" />
 </p>
 
@@ -90,43 +90,24 @@ Whether running as an APK on your phone or as a lightweight desktop service on L
 ### Android (APK)
 
 1. Grab the latest `paheflow-vX.Y.Z.apk` from the Releases page or build from source below.
-2. Install the APK on your device (Android 7.0+ / API 24+).
+2. Install the APK on your device (Android 8.0+ / API 26+).
 3. Grant storage permissions when prompted so downloads can be saved directly to `Download/PaheFlow`.
 4. If prompted with a Cloudflare notice, tap **"Solve Cloudflare"**, solve the challenge in the sheet, and resume downloading immediately.
 
-**In-app updates:** the update checker verifies the release's SHA-256 checksum and signing certificate, saves the APK to `Downloads/PaheFlow`, and launches Android's package installer (prompting for the **"Install unknown apps"** permission only after you download and tap **Install Update** for the first time, or handing off via **Open with…**). You always confirm the install in Android's system dialog.
+**In-app updates:** the update checker downloads the latest APK to `Downloads/PaheFlow` and hands it to your file
+manager or package installer with an **Open with…** dialog — the app never installs anything itself, so it holds no
+install-packages permission. You confirm the install in the installer that pops up.
 
 > **Play Protect warning on install:** Google may show *"Harmful app blocked — this app may be harmful"* for sideloaded
 > APKs with no verdict history. This is a heuristic false positive for new apps — tap **Install anyway** if you trust the
 > source, and verify the APK's SHA-256 and signing certificate against the values in
 > [docs/play-protect.md](docs/play-protect.md). That document also contains the developer appeal procedure.
 
-### Windows Desktop (Windows 10 / 11)
-
-#### Prerequisites
-- **Rust 1.75+** (`cargo` / `rustup`, only needed when building from source)
-- **Cloudflare client** (`requirements.ps1` installs the bundled `animepahe-curl` helper using `uv` or Python 3.11+)
-- **ffmpeg** *(optional fallback — PaheFlow includes a built-in pure-Rust MPEG-TS to MP4 muxer)*
-
-#### Quick Launch (PowerShell)
-```powershell
-# Clone the repository (or extract paheflow-vX.Y.Z-windows-x64.zip)
-git clone <repository-url>
-cd animepahe_gui
-
-# Check / install Windows dependencies (ffmpeg + animepahe-curl)
-.\requirements.cmd
-
-# Build release (if needed) and launch PaheFlow
-.\paheflow.cmd
-```
-PaheFlow starts the local server on `http://127.0.0.1:8765/`, opens your browser, saves downloads to `%USERPROFILE%\Downloads\PaheFlow` by default, supports native Windows folder picking and Explorer/media-player opening, and automatically imports Cloudflare cookies from Windows Firefox/LibreWolf/Waterfox/Floorp/Zen profiles.
-
 ### Linux Desktop
 
 #### Prerequisites
 - **Rust 1.75+** (`cargo` and `rustup`)
-- **ffmpeg** *(optional fallback — PaheFlow includes a built-in pure-Rust MPEG-TS to MP4 muxer)*
+- **ffmpeg** (for remuxing streams into standard MP4)
 
 #### 1. Quick Launch
 ```bash
@@ -194,11 +175,11 @@ On Android 11+, system Scoped Storage can prevent arbitrary file creation under 
 Make sure the Android NDK and `cargo-ndk` are installed:
 ```bash
 cargo install cargo-ndk
-rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+rustup target add aarch64-linux-android x86_64-linux-android
 
-# Build native libraries with symbol stripping and 16 KB page-size alignment
-RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384 --remap-path-prefix=$HOME=/workspace" cargo ndk \
-  -t arm64-v8a -t armeabi-v7a -t x86_64 \
+# Build native libraries with symbol stripping
+RUSTFLAGS="--remap-path-prefix=$HOME=/workspace" cargo ndk \
+  -t arm64-v8a -t x86_64 \
   -o android/app/src/main/jniLibs \
   build --release
 ```
