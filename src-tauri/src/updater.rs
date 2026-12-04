@@ -5,6 +5,7 @@ use std::fs;
 #[cfg(not(target_os = "android"))]
 use std::path::Path;
 use std::sync::Arc;
+#[cfg(not(target_os = "android"))]
 use std::time::Duration;
 
 use crate::runner::Runner;
@@ -458,7 +459,7 @@ fn apply_windows_exe(bytes: &[u8], runner: Arc<Runner>) -> Result<ApplyUpdateRes
     })
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(not(target_os = "windows"), not(target_os = "android")))]
 fn apply_windows_exe(_bytes: &[u8], _runner: Arc<Runner>) -> Result<ApplyUpdateResult, String> {
     Err("Windows .exe update is only supported on Windows".to_string())
 }
@@ -491,7 +492,7 @@ fn apply_windows_msi(bytes: &[u8], runner: Arc<Runner>) -> Result<ApplyUpdateRes
     })
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(not(target_os = "windows"), not(target_os = "android")))]
 fn apply_windows_msi(_bytes: &[u8], _runner: Arc<Runner>) -> Result<ApplyUpdateResult, String> {
     Err("Windows .msi update is only supported on Windows".to_string())
 }
@@ -530,7 +531,7 @@ fn apply_linux_appimage(bytes: &[u8], runner: Arc<Runner>) -> Result<ApplyUpdate
     })
 }
 
-#[cfg(any(not(unix), target_os = "android"))]
+#[cfg(all(not(unix), not(target_os = "android")))]
 fn apply_linux_appimage(_bytes: &[u8], _runner: Arc<Runner>) -> Result<ApplyUpdateResult, String> {
     Err("Linux AppImage update is only supported on Linux".to_string())
 }

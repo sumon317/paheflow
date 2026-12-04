@@ -65,7 +65,7 @@ jobs:
           npm run build
 
       - name: Initialize Tauri Android project
-        run: npx --yes @tauri-apps/cli android init --ci --skip-targets-install
+        run: npm run tauri -- android init --ci --skip-targets-install
 
       - name: Prepare Android signing keystore
         env:
@@ -81,7 +81,7 @@ jobs:
           echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/paheflow-release.jks"
 
       - name: Build Android APK with Tauri CLI
-        run: npx --yes @tauri-apps/cli android build --apk --ci
+        run: npm run tauri -- android build --apk --ci
 
       - name: Align, sign and verify APK
         env:

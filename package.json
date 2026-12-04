@@ -10,10 +10,11 @@
     "start": "NODE_ENV=production node server.ts",
     "lint": "tsc --noEmit",
     "test:parity": "node --test tests/api-parity.test.mjs",
-    "tauri:dev": "npm run build && npx @tauri-apps/cli dev",
-    "dist:win": "npx @tauri-apps/cli build --bundles nsis,msi",
-    "dist:win-exe": "npx @tauri-apps/cli build --bundles nsis",
-    "dist:win-msi": "npx @tauri-apps/cli build --bundles msi"
+    "tauri": "tauri",
+    "tauri:dev": "npm run build && tauri dev",
+    "dist:win": "tauri build --bundles nsis,msi",
+    "dist:win-exe": "tauri build --bundles nsis",
+    "dist:win-msi": "tauri build --bundles msi"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.5",
@@ -31,6 +32,7 @@
     "vite": "^8.4.1"
   },
   "devDependencies": {
+    "@tauri-apps/cli": "^2.13.0",
     "@types/express": "^5.0.0",
     "@types/node": "^22.10.2",
     "tsx": "^4.19.2",

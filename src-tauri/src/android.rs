@@ -9,7 +9,6 @@ use std::time::Duration;
 fn build_android_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
-        .cookie_store(true)
         .build()
         .map_err(|e| format!("Failed creating Android HTTP client: {e}"))
 }
