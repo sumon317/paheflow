@@ -38,7 +38,9 @@ jobs:
 
       - name: Install web build dependencies & compile React frontend
         run: |
-          npm ci
+          # npm ci on Windows misses platform-specific rolldown optional bindings
+          # when the lockfile was generated on Linux; npm install resolves them.
+          npm install
           npm run build
 
       - name: Build pure-Rust Tauri v2 Windows .exe (NSIS) and .msi (WiX) installers
@@ -94,5 +96,5 @@ jobs:
           if ($exists) {
             gh release upload $tag @assets --clobber
           } else {
-            gh release create $tag @assets --title $tag --generate-notes
+            gh release create $tag @assets --title $tag --generate-notes --prerelease
           }

@@ -5,7 +5,7 @@ import path from 'node:path';
 export const DEFAULT_FRAGMENTS = 16;
 export const MIN_FRAGMENTS = 1;
 export const MAX_FRAGMENTS = 64;
-export const APP_VERSION = '2.0.7';
+export const APP_VERSION = '2.0.8';
 export const DEFAULT_UA =
   process.platform === 'win32'
     ? 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:158.0) Gecko/20100101 Firefox/158.0'
