@@ -236,7 +236,24 @@ describe('Shared API Contract — Live Behavioral Parity', () => {
     });
     assert.equal(addRes.status, 200);
     const added = await addRes.json();
+    assert.equal(added.job.queueHold, true);
     assert.ok(Array.isArray(added.job.queue) && added.job.queue.some((q) => q.slug === 'parity-test-slug'));
+
+    const addSecondRes = await fetch(`${baseUrl}/api/queue`, {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({ slug: 'parity-test-slug-2', title: 'Parity Test Anime 2', episodes: '1' }),
+    });
+    assert.equal(addSecondRes.status, 200);
+
+    const removeRes = await fetch(`${baseUrl}/api/queue/remove`, {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({ slug: 'parity-test-slug-2' }),
+    });
+    assert.equal(removeRes.status, 200);
+    const removed = await removeRes.json();
+    assert.ok(!removed.job.queue.some((q) => q.slug === 'parity-test-slug-2'));
 
     const clearRes = await fetch(`${baseUrl}/api/queue/clear`, {
       method: 'POST',

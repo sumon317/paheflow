@@ -282,6 +282,7 @@ pub fn write_config(mut cfg: AppConfig) -> Result<AppConfig, String> {
 
     let mut replace_err = None;
     for attempt in 0..3 {
+        let _ = attempt;
         match fs::rename(&tmp_path, &path) {
             Ok(()) => {
                 replace_err = None;
