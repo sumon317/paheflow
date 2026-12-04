@@ -92,9 +92,14 @@ jobs:
           set -euo pipefail
           mkdir -p release-assets
           BUILD_TOOLS=$(dirname "$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -name zipalign | sort -V | tail -n 1)")
-          UNSIGNED=$(find src-tauri/gen/android/app/build/outputs/apk/release -type f -name '*-unsigned.apk' | head -n 1)
+          UNSIGNED=$(find src-tauri/gen/android -type f -name '*-unsigned.apk' | head -n 1)
           if [ -z "$UNSIGNED" ]; then
-            UNSIGNED=$(find src-tauri/gen/android/app/build/outputs/apk/release -type f -name '*.apk' | head -n 1)
+            UNSIGNED=$(find src-tauri/gen/android -type f -name '*.apk' | head -n 1)
+          fi
+          if [ -z "$UNSIGNED" ]; then
+            echo "No APK found in src-tauri/gen/android" >&2
+            find src-tauri/gen/android -type f -name '*.apk' 2>/dev/null || true
+            exit 1
           fi
           echo "Unsigned APK: $UNSIGNED"
           "$BUILD_TOOLS/zipalign" -p -f 4 "$UNSIGNED" "$RUNNER_TEMP/aligned.apk"
