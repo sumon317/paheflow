@@ -8,12 +8,14 @@ build and pin a separate curl-impersonate binary just to talk to Cloudflare.
 from __future__ import annotations
 
 import os
+import re
 import sys
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
 from curl_cffi import __version__ as CURL_CFFI_VERSION
 from curl_cffi import requests
+from curl_cffi.requests import BrowserType
 from curl_cffi.requests.exceptions import Timeout
 
 from . import __version__
@@ -62,6 +64,7 @@ class Options:
     silent: bool = False
     show_error: bool = False
     compressed: bool = False
+    impersonate: str = ""
     connect_timeout: float = DEFAULT_CONNECT_TIMEOUT
     max_time: float = DEFAULT_MAX_TIME
     show_version: bool = False
@@ -82,6 +85,7 @@ _VALUE_LONG = {
     "--request": "method",
     "--data": "data",
     "--data-raw": "data_raw",
+    "--impersonate": "impersonate",
     "--connect-timeout": "connect_timeout",
     "--max-time": "max_time",
 }
@@ -185,6 +189,8 @@ def parse_args(argv: list[str]) -> Options:
                     opts.show_error = True
                 elif short == "L":
                     opts.follow = True
+                elif short == "f":
+                    opts.fail = True
                 elif short == "V":
                     opts.show_version = True
                 elif short == "h":
@@ -235,6 +241,50 @@ def _cookie_pairs(value: str) -> list[tuple[str, str]]:
     return pairs
 
 
+def _choose_impersonate(opts: Options) -> str:
+    if opts.impersonate:
+        return opts.impersonate
+    env_override = os.environ.get("ANIMEPAHE_CURL_IMPERSONATE", "").strip()
+    if env_override:
+        return env_override
+
+    ua = opts.user_agent
+    if not ua:
+        for name, value in opts.headers:
+            if name.lower() == "user-agent":
+                ua = value
+                break
+
+    ua_lower = ua.lower()
+    if "firefox/" in ua_lower:
+        ff_profiles: list[tuple[int, str]] = []
+        for bt in BrowserType:
+            val = bt.value
+            m = re.fullmatch(r"firefox(\d+)", val)
+            if m:
+                ff_profiles.append((int(m.group(1)), val))
+        if ff_profiles:
+            ff_profiles.sort()
+            ua_match = re.search(r"firefox/(\d+)", ua_lower)
+            if ua_match:
+                wanted = int(ua_match.group(1))
+                for ver, name in ff_profiles:
+                    if ver == wanted:
+                        return name
+            return ff_profiles[-1][1]
+        return "firefox"
+
+    if (
+        "safari/" in ua_lower
+        and "chrome/" not in ua_lower
+        and "chromium/" not in ua_lower
+        and "edg/" not in ua_lower
+    ):
+        return "safari"
+
+    return DEFAULT_IMPERSONATE
+
+
 def _perform(opts: Options) -> int:
     headers = list(opts.headers)
     header_names = {name.lower() for name, _ in headers}
@@ -245,7 +295,7 @@ def _perform(opts: Options) -> int:
     if not host:
         raise UsageError(f"invalid URL: {opts.url!r}")
 
-    impersonate = os.environ.get("ANIMEPAHE_CURL_IMPERSONATE", DEFAULT_IMPERSONATE)
+    impersonate = _choose_impersonate(opts)
     session = requests.Session(impersonate=impersonate)
     try:
         if opts.cookie and "cookie" not in header_names:

@@ -26,12 +26,10 @@ use crate::client::HttpClient;
 use crate::config::{public_config, read_config, resource_dir, write_config, PublicConfig};
 use crate::library;
 use crate::runner::Runner;
-use crate::stream::{StreamManager, StreamProxyError, StreamResolveRequest};
 
 pub struct AppState {
     pub client: HttpClient,
     pub runner: Arc<Runner>,
-    pub stream_manager: Arc<StreamManager>,
     pub token: String,
 }
 
@@ -88,20 +86,12 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/open", post(post_open))
         .route("/api/check-update", get(get_check_update))
+        .route("/api/apply-update", post(post_apply_update))
         .route("/api/test-connection", post(post_test_connection))
         .route("/api/pick-folder", post(post_pick_folder))
         .route("/api/sync-credentials", post(post_sync_credentials))
         .route("/api/auto-detect-cookie", post(post_auto_detect_cookie))
         .route("/api/open-cf-page", post(post_open_cf_page))
-        .route("/api/stream/resolve", post(post_stream_resolve))
-        .route("/api/stream/close", post(post_stream_close))
-        .route(
-            "/api/stream/hls/:id/playlist.m3u8",
-            get(get_stream_playlist),
-        )
-        .route("/api/stream/hls/:id/key/:idx", get(get_stream_key))
-        .route("/api/stream/hls/:id/map/:idx", get(get_stream_map))
-        .route("/api/stream/hls/:id/seg/:idx", get(get_stream_segment))
         .layer(extension_cors())
         .layer(middleware::from_fn(validate_host))
         .with_state(state)
@@ -180,23 +170,49 @@ fn check_token_any(headers: &HeaderMap, query: &HashMap<String, String>, state: 
             .unwrap_or(false)
 }
 
-async fn serve_index(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let path = resource_dir().join("static").join("index.html");
-    match fs::read_to_string(&path) {
-        Ok(html) => {
-            let replaced = html.replace("__APP_TOKEN__", &state.token);
-            Response::builder()
-                .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-                .header(header::CACHE_CONTROL, "no-store")
-                .header("X-Content-Type-Options", "nosniff")
-                .body(Body::from(replaced))
-                .unwrap()
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| {
+            s.split(',').any(|enc| {
+                enc.trim().eq_ignore_ascii_case("gzip")
+                    || enc.trim().to_ascii_lowercase().starts_with("gzip;")
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn has_explicit_resource_override() -> bool {
+    std::env::var_os("ANIMEPAHE_GUI_RESOURCES")
+        .map(|v| !v.is_empty())
+        .unwrap_or(false)
+}
+
+async fn serve_index(headers: HeaderMap, State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let disk_html = if has_explicit_resource_override() {
+        fs::read_to_string(resource_dir().join("static").join("index.html")).ok()
+    } else {
+        None
+    };
+
+    let html = disk_html.unwrap_or_else(|| crate::assets::INDEX_HTML_MIN.to_string());
+    let replaced = html.replace("__APP_TOKEN__", &state.token);
+
+    let mut builder = Response::builder()
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::VARY, "Accept-Encoding")
+        .header("X-Content-Type-Options", "nosniff");
+
+    if accepts_gzip(&headers) {
+        if let Some(gz) = crate::assets::gzip_dynamic(replaced.as_bytes()) {
+            builder = builder.header(header::CONTENT_ENCODING, "gzip");
+            return builder.body(Body::from(gz)).unwrap();
         }
-        Err(_) => Response::builder()
-            .status(StatusCode::NOT_FOUND)
-            .body(Body::from("index.html not found"))
-            .unwrap(),
     }
+
+    builder.body(Body::from(replaced)).unwrap()
 }
 
 /// Resolve a request path below `static/`, rejecting traversal and symlink
@@ -217,11 +233,58 @@ fn resolve_static_file(raw_path: &str) -> Option<PathBuf> {
     resolve_static_in(&resource_dir().join("static"), raw_path)
 }
 
+fn should_gzip_mime(mime: &str) -> bool {
+    mime.starts_with("text/")
+        || mime.contains("javascript")
+        || mime.contains("json")
+        || mime.contains("svg")
+}
+
+fn serve_embedded_asset(headers: &HeaderMap, asset: crate::assets::EmbeddedAsset) -> Response {
+    if let Some(if_none_match) = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+    {
+        if if_none_match.trim() == asset.etag {
+            return Response::builder()
+                .status(StatusCode::NOT_MODIFIED)
+                .header(header::ETAG, asset.etag)
+                .header(header::CACHE_CONTROL, "no-cache")
+                .header(header::VARY, "Accept-Encoding")
+                .body(Body::empty())
+                .unwrap();
+        }
+    }
+
+    let mut builder = Response::builder()
+        .header(header::CONTENT_TYPE, asset.content_type)
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header(header::ETAG, asset.etag)
+        .header(header::VARY, "Accept-Encoding")
+        .header("X-Content-Type-Options", "nosniff");
+
+    if accepts_gzip(headers) {
+        builder = builder.header(header::CONTENT_ENCODING, "gzip");
+        builder.body(Body::from(asset.gzip)).unwrap()
+    } else {
+        builder.body(Body::from(asset.raw)).unwrap()
+    }
+}
+
 async fn serve_static(
     headers: HeaderMap,
     axum::extract::Path(path): axum::extract::Path<String>,
 ) -> impl IntoResponse {
+    if !has_explicit_resource_override() {
+        if let Some(asset) = crate::assets::lookup_static(&path) {
+            return serve_embedded_asset(&headers, asset);
+        }
+    }
+
     let Some(file_path) = resolve_static_file(&path) else {
+        if let Some(asset) = crate::assets::lookup_static(&path) {
+            return serve_embedded_asset(&headers, asset);
+        }
         return Response::builder()
             .status(StatusCode::NOT_FOUND)
             .body(Body::from("Static file not found"))
@@ -249,6 +312,7 @@ async fn serve_static(
                 .status(StatusCode::NOT_MODIFIED)
                 .header(header::ETAG, tag.as_str())
                 .header(header::CACHE_CONTROL, "no-cache")
+                .header(header::VARY, "Accept-Encoding")
                 .body(Body::empty())
                 .unwrap();
         }
@@ -260,9 +324,16 @@ async fn serve_static(
             let mut builder = Response::builder()
                 .header(header::CONTENT_TYPE, mime.as_ref())
                 .header(header::CACHE_CONTROL, "no-cache")
+                .header(header::VARY, "Accept-Encoding")
                 .header("X-Content-Type-Options", "nosniff");
             if let Some(ref tag) = etag {
                 builder = builder.header(header::ETAG, tag.as_str());
+            }
+            if accepts_gzip(&headers) && should_gzip_mime(mime.as_ref()) {
+                if let Some(gz) = crate::assets::gzip_dynamic(&bytes) {
+                    builder = builder.header(header::CONTENT_ENCODING, "gzip");
+                    return builder.body(Body::from(gz)).unwrap();
+                }
             }
             builder.body(Body::from(bytes)).unwrap()
         }
@@ -325,8 +396,8 @@ fn deps_payload() -> serde_json::Value {
 
 #[cfg(not(target_os = "android"))]
 fn deps_payload() -> serde_json::Value {
-    let has_ffmpeg = which::which("ffmpeg").is_ok();
-    let has_mpv = which::which("mpv").is_ok();
+    let ffmpeg_path = crate::hls::find_ffmpeg();
+    let mpv_path = which::which("mpv").ok();
     let cf_client = HttpClient::find_cf_client();
 
     serde_json::json!([
@@ -348,18 +419,31 @@ fn deps_payload() -> serde_json::Value {
             "path": "native-rust"
         },
         {
-            "name": "ffmpeg",
-            "purpose": "Merging video and audio streams",
+            "name": "Stream Assembler",
+            "purpose": "Built-in MPEG-TS to MP4 multiplexer (no external ffmpeg required)",
             "required": true,
-            "found": has_ffmpeg,
-            "path": if has_ffmpeg { "ffmpeg" } else { "" }
+            "found": true,
+            "path": "native-rust"
+        },
+        {
+            "name": "ffmpeg",
+            "purpose": "Optional fallback for non-H.264/AAC stream remuxing",
+            "required": false,
+            "found": ffmpeg_path.is_some(),
+            "path": ffmpeg_path
+                .as_ref()
+                .map(|path| path.to_string_lossy().to_string())
+                .unwrap_or_default()
         },
         {
             "name": "mpv",
             "purpose": "Optional: play a playlist link",
             "required": false,
-            "found": has_mpv,
-            "path": if has_mpv { "mpv" } else { "" }
+            "found": mpv_path.is_some(),
+            "path": mpv_path
+                .as_ref()
+                .map(|path| path.to_string_lossy().to_string())
+                .unwrap_or_default()
         }
     ])
 }
@@ -389,31 +473,64 @@ async fn post_config(
     headers: HeaderMap,
     State(state): State<Arc<AppState>>,
     Json(body): Json<serde_json::Value>,
-) -> Result<Json<PublicConfig>, StatusCode> {
+) -> Result<Json<PublicConfig>, (StatusCode, Json<serde_json::Value>)> {
     if !check_token(&headers, &state) {
-        return Err(StatusCode::FORBIDDEN);
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Invalid token" })),
+        ));
     }
 
     let mut current = read_config();
+    let previous_download_dir = current.download_dir.clone();
     if let Some(cf) = body.get("cf").and_then(|v| v.as_str()) {
         current.cf = cf.trim().to_string();
     }
     if let Some(ua) = body.get("ua").and_then(|v| v.as_str()) {
         current.ua = ua.trim().to_string();
     }
-    if let Some(frags) = body.get("concurrent_fragments").and_then(|v| v.as_u64()) {
+    if let Some(frags) = body
+        .get("concurrent_fragments")
+        .or_else(|| body.get("concurrentFragments"))
+        .and_then(|v| v.as_u64())
+    {
         current.concurrent_fragments = frags as usize;
     }
+    if let Some(eps) = body
+        .get("concurrent_episodes")
+        .or_else(|| body.get("concurrentEpisodes"))
+        .and_then(|v| v.as_u64())
+    {
+        current.concurrent_episodes = eps as usize;
+    }
+    let mut download_dir_changed = false;
     if let Some(ddir) = body.get("download_dir").and_then(|v| v.as_str()) {
-        let trimmed = ddir.trim();
-        if trimmed.is_empty() {
-            current.download_dir = None;
-        } else {
-            current.download_dir = Some(trimmed.to_string());
+        let normalized = crate::config::normalize_download_dir_input(ddir);
+        if normalized != previous_download_dir {
+            current.download_dir = normalized;
+            download_dir_changed = true;
         }
     }
 
-    let saved = write_config(current).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if download_dir_changed && current.download_dir.is_some() {
+        let resolved = crate::config::resolve_download_dir(&current);
+        let default_dir = crate::config::default_download_dir();
+        if resolved != default_dir {
+            if let Err(e) = crate::config::check_dir_writable(&resolved) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": e })),
+                ));
+            }
+        }
+    }
+
+    let saved = write_config(current).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        )
+    })?;
     Ok(Json(public_config(&saved)))
 }
 
@@ -535,7 +652,7 @@ async fn get_check_update(
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
 
-    let repo = std::env::var("PAHEFLOW_REPO").unwrap_or_else(|_| "sumon317/paheflow".to_string());
+    let repo = crate::updater::default_repo();
     let url = format!("https://api.github.com/repos/{}/releases/latest", repo);
     let resp = match client.get(url).send().await {
         Ok(r) => r,
@@ -582,20 +699,12 @@ async fn get_check_update(
         .and_then(|v| v.as_str())
         .unwrap_or("");
 
-    let mut apk_url = None;
-    if let Some(assets) = release.get("assets").and_then(|v| v.as_array()) {
-        for asset in assets {
-            if let Some(name) = asset.get("name").and_then(|v| v.as_str()) {
-                if name.ends_with(".apk") {
-                    if let Some(dl_url) = asset.get("browser_download_url").and_then(|v| v.as_str())
-                    {
-                        apk_url = Some(dl_url.to_string());
-                        break;
-                    }
-                }
-            }
-        }
-    }
+    let empty_assets: Vec<serde_json::Value> = Vec::new();
+    let assets = release
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .unwrap_or(&empty_assets);
+    let selected = crate::updater::select_release_asset(assets);
 
     let is_newer = is_version_newer(clean_tag, current_version);
 
@@ -607,8 +716,73 @@ async fn get_check_update(
         "title": title,
         "notes": body,
         "html_url": html_url,
-        "apk_url": apk_url
+        "apk_url": selected.apk_url,
+        "platform": selected.platform,
+        "asset_kind": selected.asset_kind,
+        "asset_name": selected.asset_name,
+        "asset_url": selected.asset_url,
+        "sha256_url": selected.sha256_url,
+        "can_self_update": selected.can_self_update
     })))
+}
+
+async fn post_apply_update(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    if !check_token(&headers, &state) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "ok": false, "error": "Invalid token" })),
+        ));
+    }
+
+    let asset_url = body
+        .get("asset_url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": "Missing asset_url" })),
+            )
+        })?;
+    let sha256_url = body
+        .get("sha256_url")
+        .and_then(|v| v.as_str())
+        .map(str::trim);
+    let asset_kind = body
+        .get("asset_kind")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": "Missing asset_kind" })),
+            )
+        })?;
+
+    match crate::updater::apply_desktop_update(
+        asset_url,
+        sha256_url,
+        asset_kind,
+        state.runner.clone(),
+    )
+    .await
+    {
+        Ok(res) => Ok(Json(serde_json::json!({
+            "ok": true,
+            "restarting": res.restarting,
+            "message": res.message
+        }))),
+        Err(err) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err })),
+        )),
+    }
 }
 
 async fn get_catalog(
@@ -722,6 +896,25 @@ async fn post_latest_meta(
     Ok(Json(serde_json::json!({ "ok": true, "items": items })))
 }
 
+fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+        return Some("image/png");
+    }
+    if bytes.len() >= 6 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && (&bytes[4..12] == b"ftypavif" || &bytes[4..12] == b"ftypavis") {
+        return Some("image/avif");
+    }
+    None
+}
+
 async fn get_thumbnail(
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
@@ -799,21 +992,15 @@ async fn get_thumbnail(
         .filter(|e| *e == "jpg" || *e == "jpeg" || *e == "png" || *e == "webp")
         .unwrap_or("jpg");
 
-    let mime_type = match ext {
-        "png" => "image/png",
-        "webp" => "image/webp",
-        _ => "image/jpeg",
-    };
-
     let thumb_dir = crate::config::cache_dir().join("thumbs");
     let _ = fs::create_dir_all(&thumb_dir);
     let cache_file = thumb_dir.join(format!("{:016x}.{}", hash_val, ext));
 
     if let Ok(bytes) = fs::read(&cache_file) {
-        if !bytes.is_empty() {
+        if let Some(cached_mime) = detect_image_mime(&bytes) {
             return Response::builder()
                 .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, mime_type)
+                .header(header::CONTENT_TYPE, cached_mime)
                 .header(header::CACHE_CONTROL, "public, max-age=2592000, immutable")
                 .body(Body::from(bytes))
                 .unwrap_or_else(|_| {
@@ -851,16 +1038,27 @@ async fn get_thumbnail(
     candidates.dedup();
 
     let cfg = read_config();
-    let mut fetched_data: Option<(Vec<u8>, String)> = None;
+    let mut fetched_data: Option<(Vec<u8>, &'static str)> = None;
 
     for cand in candidates {
-        if let Ok((bytes, content_type)) = state
+        if let Ok((bytes, _)) = state
             .client
             .fetch_bytes(&cand, Some("https://animepahe.pw/"), &cfg)
             .await
         {
-            if !bytes.is_empty() {
-                fetched_data = Some((bytes, content_type));
+            if let Some(detected_mime) = detect_image_mime(&bytes) {
+                fetched_data = Some((bytes, detected_mime));
+                break;
+            }
+        }
+
+        if let Ok(bytes) = state
+            .client
+            .fetch_binary(&cand, Some("https://animepahe.pw/"), &cfg)
+            .await
+        {
+            if let Some(detected_mime) = detect_image_mime(&bytes) {
+                fetched_data = Some((bytes, detected_mime));
                 break;
             }
         }
@@ -1235,9 +1433,10 @@ async fn get_episode_options(
     let mut slug = query.get("slug").cloned().unwrap_or_default();
     let title_param = query.get("title").cloned();
     let episode = query.get("episode").cloned().unwrap_or_default();
+    let audio_param = query.get("audio").cloned().unwrap_or_default();
     let cfg = read_config();
 
-    let mut res = api::available_options(&state.client, &slug, &episode, &cfg).await;
+    let mut res = api::available_options(&state.client, &slug, &episode, &audio_param, &cfg).await;
     if let Err(ref e) = res {
         if api::is_rotated_or_missing_error(e) {
             if let Some(new_slug) =
@@ -1248,7 +1447,8 @@ async fn get_episode_options(
                     slug, new_slug
                 );
                 slug = new_slug;
-                res = api::available_options(&state.client, &slug, &episode, &cfg).await;
+                res = api::available_options(&state.client, &slug, &episode, &audio_param, &cfg)
+                    .await;
             }
         }
     }
@@ -1491,9 +1691,10 @@ async fn post_queue_resume(
             Json(serde_json::json!({ "error": "Invalid token" })),
         ));
     }
-    state.runner.resume().await;
+    let resumed = state.runner.queue_resume_all().await;
     let mut payload = queue_payload(&state).await;
     payload["ok"] = serde_json::json!(true);
+    payload["resumed"] = serde_json::json!(resumed);
     Ok(Json(payload))
 }
 
@@ -1897,71 +2098,241 @@ async fn post_pick_folder(
         ));
     }
 
-    let current = body.get("current").and_then(|v| v.as_str()).unwrap_or("");
-    let initial = if current.is_empty() {
-        crate::config::default_download_dir()
-            .to_string_lossy()
-            .to_string()
-    } else {
-        current.to_string()
-    };
-
-    // Try KDE kdialog or GNOME zenity
-    if which::which("kdialog").is_ok() {
-        if let Ok(output) = tokio::process::Command::new("kdialog")
-            .arg("--getexistingdirectory")
-            .arg(&initial)
-            .output()
-            .await
-        {
-            if output.status.success() {
-                let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if !chosen.is_empty() {
-                    return Ok(Json(serde_json::json!({ "ok": true, "path": chosen })));
-                }
+    let raw_current = body.get("current").and_then(|v| v.as_str()).unwrap_or("");
+    let initial_candidate = crate::config::normalize_download_dir_input(raw_current)
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(crate::config::default_download_dir);
+    let mut existing_initial = initial_candidate.clone();
+    while !existing_initial.exists() {
+        match existing_initial.parent() {
+            Some(p) if !p.as_os_str().is_empty() => existing_initial = p.to_path_buf(),
+            _ => {
+                existing_initial = crate::config::default_download_dir();
+                break;
             }
         }
     }
+    let initial = existing_initial.to_string_lossy().to_string();
 
-    if which::which("zenity").is_ok() {
-        if let Ok(output) = tokio::process::Command::new("zenity")
-            .arg("--file-selection")
-            .arg("--directory")
-            .arg(format!("--filename={}", initial))
-            .output()
-            .await
-        {
-            if output.status.success() {
+    // Native Windows folder browser dialog: prefer modern Explorer IFileOpenDialog
+    // (foregrounded onto the active window) and fall back to FolderBrowserDialog.
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+        let ps_script = r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'Stop'
+$init = $env:PAHEFLOW_PICK_INITIAL
+$picked = $null
+try {
+    $code = @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class PaheFlowFolderPicker {
+    [ComImport, Guid("DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7")]
+    private class FileOpenDialogRCW {}
+
+    [ComImport, Guid("42f85136-db7e-439c-85f1-e4075d135fc8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IFileOpenDialog {
+        [PreserveSig] int Show(IntPtr hwndOwner);
+        void SetFileTypes(uint cFileTypes, IntPtr rgFilterSpec);
+        void SetFileTypeIndex(uint iFileType);
+        void GetFileTypeIndex(out uint piFileType);
+        void Advise(IntPtr pfde, out uint pdwCookie);
+        void Unadvise(uint dwCookie);
+        void SetOptions(uint fos);
+        void GetOptions(out uint pfos);
+        void SetDefaultFolder(IShellItem psi);
+        void SetFolder(IShellItem psi);
+        void GetFolder(out IShellItem ppsi);
+        void GetCurrentSelection(out IShellItem ppsi);
+        void SetFileName([MarshalAs(UnmanagedType.LPWStr)] string pszName);
+        void GetFileName([MarshalAs(UnmanagedType.LPWStr)] out string pszName);
+        void SetTitle([MarshalAs(UnmanagedType.LPWStr)] string pszTitle);
+        void SetOkButtonLabel([MarshalAs(UnmanagedType.LPWStr)] string pszText);
+        void SetFileNameLabel([MarshalAs(UnmanagedType.LPWStr)] string pszLabel);
+        void GetResult(out IShellItem ppsi);
+        void AddPlace(IShellItem psi, int alignment);
+        void SetDefaultExtension([MarshalAs(UnmanagedType.LPWStr)] string pszDefaultExtension);
+        void Close(int hr);
+        void SetClientGuid(ref Guid guid);
+        void ClearClientData();
+        void SetFilter(IntPtr pFilter);
+        void GetResults(out IntPtr ppenum);
+        void GetSelectedItems(out IntPtr ppsai);
+    }
+
+    [ComImport, Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IShellItem {
+        void BindToHandler(IntPtr pbc, ref Guid bhid, ref Guid riid, out IntPtr ppv);
+        void GetParent(out IShellItem ppsi);
+        void GetDisplayName(uint sigdnName, [MarshalAs(UnmanagedType.LPWStr)] out string ppszName);
+        void GetAttributes(uint sfgaoMask, out uint psfgaoAttribs);
+        void Compare(IShellItem psi, uint hint, out int piOrder);
+    }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
+    private static extern void SHCreateItemFromParsingName(string pszPath, IntPtr pbc, ref Guid riid, out IShellItem ppv);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+
+    public static string PickFolder(string initialPath, string title) {
+        var dlg = (IFileOpenDialog)new FileOpenDialogRCW();
+        uint options;
+        dlg.GetOptions(out options);
+        dlg.SetOptions(options | 0x20u | 0x40u | 0x800u);
+        if (!string.IsNullOrEmpty(title)) dlg.SetTitle(title);
+        if (!string.IsNullOrEmpty(initialPath) && System.IO.Directory.Exists(initialPath)) {
+            try {
+                var iid = new Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE");
+                IShellItem folder;
+                SHCreateItemFromParsingName(initialPath, IntPtr.Zero, ref iid, out folder);
+                dlg.SetFolder(folder);
+            } catch {}
+        }
+        int hr = dlg.Show(GetForegroundWindow());
+        if (hr == 0) {
+            IShellItem item;
+            dlg.GetResult(out item);
+            string path;
+            item.GetDisplayName(0x80058000u, out path);
+            return path;
+        }
+        return null;
+    }
+}
+'@
+    Add-Type -TypeDefinition $code
+    $picked = [PaheFlowFolderPicker]::PickFolder($init, 'Select PaheFlow download folder')
+} catch {
+    Add-Type -AssemblyName System.Windows.Forms | Out-Null
+    [System.Windows.Forms.Application]::EnableVisualStyles()
+    $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+    $dlg.Description = 'Select PaheFlow download folder'
+    $dlg.ShowNewFolderButton = $true
+    if ($init -and (Test-Path -LiteralPath $init)) {
+        $dlg.SelectedPath = $init
+    }
+    $owner = New-Object System.Windows.Forms.Form
+    $owner.TopMost = $true
+    $owner.ShowInTaskbar = $false
+    $owner.Opacity = 0
+    $owner.StartPosition = 'CenterScreen'
+    $owner.Show()
+    $owner.Activate()
+    $res = $dlg.ShowDialog($owner)
+    $owner.Close()
+    $owner.Dispose()
+    if ($res -eq [System.Windows.Forms.DialogResult]::OK -and $dlg.SelectedPath) {
+        $picked = $dlg.SelectedPath
+    }
+}
+if ($picked) {
+    Write-Output $picked
+}
+"#;
+        let mut cmd = tokio::process::Command::new("powershell.exe");
+        cmd.creation_flags(CREATE_NO_WINDOW)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-STA",
+                "-Command",
+                ps_script,
+            ])
+            .env("PAHEFLOW_PICK_INITIAL", &initial);
+        match cmd.output().await {
+            Ok(output) if output.status.success() => {
                 let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
                 if !chosen.is_empty() {
-                    return Ok(Json(serde_json::json!({ "ok": true, "path": chosen })));
+                    Ok(Json(serde_json::json!({ "ok": true, "path": chosen })))
+                } else {
+                    Ok(Json(serde_json::json!({ "ok": true, "cancelled": true })))
                 }
             }
+            Ok(output) => {
+                let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                eprintln!("[Folder Picker] PowerShell dialog failed: {}", err);
+                Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "error": if err.is_empty() { "Native folder picker failed".to_string() } else { err }
+                    })),
+                ))
+            }
+            Err(e) => Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(
+                    serde_json::json!({ "error": format!("Failed to launch folder picker: {}", e) }),
+                ),
+            )),
         }
     }
 
-    // Try Python tkinter directory picker if available
-    if which::which("python3").is_ok() {
-        let script = format!(
-            "import tkinter, tkinter.filedialog as f; root = tkinter.Tk(); root.withdraw(); res = f.askdirectory(initialdir='{}'); print(res or '')",
-            initial.replace('\\', "\\\\").replace('\'', "\\'")
-        );
-        if let Ok(output) = tokio::process::Command::new("python3")
-            .arg("-c")
-            .arg(&script)
-            .output()
-            .await
-        {
-            if output.status.success() {
-                let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if !chosen.is_empty() {
-                    return Ok(Json(serde_json::json!({ "ok": true, "path": chosen })));
+    #[cfg(not(target_os = "windows"))]
+    {
+        // Try KDE kdialog or GNOME zenity
+        if which::which("kdialog").is_ok() {
+            if let Ok(output) = tokio::process::Command::new("kdialog")
+                .arg("--getexistingdirectory")
+                .arg(&initial)
+                .output()
+                .await
+            {
+                if output.status.success() {
+                    let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    if !chosen.is_empty() {
+                        return Ok(Json(serde_json::json!({ "ok": true, "path": chosen })));
+                    }
                 }
             }
         }
-    }
 
-    Ok(Json(serde_json::json!({ "ok": true, "cancelled": true })))
+        if which::which("zenity").is_ok() {
+            if let Ok(output) = tokio::process::Command::new("zenity")
+                .arg("--file-selection")
+                .arg("--directory")
+                .arg(format!("--filename={}", initial))
+                .output()
+                .await
+            {
+                if output.status.success() {
+                    let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    if !chosen.is_empty() {
+                        return Ok(Json(serde_json::json!({ "ok": true, "path": chosen })));
+                    }
+                }
+            }
+        }
+
+        // Try Python tkinter directory picker if available
+        for py_bin in ["python3", "python"] {
+            if let Ok(py_path) = which::which(py_bin) {
+                let script = "import os, tkinter, tkinter.filedialog as f; root = tkinter.Tk(); root.withdraw(); res = f.askdirectory(initialdir=os.environ.get('PAHEFLOW_PICK_INITIAL', '')); print(res or '')";
+                let mut cmd = tokio::process::Command::new(py_path);
+                if let Ok(output) = cmd
+                    .arg("-c")
+                    .arg(script)
+                    .env("PAHEFLOW_PICK_INITIAL", &initial)
+                    .output()
+                    .await
+                {
+                    if output.status.success() {
+                        let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                        if !chosen.is_empty() {
+                            return Ok(Json(serde_json::json!({ "ok": true, "path": chosen })));
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        Ok(Json(serde_json::json!({ "ok": true, "cancelled": true })))
+    }
 }
 
 async fn post_auto_detect_cookie(
@@ -1993,7 +2364,8 @@ async fn post_auto_detect_cookie(
                 "ok": true,
                 "config": public_config(&saved),
                 "source": detected.source,
-                "length": detected.cf.len()
+                "length": detected.cf.len(),
+                "fingerprint": detected.fingerprint()
             })));
         }
     }
@@ -2044,244 +2416,60 @@ async fn post_open_cf_page(
     }
 
     if !launched {
-        let _ = std::process::Command::new("xdg-open")
-            .arg(target_url)
-            .spawn();
+        #[cfg(target_os = "windows")]
+        {
+            for env_key in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+                if launched {
+                    break;
+                }
+                if let Some(base) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
+                    let base = std::path::PathBuf::from(base);
+                    for rel in [
+                        r"Mozilla Firefox\firefox.exe",
+                        r"LibreWolf\librewolf.exe",
+                        r"Waterfox\waterfox.exe",
+                        r"Ablaze Floorp\floorp.exe",
+                        r"Zen Browser\zen.exe",
+                    ] {
+                        let exe = base.join(rel);
+                        if exe.is_file()
+                            && std::process::Command::new(&exe)
+                                .arg(target_url)
+                                .spawn()
+                                .is_ok()
+                        {
+                            launched = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !launched
+                && std::process::Command::new("rundll32.exe")
+                    .args(["url.dll,FileProtocolHandler", target_url])
+                    .spawn()
+                    .is_err()
+            {
+                let _ = std::process::Command::new("explorer.exe")
+                    .arg(target_url)
+                    .spawn();
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let _ = std::process::Command::new("open").arg(target_url).spawn();
+        }
+
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+        {
+            let _ = std::process::Command::new("xdg-open")
+                .arg(target_url)
+                .spawn();
+        }
     }
 
     Ok(Json(serde_json::json!({ "ok": true })))
-}
-
-async fn post_stream_resolve(
-    headers: HeaderMap,
-    State(state): State<Arc<AppState>>,
-    Json(payload): Json<StreamResolveRequest>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    if !check_token(&headers, &state) {
-        return Err((
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "error": "Invalid token" })),
-        ));
-    }
-
-    let cfg = read_config();
-    match state
-        .stream_manager
-        .resolve_episode(&state.client, &cfg, payload)
-        .await
-    {
-        Ok(resolved) => Ok(Json(serde_json::to_value(&resolved).unwrap_or_default())),
-        Err(err) => {
-            let status = if err.cf_challenge {
-                StatusCode::FORBIDDEN
-            } else if err.not_found {
-                StatusCode::NOT_FOUND
-            } else {
-                StatusCode::BAD_GATEWAY
-            };
-            Err((
-                status,
-                Json(serde_json::json!({
-                    "error": err.message,
-                    "cfChallenge": err.cf_challenge,
-                    "notFound": err.not_found,
-                })),
-            ))
-        }
-    }
-}
-
-async fn post_stream_close(
-    headers: HeaderMap,
-    State(state): State<Arc<AppState>>,
-    Json(payload): Json<serde_json::Value>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-    if !check_token(&headers, &state) {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    let id = payload
-        .get("streamId")
-        .or_else(|| payload.get("id"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim();
-    let closed = if id.is_empty() {
-        false
-    } else {
-        state.stream_manager.close_session(id).await
-    };
-    Ok(Json(serde_json::json!({ "ok": true, "closed": closed })))
-}
-
-fn stream_proxy_error_response(err: StreamProxyError) -> Response<Body> {
-    match err {
-        StreamProxyError::NotFound(msg) => (
-            StatusCode::NOT_FOUND,
-            [(header::CONTENT_TYPE, "application/json")],
-            serde_json::json!({ "error": msg }).to_string(),
-        )
-            .into_response(),
-        StreamProxyError::Upstream { status, message } => {
-            let code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
-            (
-                code,
-                [(header::CONTENT_TYPE, "application/json")],
-                serde_json::json!({ "error": message }).to_string(),
-            )
-                .into_response()
-        }
-    }
-}
-
-fn parse_stream_index(raw: &str, suffix: &str) -> Option<usize> {
-    let trimmed = raw.strip_suffix(suffix).unwrap_or(raw);
-    trimmed.parse::<usize>().ok()
-}
-
-async fn get_stream_playlist(
-    headers: HeaderMap,
-    axum::extract::Path(id): axum::extract::Path<String>,
-    Query(query): Query<HashMap<String, String>>,
-    State(state): State<Arc<AppState>>,
-) -> Response<Body> {
-    if !check_token_any(&headers, &query, &state) {
-        return (
-            StatusCode::FORBIDDEN,
-            [(header::CONTENT_TYPE, "application/json")],
-            r#"{"error":"Invalid token"}"#,
-        )
-            .into_response();
-    }
-
-    match state
-        .stream_manager
-        .render_playlist(&id, &state.token)
-        .await
-    {
-        Some(body) => Response::builder()
-            .status(StatusCode::OK)
-            .header(
-                header::CONTENT_TYPE,
-                "application/vnd.apple.mpegurl; charset=utf-8",
-            )
-            .header(header::CACHE_CONTROL, "no-store")
-            .body(Body::from(body))
-            .unwrap(),
-        None => (
-            StatusCode::NOT_FOUND,
-            [(header::CONTENT_TYPE, "application/json")],
-            r#"{"error":"Stream session not found or expired"}"#,
-        )
-            .into_response(),
-    }
-}
-
-async fn get_stream_key(
-    headers: HeaderMap,
-    axum::extract::Path((id, raw_idx)): axum::extract::Path<(String, String)>,
-    Query(query): Query<HashMap<String, String>>,
-    State(state): State<Arc<AppState>>,
-) -> Response<Body> {
-    if !check_token_any(&headers, &query, &state) {
-        return (
-            StatusCode::FORBIDDEN,
-            [(header::CONTENT_TYPE, "application/json")],
-            r#"{"error":"Invalid token"}"#,
-        )
-            .into_response();
-    }
-
-    let Some(idx) = parse_stream_index(&raw_idx, ".key") else {
-        return (
-            StatusCode::BAD_REQUEST,
-            [(header::CONTENT_TYPE, "application/json")],
-            r#"{"error":"Invalid key index"}"#,
-        )
-            .into_response();
-    };
-
-    match state.stream_manager.fetch_key(&id, idx).await {
-        Ok(bytes) => Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "application/octet-stream")
-            .header(header::CONTENT_LENGTH, bytes.len().to_string())
-            .header(header::CACHE_CONTROL, "private, max-age=3600")
-            .body(Body::from(bytes))
-            .unwrap(),
-        Err(err) => stream_proxy_error_response(err),
-    }
-}
-
-async fn get_stream_map(
-    headers: HeaderMap,
-    axum::extract::Path((id, raw_idx)): axum::extract::Path<(String, String)>,
-    Query(query): Query<HashMap<String, String>>,
-    State(state): State<Arc<AppState>>,
-) -> Response<Body> {
-    if !check_token_any(&headers, &query, &state) {
-        return (
-            StatusCode::FORBIDDEN,
-            [(header::CONTENT_TYPE, "application/json")],
-            r#"{"error":"Invalid token"}"#,
-        )
-            .into_response();
-    }
-
-    let Some(idx) = parse_stream_index(&raw_idx, ".mp4") else {
-        return (
-            StatusCode::BAD_REQUEST,
-            [(header::CONTENT_TYPE, "application/json")],
-            r#"{"error":"Invalid map index"}"#,
-        )
-            .into_response();
-    };
-
-    match state.stream_manager.fetch_map(&id, idx).await {
-        Ok(bytes) => Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "video/mp4")
-            .header(header::CONTENT_LENGTH, bytes.len().to_string())
-            .header(header::CACHE_CONTROL, "private, max-age=600")
-            .body(Body::from(bytes))
-            .unwrap(),
-        Err(err) => stream_proxy_error_response(err),
-    }
-}
-
-async fn get_stream_segment(
-    headers: HeaderMap,
-    axum::extract::Path((id, raw_idx)): axum::extract::Path<(String, String)>,
-    Query(query): Query<HashMap<String, String>>,
-    State(state): State<Arc<AppState>>,
-) -> Response<Body> {
-    if !check_token_any(&headers, &query, &state) {
-        return (
-            StatusCode::FORBIDDEN,
-            [(header::CONTENT_TYPE, "application/json")],
-            r#"{"error":"Invalid token"}"#,
-        )
-            .into_response();
-    }
-
-    let Some(idx) = parse_stream_index(&raw_idx, ".ts") else {
-        return (
-            StatusCode::BAD_REQUEST,
-            [(header::CONTENT_TYPE, "application/json")],
-            r#"{"error":"Invalid segment index"}"#,
-        )
-            .into_response();
-    };
-
-    match state.stream_manager.fetch_segment(&id, idx).await {
-        Ok(bytes) => Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "video/mp2t")
-            .header(header::CONTENT_LENGTH, bytes.len().to_string())
-            .header(header::CACHE_CONTROL, "private, max-age=600")
-            .body(Body::from(bytes))
-            .unwrap(),
-        Err(err) => stream_proxy_error_response(err),
-    }
 }
 
 async fn get_events(
@@ -2303,33 +2491,71 @@ async fn get_events(
         .unwrap_or(0);
 
     let stream = async_stream::stream! {
+        let mut last_sent_log_seq: u64 = after_seq;
+
         // Send initial backlog if after_seq requested
         let backlog = runner.logs_since(after_seq).await;
         for entry in backlog {
+            last_sent_log_seq = last_sent_log_seq.max(entry.seq);
             yield Ok(Event::default().event("log").id(entry.seq.to_string()).data(serde_json::to_string(&entry).unwrap_or_default()));
         }
 
         let mut ticker = tokio::time::interval(Duration::from_millis(400));
+        let mut last_rev: Option<u64> = None;
         let mut last_marker = String::new();
+        let mut last_sent_at = tokio::time::Instant::now() - Duration::from_secs(5);
+        let mut last_total_ep_items: usize = 0;
+        let mut last_running: Option<bool> = None;
 
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
+                    let rev = runner.state_revision();
+                    if last_rev == Some(rev) {
+                        continue;
+                    }
+                    if last_running == Some(true)
+                        && last_total_ep_items > 150
+                        && last_sent_at.elapsed() < Duration::from_millis(750)
+                    {
+                        continue;
+                    }
+                    last_rev = Some(rev);
+
                     let snap = runner.snapshot(false).await;
-                    let marker = serde_json::to_string(&snap).unwrap_or_default();
-                    if marker != last_marker {
-                        last_marker = marker;
-                        yield Ok(Event::default().event("state").data(serde_json::to_string(&snap).unwrap_or_default()));
-                        if !snap.running && snap.exit_code.is_some() {
-                            yield Ok(Event::default().event("done").data(serde_json::to_string(&snap).unwrap_or_default()));
+                    last_total_ep_items = snap.queue.iter().map(|e| e.episode_items.len()).sum();
+                    last_running = Some(snap.running);
+                    let payload = serde_json::to_string(&snap).unwrap_or_default();
+                    if payload != last_marker {
+                        last_marker = payload.clone();
+                        last_sent_at = tokio::time::Instant::now();
+                        let is_done = !snap.running && !snap.paused && snap.exit_code.is_some();
+                        if is_done {
+                            yield Ok(Event::default().event("state").data(payload.clone()));
+                            yield Ok(Event::default().event("done").data(payload));
+                        } else {
+                            yield Ok(Event::default().event("state").data(payload));
                         }
                     }
                 }
                 msg = rx.recv() => {
-                    if let Ok(entry_str) = msg {
-                        if let Ok(entry) = serde_json::from_str::<crate::runner::LogEntry>(&entry_str) {
-                            yield Ok(Event::default().event("log").id(entry.seq.to_string()).data(entry_str));
+                    match msg {
+                        Ok(entry_str) => {
+                            if let Ok(entry) = serde_json::from_str::<crate::runner::LogEntry>(&entry_str) {
+                                if entry.seq > last_sent_log_seq {
+                                    last_sent_log_seq = entry.seq;
+                                    yield Ok(Event::default().event("log").id(entry.seq.to_string()).data(entry_str));
+                                }
+                            }
                         }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            let missed = runner.logs_since(last_sent_log_seq).await;
+                            for entry in missed {
+                                last_sent_log_seq = last_sent_log_seq.max(entry.seq);
+                                yield Ok(Event::default().event("log").id(entry.seq.to_string()).data(serde_json::to_string(&entry).unwrap_or_default()));
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 }
             }
@@ -2355,7 +2581,6 @@ pub async fn serve_on_listener(
     let state = Arc::new(AppState {
         client,
         runner,
-        stream_manager: Arc::new(StreamManager::new()),
         token,
     });
 
@@ -2509,13 +2734,63 @@ mod tests {
     }
 
     #[test]
-    fn parse_stream_index_accepts_plain_and_suffixed_indices() {
-        assert_eq!(parse_stream_index("0.ts", ".ts"), Some(0));
-        assert_eq!(parse_stream_index("42.ts", ".ts"), Some(42));
-        assert_eq!(parse_stream_index("7", ".ts"), Some(7));
-        assert_eq!(parse_stream_index("0.mp4", ".mp4"), Some(0));
-        assert_eq!(parse_stream_index("3.key", ".key"), Some(3));
-        assert_eq!(parse_stream_index("abc.ts", ".ts"), None);
-        assert_eq!(parse_stream_index("-1.ts", ".ts"), None);
+    fn detect_image_mime_identifies_formats_and_rejects_html() {
+        assert_eq!(
+            detect_image_mime(b"RIFF\x24\x00\x00\x00WEBPVP8 "),
+            Some("image/webp")
+        );
+        assert_eq!(
+            detect_image_mime(b"\xFF\xD8\xFF\xE0\x00\x10JFIF"),
+            Some("image/jpeg")
+        );
+        assert_eq!(
+            detect_image_mime(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0d"),
+            Some("image/png")
+        );
+        assert_eq!(detect_image_mime(b"GIF89a\x01\x00"), Some("image/gif"));
+        assert_eq!(
+            detect_image_mime(b"\x00\x00\x00\x1cftypavif\x00\x00"),
+            Some("image/avif")
+        );
+        assert_eq!(detect_image_mime(b"<!DOCTYPE html><html>403</html>"), None);
+        assert_eq!(detect_image_mime(b""), None);
+    }
+
+    #[test]
+    fn accepts_gzip_parses_header_variants() {
+        let mut h = HeaderMap::new();
+        assert!(!accepts_gzip(&h));
+
+        h.insert(header::ACCEPT_ENCODING, "deflate, br".parse().unwrap());
+        assert!(!accepts_gzip(&h));
+
+        h.insert(
+            header::ACCEPT_ENCODING,
+            "gzip, deflate, br, zstd".parse().unwrap(),
+        );
+        assert!(accepts_gzip(&h));
+
+        h.insert(header::ACCEPT_ENCODING, "br, GZIP;q=0.8".parse().unwrap());
+        assert!(accepts_gzip(&h));
+    }
+
+    #[test]
+    fn serves_embedded_static_with_gzip_and_etag() {
+        let asset = crate::assets::lookup_static("app.js").unwrap();
+        let mut h = HeaderMap::new();
+        h.insert(header::ACCEPT_ENCODING, "gzip".parse().unwrap());
+        let resp = serve_embedded_asset(&h, asset);
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+
+        let asset2 = crate::assets::lookup_static("app.js").unwrap();
+        h.insert(header::IF_NONE_MATCH, asset2.etag.parse().unwrap());
+        let not_mod = serve_embedded_asset(&h, asset2);
+        assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
     }
 }

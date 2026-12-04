@@ -68,7 +68,17 @@ pub(crate) fn parse_bridge_response(raw_json: &str) -> Result<String, String> {
 }
 
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-fn android_webview_fetch_blocking(
+pub(crate) fn decode_bridge_bytes_response(raw_json: &str) -> Result<Vec<u8>, String> {
+    use base64::Engine as _;
+    let b64 = parse_bridge_response(raw_json)?;
+    base64::engine::general_purpose::STANDARD
+        .decode(b64.trim())
+        .map_err(|e| format!("Invalid Base64 from WebView bridge: {}", e))
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn android_webview_call_blocking(
+    method_name: &str,
     url: &str,
     referer: &str,
     cf_cookie: &str,
@@ -105,7 +115,7 @@ fn android_webview_fetch_blocking(
 
     let res = env.call_static_method(
         cls,
-        "fetch",
+        method_name,
         "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
         &[
             JValue::Object(&j_url),
@@ -117,20 +127,26 @@ fn android_webview_fetch_blocking(
 
     if env.exception_check().unwrap_or(false) {
         let _ = env.exception_clear();
-        return Err("AndroidHttpBridge.fetch threw a Java exception".to_string());
+        return Err(format!(
+            "AndroidHttpBridge.{} threw a Java exception",
+            method_name
+        ));
     }
 
-    let val = res.map_err(|e| format!("AndroidHttpBridge.fetch call failed: {}", e))?;
-    let obj = val
-        .l()
-        .map_err(|e| format!("AndroidHttpBridge.fetch return conversion failed: {}", e))?;
+    let val = res.map_err(|e| format!("AndroidHttpBridge.{} call failed: {}", method_name, e))?;
+    let obj = val.l().map_err(|e| {
+        format!(
+            "AndroidHttpBridge.{} return conversion failed: {}",
+            method_name, e
+        )
+    })?;
     let j_str = JString::from(obj);
     let json_str: String = env
         .get_string(&j_str)
         .map_err(|e| format!("Failed to read AndroidHttpBridge response string: {}", e))?
         .into();
 
-    parse_bridge_response(&json_str)
+    Ok(json_str)
 }
 
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -146,10 +162,73 @@ pub async fn android_webview_fetch(
     let user_agent = user_agent.to_string();
 
     tokio::task::spawn_blocking(move || {
-        android_webview_fetch_blocking(&url, &referer, &cf_cookie, &user_agent)
+        let raw = android_webview_call_blocking("fetch", &url, &referer, &cf_cookie, &user_agent)?;
+        parse_bridge_response(&raw)
     })
     .await
     .map_err(|e| format!("WebView HTTP bridge task panicked: {}", e))?
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub async fn android_webview_fetch_bytes(
+    url: &str,
+    referer: Option<&str>,
+    cf_cookie: &str,
+    user_agent: &str,
+) -> Result<Vec<u8>, String> {
+    let url = url.to_string();
+    let referer = referer.unwrap_or("").to_string();
+    let cf_cookie = cf_cookie.to_string();
+    let user_agent = user_agent.to_string();
+
+    tokio::task::spawn_blocking(move || {
+        let raw =
+            android_webview_call_blocking("fetchBytes", &url, &referer, &cf_cookie, &user_agent)?;
+        decode_bridge_bytes_response(&raw)
+    })
+    .await
+    .map_err(|e| format!("WebView HTTP bridge task panicked: {}", e))?
+}
+
+/// Tells the Android layer to generate a thumbnail for a finished download
+/// and to rescan it so it shows up in the gallery with a proper preview.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn android_post_download(path: &str) {
+    let vm = match JAVA_VM.get() {
+        Some(vm) => vm,
+        None => return,
+    };
+    let cls_ref = match BRIDGE_CLASS.get() {
+        Some(cls) => cls,
+        None => return,
+    };
+    let mut env = match vm.attach_current_thread() {
+        Ok(env) => env,
+        Err(_) => return,
+    };
+    let local_cls = match env.new_local_ref(cls_ref.as_obj()) {
+        Ok(cls) => cls,
+        Err(_) => return,
+    };
+    let j_path = match env.new_string(path) {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let result = env.call_static_method(
+        JClass::from(local_cls),
+        "postDownload",
+        "(Ljava/lang/String;)Ljava/lang/String;",
+        &[JValue::Object(&j_path)],
+    );
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+        return;
+    }
+    if let Ok(value) = result {
+        if let Ok(obj) = value.l() {
+            let _ = env.delete_local_ref(obj);
+        }
+    }
 }
 
 fn get_runtime() -> &'static tokio::runtime::Runtime {
@@ -291,7 +370,6 @@ pub extern "system" fn Java_com_animepahe_app_NativeEngine_startServer(
         let state = Arc::new(server::AppState {
             client,
             runner,
-            stream_manager: Arc::new(crate::stream::StreamManager::new()),
             token,
         });
 
@@ -431,7 +509,8 @@ pub extern "system" fn Java_com_animepahe_app_NativeEngine_shutdownEngine(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_bridge_response;
+    use super::{decode_bridge_bytes_response, parse_bridge_response};
+    use base64::Engine as _;
 
     #[test]
     fn parse_bridge_response_handles_ok_cf_rate_limit_and_errors() {
@@ -448,5 +527,27 @@ mod tests {
 
         let bad = r#"{"ok":false,"status":404,"body":"","error":"","cfChallenge":false}"#;
         assert!(parse_bridge_response(bad).unwrap_err().contains("404"));
+    }
+
+    #[test]
+    fn decode_bridge_bytes_response_preserves_arbitrary_binary_aes_keys() {
+        let raw_key: [u8; 16] = [
+            0x00, 0xff, 0xfe, 0x80, 0x7f, 0x01, 0xc3, 0x28, 0xa0, 0xa1, 0xe2, 0x28, 0xa1, 0xf0,
+            0x90, 0x28,
+        ];
+        let encoded = base64::engine::general_purpose::STANDARD.encode(raw_key);
+        let ok_json = format!(
+            r#"{{"ok":true,"status":200,"body":"{}","error":"","cfChallenge":false}}"#,
+            encoded
+        );
+        let decoded = decode_bridge_bytes_response(&ok_json).unwrap();
+        assert_eq!(decoded.as_slice(), &raw_key);
+
+        let forbidden = r#"{"ok":false,"status":403,"body":"","error":"","cfChallenge":true}"#;
+        assert!(decode_bridge_bytes_response(forbidden).is_err());
+
+        let bad_b64 =
+            r#"{"ok":true,"status":200,"body":"!!!not-base64!!!","error":"","cfChallenge":false}"#;
+        assert!(decode_bridge_bytes_response(bad_b64).is_err());
     }
 }

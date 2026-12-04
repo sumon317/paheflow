@@ -109,6 +109,10 @@
     queueHold: false,
     queueRenderKey: "",
     dlGroups: [],
+    dlGroupLimits: {},
+    dlDomCache: new Map(),
+    epGridLimit: 120,
+    epGridFiltered: [],
     logsDrawerOpen: false,
     logSeq: 0,
     bootLogSeq: 0,
@@ -143,18 +147,58 @@
     return raw || ("HTTP " + res.status);
   };
 
+  async function refreshAppToken() {
+    try {
+      const res = await fetch("/", { cache: "no-store" });
+      if (!res.ok) return false;
+      const html = await res.text();
+      const doc = new DOMParser().parseFromString(html, "text/html");
+      const freshToken = doc.querySelector('meta[name="app-token"]')?.getAttribute("content") || "";
+      if (!freshToken || freshToken === "__APP_TOKEN__") return false;
+      const meta = document.querySelector('meta[name="app-token"]');
+      if (meta) meta.setAttribute("content", freshToken);
+      if (api.events) {
+        try { api.events.close(); } catch (_) {}
+        initEventSource();
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   const api = {
     get: async (path) => {
-      const res = await fetch(path, { headers: { "X-App-Token": token() } });
+      let res = await fetch(path, { headers: { "X-App-Token": token() } });
+      if (res.status === 403) {
+        const msg = await parseError(res);
+        if (/invalid token|session token/i.test(msg) && await refreshAppToken()) {
+          res = await fetch(path, { headers: { "X-App-Token": token() } });
+        } else {
+          throw new Error(msg);
+        }
+      }
       if (!res.ok) throw new Error(await parseError(res));
       return res.json();
     },
     post: async (path, body) => {
-      const res = await fetch(path, {
+      let res = await fetch(path, {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-App-Token": token() },
         body: JSON.stringify(body),
       });
+      if (res.status === 403) {
+        const msg = await parseError(res);
+        if (/invalid token|session token/i.test(msg) && await refreshAppToken()) {
+          res = await fetch(path, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-App-Token": token() },
+            body: JSON.stringify(body),
+          });
+        } else {
+          throw new Error(msg);
+        }
+      }
       if (!res.ok) throw new Error(await parseError(res));
       return res.json();
     },
@@ -470,7 +514,7 @@
     if (modal) modal.classList.add("hidden");
   }
 
-  function performAppUpdate() {
+  async function performAppUpdate() {
     if (!latestUpdateInfo) return;
     const actionBtn = $("confirmUpdateBtn");
     const progressCont = $("updateDownloadProgressContainer");
@@ -488,10 +532,70 @@
       if (progressPercent) progressPercent.textContent = "0%";
       if (progressLabel) progressLabel.textContent = "Starting download…";
 
-      const apkUrl = latestUpdateInfo.apk_url || latestUpdateInfo.html_url;
-      window.AndroidBridge.downloadLatestUpdate(apkUrl);
+      const apkUrl = latestUpdateInfo.apk_url || latestUpdateInfo.asset_url || latestUpdateInfo.html_url;
+      const shaUrl = latestUpdateInfo.sha256_url || "";
+      if (typeof window.AndroidBridge.downloadLatestUpdateWithHash === "function") {
+        window.AndroidBridge.downloadLatestUpdateWithHash(apkUrl, shaUrl);
+      } else {
+        window.AndroidBridge.downloadLatestUpdate(apkUrl);
+      }
+    } else if (latestUpdateInfo.can_self_update && latestUpdateInfo.asset_url) {
+      if (actionBtn) {
+        actionBtn.disabled = true;
+        actionBtn.textContent = "Updating…";
+      }
+      if (progressCont) progressCont.classList.remove("hidden");
+      if (progressFill) progressFill.style.width = "55%";
+      if (progressPercent) progressPercent.textContent = "Verifying";
+      if (progressLabel) {
+        progressLabel.textContent = `Downloading ${latestUpdateInfo.asset_name || "update"} & checking SHA-256…`;
+      }
+
+      try {
+        const res = await api.post("/api/apply-update", {
+          asset_url: latestUpdateInfo.asset_url,
+          sha256_url: latestUpdateInfo.sha256_url || "",
+          asset_kind: latestUpdateInfo.asset_kind || "",
+          asset_name: latestUpdateInfo.asset_name || "",
+        });
+        if (!res.ok) {
+          throw new Error(res.error || "Update failed");
+        }
+        if (progressFill) progressFill.style.width = "100%";
+        if (progressPercent) progressPercent.textContent = "100%";
+        if (res.restarting) {
+          if (progressLabel) progressLabel.textContent = "Restarting PaheFlow…";
+          toast(res.message || "Update installed, restarting…", "ok");
+          const deadline = Date.now() + 20000;
+          setTimeout(async function waitReload() {
+            try {
+              const ping = await fetch("/", { cache: "no-store" });
+              if (ping.ok) {
+                window.location.reload();
+                return;
+              }
+            } catch (_) {}
+            if (Date.now() < deadline) {
+              setTimeout(waitReload, 600);
+            } else {
+              if (progressLabel) progressLabel.textContent = "Restart complete — reload this tab.";
+            }
+          }, 900);
+        } else {
+          if (progressLabel) progressLabel.textContent = res.message || "Installer launched.";
+          toast(res.message || "Installer launched", "ok");
+          closeUpdateModal();
+        }
+      } catch (e) {
+        if (actionBtn) {
+          actionBtn.disabled = false;
+          actionBtn.textContent = "Retry Update";
+        }
+        if (progressLabel) progressLabel.textContent = "Failed: " + e.message;
+        toast("Update failed: " + e.message, "error");
+      }
     } else {
-      // Desktop / Browser
+      // Fallback: open release page when no direct installer asset matches
       const targetUrl = latestUpdateInfo.html_url || "https://github.com/sumon317/paheflow/releases/latest";
       window.open(targetUrl, "_blank");
       closeUpdateModal();
@@ -1032,9 +1136,14 @@
     const isSelected = session === state.selectedSlug;
     const snapshot = item.snapshot || "";
     const thumbUrl = snapshot ? `/api/thumb?url=${encodeURIComponent(snapshot)}&token=${encodeURIComponent(token())}` : "";
+    const titleLower = title.toLowerCase();
+    const rawAudio = (item.audio || "").toLowerCase();
+    const dubHint = rawAudio === "dub" || rawAudio === "eng" || titleLower.includes("(dub)") || titleLower.includes("[dub]") || titleLower.includes(" dub");
+    const hasDub = typeof item.has_dub === "boolean" ? item.has_dub : dubHint;
+    const itemAudio = hasDub ? "dub" : (rawAudio === "sub" || rawAudio === "jpn" ? "sub" : "");
 
     return `
-      <div class="result recent ${isSelected ? "is-selected" : ""}" data-session="${escapeHtml(session)}" data-ep-session="${escapeHtml(epSess)}" data-title="${escapeHtml(title)}" data-ep="${escapeHtml(epNum)}">
+      <div class="result recent ${isSelected ? "is-selected" : ""}" data-session="${escapeHtml(session)}" data-ep-session="${escapeHtml(epSess)}" data-title="${escapeHtml(title)}" data-ep="${escapeHtml(epNum)}" data-audio="${escapeHtml(itemAudio)}">
         ${snapshot ? `
           <div class="recent-thumb-wrap">
             <img class="recent-thumb" src="${escapeHtml(thumbUrl)}" alt="${escapeHtml(title)}" width="88" height="52" loading="lazy" decoding="async" onerror="this.parentElement.style.display='none'" />
@@ -1047,7 +1156,6 @@
           </div>
         </div>
         <div class="result-actions">
-          <button class="btn btn-ghost btn-sm watch-btn" title="Stream Episode ${escapeHtml(epNum)} natively">▶ Watch</button>
           <button class="btn btn-ghost btn-sm select-btn" title="Open Episode ${escapeHtml(epNum)}">Open</button>
         </div>
       </div>
@@ -1119,12 +1227,15 @@
     pager.classList.add("hidden");
   }
 
-  function selectRecentEpisode(slug, title, episodeNum) {
+  function selectRecentEpisode(slug, title, episodeNum, audio = null) {
     if (!slug) return;
     state.pendingSelectEpisode = String(episodeNum);
     $$(".result").forEach(el => el.classList.toggle("is-selected", el.dataset.session === slug || el.dataset.slug === slug));
     showTab("episodes");
-    loadEpisodes(slug, 1, null, title || slug);
+    const titleLower = (title || "").toLowerCase();
+    const isDub = audio === "dub" || audio === "eng" || titleLower.includes("(dub)") || titleLower.includes("[dub]") || titleLower.includes(" dub");
+    const prefAudio = isDub ? "dub" : (audio === "sub" || audio === "jpn" ? "sub" : null);
+    loadEpisodes(slug, 1, prefAudio, title || slug);
   }
 
   async function doSearch() {
@@ -1186,7 +1297,9 @@
     state.selectedTitle = entry.title;
     $$(".result").forEach(el => el.classList.toggle("is-selected", el.dataset.slug === slug));
     showTab("episodes");
-    loadEpisodes(slug);
+    const titleLower = (entry.title || "").toLowerCase();
+    const isDub = titleLower.includes("(dub)") || titleLower.includes("[dub]") || titleLower.includes(" dub");
+    loadEpisodes(slug, 1, isDub ? "dub" : null);
   }
 
   /* ─────────────────────────────────────────────────────────────────
@@ -1206,6 +1319,8 @@
     state.episodes = [];
     state.epLoading = true;
     state.epLastPage = 1;
+    state.epGridLimit = 120;
+    state.epGridFiltered = [];
     if (animeChanged) {
       // Episode numbers are only meaningful inside one anime. Keeping the
       // previous selection could silently download episodes of the new show.
@@ -1370,18 +1485,125 @@
     return list;
   }
 
+  let epGridObserver = null;
+  const EP_GRID_CHUNK = 120;
+
+  function formatEpDur(dur) {
+    if (!dur) return "";
+    const parts = String(dur).trim().split(":");
+    if (parts.length === 3) {
+      const mins = parseInt(parts[1], 10);
+      return mins ? `${mins}m` : "";
+    }
+    return "";
+  }
+
+  function renderEpCardHtml(e, selectedSet, norm) {
+    const id = epId(e.episode);
+    const checked = selectedSet.has(id);
+    const isEng = (e.audio || "").toLowerCase() === "eng" || (e.audio || "").toLowerCase() === "dub";
+    let audioTag;
+    if (norm === "dub" || norm === "eng") {
+      audioTag = "DUB";
+    } else if (norm === "sub" || norm === "jpn") {
+      audioTag = isEng ? "SUB (DUB)" : "SUB";
+    } else {
+      audioTag = isEng ? "DUB" : (e.audio === "jpn" ? "SUB" : (e.audio || "—").toUpperCase());
+    }
+    const dur = formatEpDur(e.duration);
+    const sizeTag = getEpisodeSizeBadge(e);
+    const isDubTag = audioTag.includes("DUB");
+    return `
+      <div class="ep ${checked ? "is-checked" : ""}" data-ep="${escapeHtml(id)}" data-ep-session="${escapeHtml(e.session || "")}" title="Episode ${escapeHtml(id)}${dur ? ` · ${dur}` : ""}${sizeTag ? ` · ${sizeTag}` : ""}">
+        <input type="checkbox" ${checked ? "checked" : ""} style="pointer-events: none;" />
+        <span class="ep-num">E${escapeHtml(id)}</span>
+        <div class="ep-info">
+          <div class="ep-tags">
+            <span class="ep-audio-tag ${isDubTag ? "is-dub" : "is-sub"}">${escapeHtml(audioTag)}</span>
+            ${sizeTag ? `<span class="ep-size-tag">${escapeHtml(sizeTag)}</span>` : ""}
+          </div>
+          ${dur ? `<span class="ep-dur">${dur}</span>` : ""}
+        </div>
+      </div>`;
+  }
+
+  function appendMoreEpGrid() {
+    const box = $("epGrid");
+    if (!box) return;
+    const filtered = state.epGridFiltered || [];
+    const cur = state.epGridLimit || EP_GRID_CHUNK;
+    if (cur >= filtered.length) return;
+    const nextLimit = Math.min(filtered.length, cur + EP_GRID_CHUNK);
+    const selectedSet = new Set(state.episodesSelected);
+    const norm = (state.audioFilter || "").toLowerCase();
+    const html = filtered.slice(cur, nextLimit).map(e => renderEpCardHtml(e, selectedSet, norm)).join("");
+    const oldSentinel = box.querySelector("[data-ep-sentinel]");
+    if (oldSentinel) oldSentinel.remove();
+    box.insertAdjacentHTML("beforeend", html);
+    state.epGridLimit = nextLimit;
+    if (nextLimit < filtered.length) {
+      attachEpGridSentinel(box, filtered.length - nextLimit);
+    }
+  }
+
+  function attachEpGridSentinel(box, remaining) {
+    if (epGridObserver) epGridObserver.disconnect();
+    const sentinel = document.createElement("div");
+    sentinel.dataset.epSentinel = "1";
+    sentinel.style.cssText = "grid-column: 1 / -1; text-align: center; padding: 8px;";
+    sentinel.innerHTML = `<button class="btn btn-ghost btn-sm" type="button" data-ep-more="1">Show more episodes (${remaining} remaining)</button>`;
+    const btn = sentinel.querySelector("[data-ep-more]");
+    if (btn) btn.onclick = () => appendMoreEpGrid();
+    box.appendChild(sentinel);
+    if ("IntersectionObserver" in window) {
+      epGridObserver = new IntersectionObserver((entries) => {
+        if (entries.some(en => en.isIntersecting)) {
+          appendMoreEpGrid();
+        }
+      }, { rootMargin: "240px" });
+      epGridObserver.observe(sentinel);
+    }
+  }
+
+  function syncEpGridCheckboxes() {
+    const box = $("epGrid");
+    if (!box) {
+      updateEpSelectionUI();
+      return;
+    }
+    const selectedSet = new Set(state.episodesSelected);
+    const cards = box.querySelectorAll(".ep[data-ep]");
+    for (let i = 0; i < cards.length; i++) {
+      const card = cards[i];
+      const on = selectedSet.has(card.dataset.ep);
+      card.classList.toggle("is-checked", on);
+      const cb = card.querySelector("input[type=checkbox]");
+      if (cb && cb.checked !== on) cb.checked = on;
+    }
+    updateEpSelectionUI();
+  }
+
   function renderEpGrid() {
     const box = $("epGrid");
+    if (epGridObserver) {
+      epGridObserver.disconnect();
+      epGridObserver = null;
+    }
     if (state.epLoading) {
       box.innerHTML = `<div class="ep-loading"><span class="spinner"></span> Loading episodes from AnimePahe...</div>`;
       updateEpSelectionUI();
       return;
     }
     const displayList = getDisplayEpisodes();
-    const filtered = displayList.filter(e => {
-      const hay = ("E" + epId(e.episode) + " " + epId(e.episode) + " " + (e.audio || "") + " " + (e.created_at || "")).toLowerCase();
-      return hay.includes(state.epFilter.toLowerCase());
-    });
+    const filterNeedle = state.epFilter.toLowerCase();
+    const filtered = filterNeedle
+      ? displayList.filter(e => {
+          const id = epId(e.episode);
+          const hay = ("E" + id + " " + id + " " + (e.audio || "") + " " + (e.created_at || "")).toLowerCase();
+          return hay.includes(filterNeedle);
+        })
+      : displayList;
+    state.epGridFiltered = filtered;
     if (!filtered.length) {
       let title = "No episodes match";
       let text = "Try adjusting your search filter.";
@@ -1399,46 +1621,15 @@
       updateEpSelectionUI();
       return;
     }
-    function formatEpDur(dur) {
-      if (!dur) return "";
-      const parts = String(dur).trim().split(":");
-      if (parts.length === 3) {
-        const mins = parseInt(parts[1], 10);
-        return mins ? `${mins}m` : "";
-      }
-      return "";
-    }
 
+    const limit = Math.min(filtered.length, Math.max(EP_GRID_CHUNK, state.epGridLimit || EP_GRID_CHUNK));
+    state.epGridLimit = limit;
+    const selectedSet = new Set(state.episodesSelected);
     const norm = (state.audioFilter || "").toLowerCase();
-    box.innerHTML = filtered.map((e) => {
-      const id = epId(e.episode);
-      const checked = state.episodesSelected.includes(id);
-      const isEng = (e.audio || "").toLowerCase() === "eng" || (e.audio || "").toLowerCase() === "dub";
-      let audioTag;
-      if (norm === "dub" || norm === "eng") {
-        audioTag = "DUB";
-      } else if (norm === "sub" || norm === "jpn") {
-        audioTag = isEng ? "SUB (DUB)" : "SUB";
-      } else {
-        audioTag = isEng ? "DUB" : (e.audio === "jpn" ? "SUB" : (e.audio || "—").toUpperCase());
-      }
-      const dur = formatEpDur(e.duration);
-      const sizeTag = getEpisodeSizeBadge(e);
-      const isDubTag = audioTag.includes("DUB");
-      return `
-      <div class="ep ${checked ? "is-checked" : ""}" data-ep="${escapeHtml(id)}" data-ep-session="${escapeHtml(e.session || "")}" title="Episode ${escapeHtml(id)}${dur ? ` · ${dur}` : ""}${sizeTag ? ` · ${sizeTag}` : ""}">
-        <input type="checkbox" ${checked ? "checked" : ""} style="pointer-events: none;" />
-        <span class="ep-num">E${escapeHtml(id)}</span>
-        <div class="ep-info">
-          <div class="ep-tags">
-            <span class="ep-audio-tag ${isDubTag ? "is-dub" : "is-sub"}">${escapeHtml(audioTag)}</span>
-            ${sizeTag ? `<span class="ep-size-tag">${escapeHtml(sizeTag)}</span>` : ""}
-          </div>
-          ${dur ? `<span class="ep-dur">${dur}</span>` : ""}
-        </div>
-        <button type="button" class="ep-play-btn" data-stream-ep="${escapeHtml(id)}" data-stream-session="${escapeHtml(e.session || "")}" title="Stream Episode ${escapeHtml(id)} natively" aria-label="Stream Episode ${escapeHtml(id)}"><svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="6,4 20,12 6,20"/></svg></button>
-      </div>`;
-    }).join("");
+    box.innerHTML = filtered.slice(0, limit).map((e) => renderEpCardHtml(e, selectedSet, norm)).join("");
+    if (limit < filtered.length) {
+      attachEpGridSentinel(box, filtered.length - limit);
+    }
     updateEpSelectionUI();
   }
 
@@ -1624,7 +1815,9 @@
     setBusy($("probeOptions"), true);
     try {
       const titleParam = state.selectedTitle ? `&title=${encodeURIComponent(state.selectedTitle)}` : "";
-      const opts = await api.get(`/api/episode-options?slug=${encodeURIComponent(slug)}&episode=${encodeURIComponent(episode)}${titleParam}`);
+      const currentAudio = state.audioFilter || $("optAudio")?.value || "";
+      const audioParam = currentAudio ? `&audio=${encodeURIComponent(currentAudio)}` : "";
+      const opts = await api.get(`/api/episode-options?slug=${encodeURIComponent(slug)}&episode=${encodeURIComponent(episode)}${titleParam}${audioParam}`);
       if (state.selectedSlug !== slug) return;
       state.options = opts;
       if (opts.filesizes) {
@@ -1708,7 +1901,7 @@
     // first; if its resolution is gone, fall back to Auto within that audio.
     renderResolutionOptions("", "");
     renderAudioOptions("", preferredAudio);
-    if (preferredAudio && state.options.audios.includes(preferredAudio)) {
+    if (preferredAudio) {
       const keptResolution = renderResolutionOptions(preferredAudio, previousResolution);
       renderAudioOptions(keptResolution, preferredAudio);
     } else if (previousResolution && state.options.resolutions.includes(previousResolution)) {
@@ -1724,29 +1917,39 @@
 
   function toggleEpisode(ep) {
     const id = epId(ep);
-    state.episodesSelected = state.episodesSelected.includes(id)
-      ? state.episodesSelected.filter(x => x !== id)
-      : [...state.episodesSelected, id];
-    renderEpGrid();
+    const idx = state.episodesSelected.indexOf(id);
+    const nowChecked = idx === -1;
+    if (nowChecked) {
+      state.episodesSelected.push(id);
+    } else {
+      state.episodesSelected.splice(idx, 1);
+    }
+    const card = $("epGrid")?.querySelector(`.ep[data-ep="${CSS.escape(id)}"]`);
+    if (card) {
+      card.classList.toggle("is-checked", nowChecked);
+      const cb = card.querySelector("input[type=checkbox]");
+      if (cb) cb.checked = nowChecked;
+    }
+    updateEpSelectionUI();
     updateCommandPreview();
   }
 
   function selectAll() {
     const displayList = getDisplayEpisodes();
     state.episodesSelected = displayList.map(e => epId(e.episode));
-    renderEpGrid();
+    syncEpGridCheckboxes();
     updateCommandPreview();
   }
   function selectNone() {
     state.episodesSelected = [];
-    renderEpGrid();
+    syncEpGridCheckboxes();
     updateCommandPreview();
   }
   function invertSelection() {
     const displayList = getDisplayEpisodes();
-    const all = displayList.map(e => epId(e.episode));
-    state.episodesSelected = all.filter(ep => !state.episodesSelected.includes(ep));
-    renderEpGrid();
+    const cur = new Set(state.episodesSelected);
+    state.episodesSelected = displayList.map(e => epId(e.episode)).filter(ep => !cur.has(ep));
+    syncEpGridCheckboxes();
     updateCommandPreview();
   }
   function selectRange() {
@@ -1766,7 +1969,7 @@
       if (availableIds.has(s)) range.push(s);
     }
     state.episodesSelected = [...new Set([...state.episodesSelected, ...range])];
-    renderEpGrid();
+    syncEpGridCheckboxes();
     updateCommandPreview();
   }
   function selectLatest() {
@@ -1774,7 +1977,7 @@
     if (!displayList.length) return;
     const latest = displayList.slice(-5).map(e => epId(e.episode));
     state.episodesSelected = [...new Set([...state.episodesSelected, ...latest])];
-    renderEpGrid();
+    syncEpGridCheckboxes();
     updateCommandPreview();
   }
 
@@ -2143,6 +2346,50 @@
     `;
   }
 
+  async function finishCfSolved(toastMsg) {
+    if (cfSolverPollTimer) {
+      clearInterval(cfSolverPollTimer);
+      cfSolverPollTimer = null;
+    }
+
+    const spinner = $("cfSolverSpinner");
+    const statusText = $("cfSolverStatusText");
+    if (spinner) spinner.classList.add("hidden");
+    if (statusText) statusText.textContent = "✅ Cloudflare verified! Connected!";
+
+    markConnectionHealthy();
+    highlightSolveCfButton("solved");
+    toast(toastMsg, "ok");
+
+    if (cfSolverWindow && !cfSolverWindow.closed) {
+      cfSolverWindow.close();
+      cfSolverWindow = null;
+    }
+
+    const hasCfPausedQueue = Boolean(
+      state.queueHold ||
+      (state.queue || []).some(e =>
+        e.status === "paused" && (
+          isCloudflareError(e.error) ||
+          (e.episodeItems || []).some(item => isCloudflareError(item.error))
+        )
+      )
+    );
+    if (hasCfPausedQueue) {
+      try {
+        const res = await api.post("/api/queue/resume", {});
+        applyQueueResponse(res, "ok", "Cloudflare solved! Resuming downloads…");
+      } catch (_) {}
+    }
+
+    setTimeout(() => {
+      closeCfSolverModal();
+      const banner = $("cookieBanner");
+      if (banner) banner.classList.add("hidden");
+      renderCatalog();
+    }, 800);
+  }
+
   async function startCfSolver() {
     // Clear any existing polling timer
     if (cfSolverPollTimer) {
@@ -2167,68 +2414,83 @@
 
     btn.disabled = true;
     spinner.classList.remove("hidden");
-    statusText.textContent = "AnimePahe opened in Firefox. Complete the 'Verify you are human' check...";
+    statusText.textContent = "Checking existing Firefox session...";
 
-    // Launch AnimePahe directly in Firefox via backend
+    let lastTestedFingerprint = "";
+
+    // Step 1: Check whether Firefox already has a valid cf_clearance cookie
+    // before launching a new Firefox tab.
+    try {
+      const existing = await api.post("/api/auto-detect-cookie", {});
+      if (existing && existing.ok && existing.config) {
+        lastTestedFingerprint = existing.fingerprint || "";
+        state.config = normalizeConfig(existing.config);
+        renderSettings();
+        statusText.textContent = "Existing cookie found — verifying connection...";
+        const testRes = await api.post("/api/test-connection", {});
+        if (testRes && testRes.ok) {
+          await finishCfSolved("Cloudflare session already valid — connected!");
+          return;
+        }
+      }
+    } catch (_) {
+      // No valid existing cookie yet; proceed to open Firefox.
+    }
+
+    // Step 2: Launch AnimePahe in Firefox and poll for a newly written/refreshed cookie.
+    statusText.textContent = "AnimePahe opened in Firefox. Complete the 'Verify you are human' check...";
     try {
       await api.post("/api/open-cf-page", {});
     } catch (e) {
-      // Fallback: open standard new tab
-      try {
-        cfSolverWindow = window.open("https://animepahe.pw/", "_blank");
-      } catch (err) {
-        // Ignored
+      const errMsg = String(e && e.message || "");
+      if (!/invalid token|session token/i.test(errMsg)) {
+        try {
+          cfSolverWindow = window.open("https://animepahe.pw/", "_blank");
+        } catch (_) {}
       }
     }
 
     if (cfSolverPollTimer) clearInterval(cfSolverPollTimer);
 
     let attempts = 0;
+    let pollInFlight = false;
     cfSolverPollTimer = setInterval(async () => {
+      if (pollInFlight) return;
+      pollInFlight = true;
       attempts++;
       try {
         const res = await api.post("/api/auto-detect-cookie", {});
         if (res && res.ok && res.config) {
+          const fp = res.fingerprint || "";
           state.config = normalizeConfig(res.config);
           renderSettings();
 
-          const testRes = await api.post("/api/test-connection", {});
-          if (testRes && testRes.ok) {
-            clearInterval(cfSolverPollTimer);
-            cfSolverPollTimer = null;
+          if (fp !== lastTestedFingerprint || attempts % 4 === 0) {
+            lastTestedFingerprint = fp;
+            statusText.textContent = "Cookie detected — verifying connection...";
 
-            spinner.classList.add("hidden");
-            statusText.textContent = "✅ Cloudflare verified! Connected!";
-            toast("Cloudflare verified and auto-configured from Firefox!", "ok");
-            
-            // Show green "solved" state on buttons
-            highlightSolveCfButton("solved");
-
-            if (cfSolverWindow && !cfSolverWindow.closed) {
-              cfSolverWindow.close();
-              cfSolverWindow = null;
+            const testRes = await api.post("/api/test-connection", {});
+            if (testRes && testRes.ok) {
+              await finishCfSolved("Cloudflare verified and auto-configured from Firefox!");
+              return;
             }
-
-            setTimeout(() => {
-              closeCfSolverModal();
-              $("cookieBanner").classList.add("hidden");
-              renderCatalog();
-            }, 800);
-            return;
+            statusText.textContent = "Waiting for updated Cloudflare cookie from Firefox...";
           }
         }
       } catch (e) {
         // Continue polling
+      } finally {
+        pollInFlight = false;
       }
 
-      if (attempts > 90) { // 90 * 800ms = ~72s timeout
+      if (attempts > 60) { // 60 * 1500ms = ~90s timeout
         clearInterval(cfSolverPollTimer);
         cfSolverPollTimer = null;
         spinner.classList.add("hidden");
         btn.disabled = false;
         statusText.textContent = "Timeout waiting for verification. Click to try again.";
       }
-    }, 800);
+    }, 1500);
   }
 
   async function setupSaveAndTest() {
@@ -2258,7 +2520,7 @@
       const choice = await api.post("/api/pick-folder", {
         current: $("cfgDownloadDir").value.trim(),
       });
-      if (choice.cancelled) return;
+      if (choice.cancelled || !choice.path) return;
       const saved = await api.post("/api/config", { download_dir: choice.path });
       state.config = normalizeConfig(saved);
       $("cfgDownloadDir").value = state.config.downloadDir;
@@ -2289,6 +2551,23 @@
       toast("Could not save download folder: " + e.message, "error");
     }
   };
+
+  async function applyDownloadDirInput() {
+    const input = $("cfgDownloadDir");
+    if (!input) return;
+    const raw = input.value.trim();
+    try {
+      const saved = await api.post("/api/config", { download_dir: raw });
+      state.config = normalizeConfig(saved);
+      input.value = state.config.downloadDir;
+      updateDownloadDirBadge();
+      updateSaveHint("ok", "Download folder saved");
+      toast(raw ? "Download folder saved" : "Download folder reset to default", "ok");
+    } catch (e) {
+      updateSaveHint("err", "Folder error: " + e.message);
+      toast("Could not set download folder: " + e.message, "error");
+    }
+  }
 
   async function resetDownloadDir() {
     if (!confirm("Reset download folder to default (Downloads/PaheFlow)?")) return;
@@ -2507,17 +2786,22 @@
 
   function renderQueuePanel() {
     const hold = Boolean(state.queueHold);
+    const allPausedNoActive = state.queue.length > 0 && state.queue.every(e => e.status === "paused" || e.status === "failed");
+    const showResumeControls = hold || allPausedNoActive;
     const activeJobKey = state.job && state.job.running
       ? `${state.job.anime?.slug || ""}:${state.job.episodes?.current || ""}:${Math.round(state.job.progress?.percent || 0)}:${state.job.progress?.speed || ""}`
       : "";
-    const key = JSON.stringify(state.queue) + "|" + hold + "|" + activeJobKey;
+    const key = JSON.stringify(state.queue) + "|" + hold + "|" + showResumeControls + "|" + activeJobKey;
     if (key === state.queueRenderKey) return;
     state.queueRenderKey = key;
 
     const banner = $("queueHoldBanner");
-    if (banner) banner.classList.toggle("hidden", !hold);
+    if (banner) banner.classList.toggle("hidden", !showResumeControls);
     const holdBtn = $("queueHoldBtn");
-    if (holdBtn) holdBtn.textContent = hold ? "Resume queue" : "Pause queue";
+    if (holdBtn) {
+      holdBtn.textContent = showResumeControls ? "Resume downloads" : "Pause downloads";
+      holdBtn.disabled = state.queue.length === 0 && !hold;
+    }
 
     const count = $("queueTabCount");
     if (count) {
@@ -2637,9 +2921,14 @@
     else if (fallbackErr) toast(fallbackErr, fallbackOk || "ok");
   }
 
-  function queueAnime(slug, title) {
+  function queueAnime(slug, title, audio = "") {
     if (!slug) return;
-    api.post("/api/queue", { slug, title: title || slug }).then(res => {
+    const titleLower = (title || "").toLowerCase();
+    const isDubTitle = titleLower.includes("(dub)") || titleLower.includes("[dub]") || titleLower.includes(" dub");
+    const effAudio = audio || (isDubTitle ? "eng" : "");
+    const payload = { slug, title: title || slug };
+    if (effAudio) payload.audio = effAudio;
+    api.post("/api/queue", payload).then(res => {
       applyQueueResponse(res);
     }).catch(e => toast("Queue failed: " + e.message, "error"));
   }
@@ -2654,18 +2943,23 @@
   function handleQueueCardToggle(btn) {
     const slug = btn.dataset.queueSlug;
     const title = btn.dataset.queueTitle;
+    const audio = btn.dataset.queueAudio || "";
     if (isQueued(slug)) unqueueAnime(slug);
-    else queueAnime(slug, title);
+    else queueAnime(slug, title, audio);
   }
 
   function queueCurrentSelection() {
     if (!state.selectedSlug) { toast("Select an anime first", "warn"); return; }
+    const titleLower = (state.selectedTitle || "").toLowerCase();
+    const isDubTitle = titleLower.includes("(dub)") || titleLower.includes("[dub]") || titleLower.includes(" dub");
+    const audioVal = $("optAudio")?.value?.trim() || "";
+    const effectiveAudio = audioVal || (state.audioFilter === "dub" || isDubTitle ? "eng" : state.audioFilter === "sub" ? "jpn" : "");
     const payload = {
       slug: state.selectedSlug,
       title: state.selectedTitle,
       episodes: state.episodesSelected.length ? compressEpisodes(state.episodesSelected) : "*",
       resolution: $("optResolution").value.trim(),
-      audio: $("optAudio").value.trim(),
+      audio: effectiveAudio,
       replace: $("optReplace").checked,
       listOnly: $("optListOnly").checked,
     };
@@ -2678,6 +2972,34 @@
    *  downloads activity & episode management
    * ───────────────────────────────────────────────────────────────── */
 
+  const DL_DEFAULT_WINDOW = 60;
+
+  function selectVisibleDlItems(epItems, limit) {
+    if (epItems.length <= limit) {
+      return { visible: epItems, hiddenCount: 0 };
+    }
+    const chosen = new Set();
+    // Always keep downloading first, then paused/failed, then queued, then most recent done/skipped.
+    for (let i = 0; i < epItems.length && chosen.size < limit; i++) {
+      if (epItems[i].status === "downloading") chosen.add(i);
+    }
+    for (let i = 0; i < epItems.length && chosen.size < limit; i++) {
+      const st = epItems[i].status;
+      if (st === "paused" || st === "failed") chosen.add(i);
+    }
+    for (let i = 0; i < epItems.length && chosen.size < limit; i++) {
+      if (epItems[i].status === "queued") chosen.add(i);
+    }
+    for (let i = epItems.length - 1; i >= 0 && chosen.size < limit; i--) {
+      if (!chosen.has(i)) chosen.add(i);
+    }
+    const visible = [];
+    for (let i = 0; i < epItems.length; i++) {
+      if (chosen.has(i)) visible.push(epItems[i]);
+    }
+    return { visible, hiddenCount: epItems.length - visible.length };
+  }
+
   function renderDlGroups() {
     const container = $("dlGroups");
     const empty = $("dlEmpty");
@@ -2687,16 +3009,24 @@
     if (!groups.length) {
       container.innerHTML = "";
       container.dataset.renderedStructure = "";
+      state.dlDomCache.clear();
       if (empty) empty.classList.remove("hidden");
       return;
     }
     if (empty) empty.classList.add("hidden");
 
-    const structureKey = groups.map(g => `${g.queueId}:${(g.epItems || []).map(e => e.epId).join(",")}`).join("|");
-    if (container.dataset.renderedStructure === structureKey) {
-      groups.forEach(group => {
-        const groupEl = container.querySelector(`.dl-group[data-queue-id="${group.queueId}"]`);
-        if (!groupEl) return;
+    const slices = groups.map(g => {
+      const allEps = g.epItems || [];
+      const limit = Math.max(DL_DEFAULT_WINDOW, state.dlGroupLimits?.[g.queueId] || DL_DEFAULT_WINDOW);
+      return { group: g, allEps, ...selectVisibleDlItems(allEps, limit) };
+    });
+
+    const structureKey = slices.map(s => `${s.group.queueId}:${s.hiddenCount}:${s.visible.map(e => e.epId).join(",")}`).join("|");
+    if (container.dataset.renderedStructure === structureKey && state.dlDomCache.size === groups.length) {
+      slices.forEach(({ group, allEps, visible }) => {
+        const cached = state.dlDomCache.get(group.queueId);
+        if (!cached) return;
+        const { groupEl, collapseBtn, statusEl, progTextEl, progPctEl, barFill, toggleBtn, epNodes } = cached;
         const isDownloading = group.status === "downloading";
         const isPaused = group.status === "paused";
         const isFailed = group.status === "failed";
@@ -2705,64 +3035,70 @@
         groupEl.classList.toggle("is-paused", isPaused);
         groupEl.classList.toggle("is-failed", isFailed);
         groupEl.classList.toggle("is-collapsed", isCollapsed);
-        const collapseBtn = groupEl.querySelector("[data-group-collapse]");
         if (collapseBtn) {
           collapseBtn.setAttribute("aria-expanded", String(!isCollapsed));
           collapseBtn.title = isCollapsed ? "Expand episodes" : "Collapse episodes";
         }
 
-        const statusEl = groupEl.querySelector(".dl-group-head .queue-status");
         if (statusEl) {
           const badgeHtml = queueStatusBadge(group.status, group.error);
-          if (statusEl.outerHTML !== badgeHtml) statusEl.outerHTML = badgeHtml;
+          if (statusEl.outerHTML !== badgeHtml) {
+            statusEl.outerHTML = badgeHtml;
+            cached.statusEl = groupEl.querySelector(".dl-group-status .queue-status");
+          }
         }
 
-        const epItems = group.epItems || [];
         const prog = computeSeriesProgress(group);
         const progText = seriesProgressText(group.status || "queued", prog);
         const fillClass = seriesProgressFillClass(group.status || "queued", prog);
-        const progTextEl = groupEl.querySelector(".dl-group-progress-text");
         if (progTextEl && progTextEl.textContent !== progText) progTextEl.textContent = progText;
-        const progPctEl = groupEl.querySelector(".dl-group-progress-pct");
         const pctStr = `${prog.pct}%`;
         if (progPctEl && progPctEl.textContent !== pctStr) progPctEl.textContent = pctStr;
-        const barFill = groupEl.querySelector(".dl-group-bar-fill");
         if (barFill) {
           barFill.style.width = pctStr;
           barFill.className = `dl-group-bar-fill ${fillClass}`.trim();
         }
 
-        const pendingOrPaused = epItems.filter(e => ["queued", "paused", "downloading", "failed"].includes(e.status));
-        const allPaused = pendingOrPaused.length > 0
-          ? pendingOrPaused.every(e => e.status === "paused" || e.status === "failed")
-          : group.status === "paused";
-        const toggleBtn = groupEl.querySelector("[data-group-toggle]");
+        let hasPending = false;
+        let allPendingPausedOrFailed = true;
+        for (let i = 0; i < allEps.length; i++) {
+          const st = allEps[i].status;
+          if (st === "queued" || st === "paused" || st === "downloading" || st === "failed") {
+            hasPending = true;
+            if (st !== "paused" && st !== "failed") {
+              allPendingPausedOrFailed = false;
+              break;
+            }
+          }
+        }
+        const itemsPaused = hasPending ? allPendingPausedOrFailed : group.status === "paused";
+        const allPaused = itemsPaused || (Boolean(state.queueHold) && group.status !== "downloading");
         if (toggleBtn) {
           const expected = allPaused ? "▶ Resume all" : "⏸ Pause all";
           if (toggleBtn.textContent.trim() !== expected) toggleBtn.textContent = expected;
           toggleBtn.title = allPaused ? "Resume all episodes" : "Pause all episodes";
         }
 
-        epItems.forEach(ep => {
-          const epEl = groupEl.querySelector(`.dl-ep[data-ep-id="${ep.epId}"]`);
-          if (!epEl) return;
+        visible.forEach(ep => {
+          const epCache = epNodes.get(String(ep.epId));
+          if (!epCache) return;
+          const { el: epEl, fill, detailsEl, metaEl, ctrlEl } = epCache;
           const isEpActive = ep.status === "downloading";
           const isEpDone = ep.status === "done";
           const isEpPaused = ep.status === "paused";
           const isEpFailed = ep.status === "failed";
+          const heldQueued = Boolean(state.queueHold) && ep.status === "queued";
           const epPct = Math.max(0, Math.min(100, Math.round(ep.percent || 0)));
 
           epEl.classList.toggle("is-active", isEpActive);
           epEl.classList.toggle("is-done", isEpDone);
           epEl.classList.toggle("is-failed", isEpFailed);
 
-          const fill = epEl.querySelector(".progress-fill");
           if (fill) {
             fill.style.width = isEpDone ? "100%" : `${epPct}%`;
-            fill.classList.toggle("is-paused", isEpPaused);
+            fill.classList.toggle("is-paused", isEpPaused || heldQueued);
           }
 
-          const detailsEl = epEl.querySelector(".dl-ep-details");
           if (detailsEl) {
             let details = "";
             if (isEpDone) {
@@ -2770,33 +3106,34 @@
             } else if (isEpActive) {
               const spdEta = [ep.speed ? `⚡ ${escapeHtml(ep.speed)}` : "", ep.eta ? `⏱ ${escapeHtml(ep.eta)}` : ""].filter(Boolean).join(" · ");
               details = `<span>${epPct}%</span>` + (spdEta ? `<span>${spdEta}</span>` : "");
-            } else if (isEpPaused && (epPct > 0 || ep.size)) {
+            } else if ((isEpPaused || heldQueued) && (epPct > 0 || ep.size)) {
               details = (epPct > 0 ? `<span>${epPct}%</span>` : "") + (ep.size ? `<span>${escapeHtml(ep.size)}</span>` : "");
             }
             if (detailsEl.innerHTML !== details) detailsEl.innerHTML = details;
           }
 
-          const metaEl = epEl.querySelector(".dl-ep-meta");
           if (metaEl) {
             let statusPill = "";
             if (isEpDone) statusPill = `<span class="badge ok">✓ Done</span>`;
             else if (isEpActive) statusPill = `<span class="badge ok" style="animation: queuePulse 1.8s infinite;">Downloading</span>`;
-            else if (isEpPaused) statusPill = `<span class="badge" style="background: rgba(245, 158, 11, 0.15); color: #f59e0b; border-color: rgba(245, 158, 11, 0.3);">Paused</span>`;
+            else if (isEpPaused || heldQueued) statusPill = `<span class="badge" style="background: rgba(245, 158, 11, 0.15); color: #f59e0b; border-color: rgba(245, 158, 11, 0.3);">Paused</span>`;
             else if (isEpFailed) statusPill = `<span class="badge err" title="${escapeHtml(ep.error || "Failed")}">✗ Failed</span>`;
             else statusPill = `<span class="badge">Queued</span>`;
             if (metaEl.innerHTML !== statusPill) metaEl.innerHTML = statusPill;
           }
 
-          const ctrlEl = epEl.querySelector(".dl-ep-ctrl");
           if (ctrlEl) {
-            const key = ep.status + ":" + isEpActive;
+            const key = `${ep.status}:${isEpActive}:${heldQueued}`;
             if (ctrlEl.dataset.key !== key) {
               ctrlEl.dataset.key = key;
               let ctrlHtml = "";
               if (isEpActive) {
                 ctrlHtml = `<button class="btn btn-ghost btn-sm btn-icon" data-ep-pause="${escapeHtml(ep.epId)}" data-queue-id="${group.queueId}" title="Pause episode">⏸</button>`;
-              } else if (isEpPaused || isEpFailed) {
+              } else if (isEpPaused || isEpFailed || heldQueued) {
                 ctrlHtml = `<button class="btn btn-ghost btn-sm btn-icon" data-ep-resume="${escapeHtml(ep.epId)}" data-queue-id="${group.queueId}" title="Start / resume episode">▶</button>`;
+                if (heldQueued) {
+                  ctrlHtml += `<button class="btn btn-ghost btn-sm btn-icon" data-ep-move-up="${escapeHtml(ep.epId)}" data-queue-id="${group.queueId}" title="Move up in priority">↑</button>`;
+                }
               } else if (ep.status === "queued") {
                 ctrlHtml = `
                   <button class="btn btn-ghost btn-sm btn-icon" data-ep-pause="${escapeHtml(ep.epId)}" data-queue-id="${group.queueId}" title="Pause episode">⏸</button>
@@ -2815,26 +3152,28 @@
     const prevScroll = container.scrollTop;
     container.dataset.renderedStructure = structureKey;
     state.collapsedGroups = state.collapsedGroups || {};
-    container.innerHTML = groups.map(group => {
+    state.dlDomCache.clear();
+    container.innerHTML = slices.map(({ group, allEps, visible, hiddenCount }) => {
       const isDownloading = group.status === "downloading";
       const isPaused = group.status === "paused";
       const isFailed = group.status === "failed";
       const isCollapsed = Boolean(state.collapsedGroups[group.queueId]);
-      const epItems = group.epItems || [];
       const prog = computeSeriesProgress(group);
       const progText = seriesProgressText(group.status || "queued", prog);
       const fillClass = seriesProgressFillClass(group.status || "queued", prog);
-      const pendingOrPaused = epItems.filter(e => ["queued", "paused", "downloading", "failed"].includes(e.status));
-      const allPaused = pendingOrPaused.length > 0
+      const pendingOrPaused = allEps.filter(e => ["queued", "paused", "downloading", "failed"].includes(e.status));
+      const itemsPaused = pendingOrPaused.length > 0
         ? pendingOrPaused.every(e => e.status === "paused" || e.status === "failed")
         : group.status === "paused";
+      const allPaused = itemsPaused || (Boolean(state.queueHold) && group.status !== "downloading");
 
-      const epsHtml = epItems.map(ep => {
+      const epsHtml = visible.map(ep => {
         const isEpActive = ep.status === "downloading";
         const isEpDone = ep.status === "done";
         const isEpPaused = ep.status === "paused";
         const isEpFailed = ep.status === "failed";
-        const isEpQueued = ep.status === "queued";
+        const heldQueued = Boolean(state.queueHold) && ep.status === "queued";
+        const isEpQueued = ep.status === "queued" && !heldQueued;
         const epPct = Math.max(0, Math.min(100, Math.round(ep.percent || 0)));
 
         let statusPill = "";
@@ -2846,7 +3185,7 @@
           statusPill = `<span class="badge ok" style="animation: queuePulse 1.8s infinite;">Downloading</span>`;
           const spdEta = [ep.speed ? `⚡ ${escapeHtml(ep.speed)}` : "", ep.eta ? `⏱ ${escapeHtml(ep.eta)}` : ""].filter(Boolean).join(" · ");
           details = `<span>${epPct}%</span>` + (spdEta ? `<span>${spdEta}</span>` : "");
-        } else if (isEpPaused) {
+        } else if (isEpPaused || heldQueued) {
           statusPill = `<span class="badge" style="background: rgba(245, 158, 11, 0.15); color: #f59e0b; border-color: rgba(245, 158, 11, 0.3);">Paused</span>`;
           if (epPct > 0 || ep.size) {
             details = (epPct > 0 ? `<span>${epPct}%</span>` : "") + (ep.size ? `<span>${escapeHtml(ep.size)}</span>` : "");
@@ -2858,10 +3197,14 @@
         }
 
         let ctrlHtml = "";
+        const ctrlKey = `${ep.status}:${isEpActive}:${heldQueued}`;
         if (isEpActive) {
           ctrlHtml = `<button class="btn btn-ghost btn-sm btn-icon" data-ep-pause="${escapeHtml(ep.epId)}" data-queue-id="${group.queueId}" title="Pause episode">⏸</button>`;
-        } else if (isEpPaused || isEpFailed) {
+        } else if (isEpPaused || isEpFailed || heldQueued) {
           ctrlHtml = `<button class="btn btn-ghost btn-sm btn-icon" data-ep-resume="${escapeHtml(ep.epId)}" data-queue-id="${group.queueId}" title="Start / resume episode">▶</button>`;
+          if (heldQueued) {
+            ctrlHtml += `<button class="btn btn-ghost btn-sm btn-icon" data-ep-move-up="${escapeHtml(ep.epId)}" data-queue-id="${group.queueId}" title="Move up in priority">↑</button>`;
+          }
         } else if (isEpQueued) {
           ctrlHtml = `
             <button class="btn btn-ghost btn-sm btn-icon" data-ep-pause="${escapeHtml(ep.epId)}" data-queue-id="${group.queueId}" title="Pause episode">⏸</button>
@@ -2875,19 +3218,23 @@
             <div class="dl-ep-label">${escapeHtml(ep.label || ("EP " + ep.epId))}</div>
             <div class="dl-ep-bar">
               <div class="progress-track">
-                <div class="progress-fill ${isEpPaused ? "is-paused" : ""}" style="width: ${isEpDone ? 100 : epPct}%;"></div>
+                <div class="progress-fill ${isEpPaused || heldQueued ? "is-paused" : ""}" style="width: ${isEpDone ? 100 : epPct}%;"></div>
               </div>
               <div class="dl-ep-details">${details}</div>
             </div>
             <div class="dl-ep-meta">
               ${statusPill}
             </div>
-            <div class="dl-ep-ctrl">
+            <div class="dl-ep-ctrl" data-key="${escapeHtml(ctrlKey)}">
               ${ctrlHtml}
             </div>
           </div>
         `;
       }).join("");
+
+      const moreHtml = hiddenCount > 0
+        ? `<div style="padding: 8px; text-align: center;"><button class="btn btn-ghost btn-sm" type="button" data-group-more="${group.queueId}">Show +${Math.min(100, hiddenCount)} more episodes (${hiddenCount} hidden)</button></div>`
+        : "";
 
       return `
         <div class="dl-group ${isDownloading ? "is-downloading" : ""} ${isPaused ? "is-paused" : ""} ${isFailed ? "is-failed" : ""} ${isCollapsed ? "is-collapsed" : ""}" data-queue-id="${group.queueId}">
@@ -2922,25 +3269,83 @@
             </div>
           </div>
           <div class="dl-eps">
-            ${epsHtml || `<div style="padding: 10px; font-size: 11.5px; color: var(--text-faint); text-align: center;">Episodes will appear once catalog resolves...</div>`}
+            ${epsHtml ? epsHtml + moreHtml : `<div style="padding: 10px; font-size: 11.5px; color: var(--text-faint); text-align: center;">Episodes will appear once catalog resolves...</div>`}
           </div>
         </div>
       `;
     }).join("");
+
+    container.querySelectorAll(".dl-group[data-queue-id]").forEach(groupEl => {
+      const qid = Number(groupEl.dataset.queueId);
+      const epNodes = new Map();
+      groupEl.querySelectorAll(".dl-ep[data-ep-id]").forEach(epEl => {
+        epNodes.set(String(epEl.dataset.epId), {
+          el: epEl,
+          fill: epEl.querySelector(".progress-fill"),
+          detailsEl: epEl.querySelector(".dl-ep-details"),
+          metaEl: epEl.querySelector(".dl-ep-meta"),
+          ctrlEl: epEl.querySelector(".dl-ep-ctrl"),
+        });
+      });
+      state.dlDomCache.set(qid, {
+        groupEl,
+        collapseBtn: groupEl.querySelector("[data-group-collapse]"),
+        statusEl: groupEl.querySelector(".dl-group-status .queue-status"),
+        progTextEl: groupEl.querySelector(".dl-group-progress-text"),
+        progPctEl: groupEl.querySelector(".dl-group-progress-pct"),
+        barFill: groupEl.querySelector(".dl-group-bar-fill"),
+        toggleBtn: groupEl.querySelector("[data-group-toggle]"),
+        epNodes,
+      });
+    });
+
     container.scrollTop = prevScroll;
   }
 
   function updateDlOverall() {
     const groups = state.dlGroups || [];
-    const allEps = groups.flatMap(g => g.epItems || []);
-    const total = allEps.length;
-    const done = allEps.filter(e => e.status === "done").length;
-    const active = allEps.find(e => e.status === "downloading");
-    const activeGroup = groups.find(g => g.status === "downloading");
+    let total = 0;
+    let done = 0;
+    let active = null;
+    let activeGroup = null;
+    let queuedEpsCount = 0;
+    let hasPaused = false;
+    let hasQueuedGroup = false;
+    let overallSum = 0;
+
+    for (let gi = 0; gi < groups.length; gi++) {
+      const g = groups[gi];
+      if (g.status === "downloading" && !activeGroup) activeGroup = g;
+      if (g.status === "queued") hasQueuedGroup = true;
+      if (g.status === "paused") hasPaused = true;
+      const items = g.epItems || [];
+      for (let ei = 0; ei < items.length; ei++) {
+        const ep = items[ei];
+        total++;
+        const st = ep.status;
+        if (st === "done") {
+          done++;
+          overallSum += 100;
+        } else if (st === "skipped") {
+          overallSum += 100;
+        } else if (st === "downloading") {
+          if (!active) {
+            active = ep;
+            activeGroup = g;
+          }
+          queuedEpsCount++;
+          overallSum += Math.max(0, Math.min(100, typeof ep.percent === "number" ? ep.percent : 0));
+        } else if (st === "queued") {
+          queuedEpsCount++;
+        } else if (st === "paused") {
+          hasPaused = true;
+          overallSum += Math.max(0, Math.min(100, typeof ep.percent === "number" ? ep.percent : 0));
+        }
+      }
+    }
+
     const hasDownloading = Boolean(active || activeGroup);
-    const queuedEpsCount = allEps.filter(e => e.status === "queued" || e.status === "downloading").length;
-    const hasQueued = queuedEpsCount > 0 || groups.some(g => g.status === "queued");
-    const hasPaused = allEps.some(e => e.status === "paused") || groups.some(g => g.status === "paused");
+    const hasQueued = queuedEpsCount > 0 || hasQueuedGroup;
     const allPausedState = !hasDownloading && !hasQueued && (Boolean(state.job?.paused) || Boolean(state.queueHold) || hasPaused);
 
     const label = $("dlOverallLabel");
@@ -2958,13 +3363,6 @@
       return;
     }
 
-    let overallSum = 0;
-    for (const ep of allEps) {
-      if (ep.status === "done" || ep.status === "skipped") overallSum += 100;
-      else if (ep.status === "downloading" || ep.status === "paused") {
-        overallSum += Math.max(0, Math.min(100, typeof ep.percent === "number" ? ep.percent : 0));
-      }
-    }
     const overallPct = total > 0 ? Math.max(0, Math.min(100, Math.round(overallSum / total))) : 0;
     if (fill) {
       fill.style.width = `${overallPct}%`;
@@ -3005,10 +3403,27 @@
     if (eps) eps.textContent = total > 0 ? `📦 ${done}/${total} episodes completed` : `${groups.length} anime in queue`;
   }
 
+  function hasPausedDownloads() {
+    if (state.job && state.job.paused) return true;
+    if (state.queueHold) return true;
+    return (state.queue || []).some(e =>
+      e.status === "paused" ||
+      (Array.isArray(e.episodeItems) && e.episodeItems.some(i => i.status === "paused"))
+    );
+  }
+
   function updateProgressUI() {
     updateActionBarVisibility();
     if (!state.job || !state.job.running) {
-      updatePill(state.job?.exitCode === 0 ? "done" : (state.job?.exitCode !== null && state.job?.exitCode !== undefined ? "error" : "idle"));
+      if (state.job?.paused || hasPausedDownloads()) {
+        updatePill("paused");
+      } else if (state.job?.exitCode === 0) {
+        updatePill("done");
+      } else if (state.job?.exitCode !== null && state.job?.exitCode !== undefined && !state.job?.stopped) {
+        updatePill("error");
+      } else {
+        updatePill("idle");
+      }
       return;
     }
     updatePill(state.job.paused ? "paused" : "running");
@@ -3025,13 +3440,20 @@
       return;
     }
     const ep = state.job.episodes || {};
-    const key = [(ep.completed || []).join(","), (ep.failed || []).join(","), ep.current || ""].join("|");
+    const completed = ep.completed || [];
+    const failed = ep.failed || [];
+    const MAX_CHIPS = 60;
+    const visDone = completed.length > MAX_CHIPS ? completed.slice(-MAX_CHIPS) : completed;
+    const hiddenDone = completed.length - visDone.length;
+    const visFail = failed.length > MAX_CHIPS ? failed.slice(-MAX_CHIPS) : failed;
+    const key = [completed.length, visDone.join(","), failed.length, visFail.join(","), ep.current || ""].join("|");
     if (key === state.epStatusKey) return;
     state.epStatusKey = key;
     const chips = [];
-    (ep.completed || []).forEach(e => chips.push(`<span class="ep-chip">E${escapeHtml(e)} ✓</span>`));
-    (ep.failed || []).forEach(e => chips.push(`<span class="ep-chip failed">E${escapeHtml(e)} ✗</span>`));
-    if (ep.current && !(ep.completed || []).includes(ep.current)) chips.push(`<span class="ep-chip">E${escapeHtml(ep.current)} ↻</span>`);
+    if (hiddenDone > 0) chips.push(`<span class="ep-chip">+${hiddenDone} earlier ✓</span>`);
+    visDone.forEach(e => chips.push(`<span class="ep-chip">E${escapeHtml(e)} ✓</span>`));
+    visFail.forEach(e => chips.push(`<span class="ep-chip failed">E${escapeHtml(e)} ✗</span>`));
+    if (ep.current && !completed.includes(ep.current)) chips.push(`<span class="ep-chip">E${escapeHtml(ep.current)} ↻</span>`);
     el.innerHTML = chips.join("");
   }
 
@@ -3076,34 +3498,65 @@
 
   function findPausedGroupForSelected() {
     if (!state.selectedSlug) return null;
-    return (state.queue || []).find(g => g.slug === state.selectedSlug && g.status === "paused") || null;
+    return (state.queue || []).find(g =>
+      g.slug === state.selectedSlug &&
+      (
+        g.status === "paused" ||
+        (state.queueHold && g.status === "queued") ||
+        (g.status !== "downloading" &&
+          Array.isArray(g.episodeItems) &&
+          g.episodeItems.some(i => i.status === "paused"))
+      )
+    ) || null;
+  }
+
+  function selectionMatchesPausedGroup(pausedGroup) {
+    const selected = state.episodesSelected || [];
+    if (!selected.length) return true;
+    const epItems = pausedGroup?.epItems || pausedGroup?.episodeItems || [];
+    if (!epItems.length) return true;
+    const queuedIds = new Set(epItems.map(i => String(i.epId)));
+    return selected.every(id => queuedIds.has(String(id)));
   }
 
   function updateMainActionButton() {
-    const isCurrentJob = Boolean(
+    const selectedGroup = state.selectedSlug
+      ? (state.queue || []).find(g => g.slug === state.selectedSlug) || null
+      : null;
+    const isActiveJobSlug = Boolean(
       state.job &&
       (state.job.running || state.job.paused) &&
       state.job.anime?.slug &&
       state.job.anime.slug === state.selectedSlug
     );
-    const hasJobRunning = Boolean(state.job && (state.job.running || state.job.paused));
+    const isActivelyDownloading = Boolean(
+      state.job &&
+      state.job.running &&
+      state.job.anime?.slug === state.selectedSlug &&
+      !state.job.paused &&
+      (!selectedGroup || selectedGroup.status === "downloading")
+    );
+    const pausedGroup = findPausedGroupForSelected();
+    const isJobPaused = Boolean(
+      isActiveJobSlug && (state.job.paused || selectedGroup?.status === "paused" || state.queueHold)
+    );
+    const hasRunningJob = Boolean(state.job && state.job.running);
     const count = state.episodesSelected ? state.episodesSelected.length : 0;
-    const pausedGroup = !isCurrentJob ? findPausedGroupForSelected() : null;
 
     const stopBtn = $("stopBtn");
     const startBtn = $("startBtn");
     if (!startBtn) return;
 
-    if (isCurrentJob) {
+    if (isActivelyDownloading) {
       if (stopBtn) stopBtn.disabled = false;
       startBtn.disabled = false;
-      startBtn.textContent = state.job.paused ? "Resume" : "Pause";
-    } else if (count === 0 && pausedGroup) {
-      if (stopBtn) stopBtn.disabled = !hasJobRunning;
+      startBtn.textContent = "Pause";
+    } else if ((isJobPaused || pausedGroup) && selectionMatchesPausedGroup(pausedGroup)) {
+      if (stopBtn) stopBtn.disabled = !hasRunningJob;
       startBtn.disabled = false;
       startBtn.textContent = "Resume";
     } else {
-      if (stopBtn) stopBtn.disabled = !hasJobRunning;
+      if (stopBtn) stopBtn.disabled = !hasRunningJob;
       startBtn.disabled = count === 0;
       if (count === 0) {
         startBtn.textContent = "Download";
@@ -3111,34 +3564,18 @@
         startBtn.textContent = `Download (${count})`;
       }
     }
-
-    const watchBtn = $("watchBtn");
-    if (watchBtn) {
-      const targetEp = getActionBarStreamTarget();
-      watchBtn.disabled = !targetEp;
-      watchBtn.textContent = targetEp ? `▶ Watch E${targetEp.episode}` : "▶ Watch";
-      watchBtn.title = targetEp
-        ? `Stream Episode ${targetEp.episode} natively in app`
-        : "Select an anime episode to stream";
-    }
   }
 
   function handleState(msg) {
     applyJob(msg);
     if (typeof msg.logSeq === "number") state.logSeq = msg.logSeq;
-    if (msg.running) {
-      updatePill(msg.paused ? "paused" : "running");
-      updateMainActionButton();
-      return;
-    }
-    if (msg.exitCode !== null && msg.exitCode !== undefined) {
-      updatePill(msg.stopped ? "idle" : (msg.exitCode === 0 ? "done" : "error"));
-    }
+    updateProgressUI();
     updateMainActionButton();
   }
 
   function handleDone(msg) {
     handleState(msg);
+    if (msg.paused) return;
     const key = `${msg.startedAt || ""}:${msg.exitCode}:${msg.finishedAt || ""}`;
     if (state.lastDoneJob === key) return;
     state.lastDoneJob = key;
@@ -3223,12 +3660,16 @@
       }
     }
     const episodes = state.episodesSelected.length ? compressEpisodes(state.episodesSelected) : "*";
+    const titleLower = (state.selectedTitle || "").toLowerCase();
+    const isDubTitle = titleLower.includes("(dub)") || titleLower.includes("[dub]") || titleLower.includes(" dub");
+    const audioVal = $("optAudio")?.value?.trim() || "";
+    const effectiveAudio = audioVal || (state.audioFilter === "dub" || isDubTitle ? "eng" : state.audioFilter === "sub" ? "jpn" : "");
     const payload = {
       slug: state.selectedSlug,
       title: state.selectedTitle,
       episodes,
       resolution: $("optResolution").value.trim(),
-      audio: $("optAudio").value.trim(),
+      audio: effectiveAudio,
       concurrent_fragments: clampFragments(state.config.concurrent_fragments),
       replace: $("optReplace").checked,
       listOnly: $("optListOnly").checked,
@@ -3277,34 +3718,55 @@
       if (res && res.job) applyJob(res.job);
       updateProgressUI();
       updateMainActionButton();
-      toast("Download resumed", "ok");
+      if (res && res.resumed === false) {
+        toast("Nothing paused to resume", "warn");
+      } else {
+        toast("Download resumed", "ok");
+      }
     }).catch(e => toast("Resume failed: " + e.message, "error"))
       .finally(() => { if (btn) setBusy(btn, false); });
   }
 
   function handleMainAction() {
-    const isCurrentJob = Boolean(
+    const selectedGroup = state.selectedSlug
+      ? (state.queue || []).find(g => g.slug === state.selectedSlug) || null
+      : null;
+    const isActiveJobSlug = Boolean(
       state.job &&
       (state.job.running || state.job.paused) &&
       state.job.anime?.slug &&
       state.job.anime.slug === state.selectedSlug
     );
+    const isActivelyDownloading = Boolean(
+      state.job &&
+      state.job.running &&
+      state.job.anime?.slug === state.selectedSlug &&
+      !state.job.paused &&
+      (!selectedGroup || selectedGroup.status === "downloading")
+    );
 
-    if (isCurrentJob) {
-      if (state.job.paused) {
-        resumeJob();
-      } else {
-        pauseJob();
-      }
+    if (isActivelyDownloading) {
+      pauseJob();
       return;
     }
 
-    const count = state.episodesSelected ? state.episodesSelected.length : 0;
-    const pausedGroup = count === 0 ? findPausedGroupForSelected() : null;
-    if (pausedGroup) {
-      api.post("/api/queue/group/resume", { queueId: pausedGroup.id }).then(res => {
-        applyQueueResponse(res, "ok", "Download resumed");
-      }).catch(e => toast("Resume failed: " + e.message, "error"));
+    const pausedGroup = findPausedGroupForSelected();
+    const isJobPaused = Boolean(
+      isActiveJobSlug && (state.job.paused || selectedGroup?.status === "paused" || state.queueHold)
+    );
+
+    if ((isJobPaused || pausedGroup) && selectionMatchesPausedGroup(pausedGroup)) {
+      if (pausedGroup && pausedGroup.status !== "paused" && state.queueHold) {
+        api.post("/api/queue/resume", {}).then(res => {
+          applyQueueResponse(res, "ok", "Download resumed");
+        }).catch(e => toast("Resume failed: " + e.message, "error"));
+      } else if (pausedGroup) {
+        api.post("/api/queue/group/resume", { queueId: pausedGroup.id }).then(res => {
+          applyQueueResponse(res, "ok", "Download resumed");
+        }).catch(e => toast("Resume failed: " + e.message, "error"));
+      } else {
+        resumeJob();
+      }
       return;
     }
 
@@ -3381,13 +3843,8 @@
         state.logSeq = init.job.logSeq;
         state.bootLogSeq = Number(init.job.logSeq || 0);
       }
-      if (init.job?.running) {
-        updatePill(init.job?.paused ? "paused" : "running");
-      } else if (init.job?.exitCode !== null && init.job?.exitCode !== undefined) {
-        updatePill(init.job.stopped ? "idle" : (init.job.exitCode === 0 ? "done" : "error"));
-      }
+      updateProgressUI();
       updateMainActionButton();
-      updateActionBarVisibility();
 
       // At first start (no cf_clearance yet), keep Solve Cloudflare red so the
       // user solves Cloudflare first; otherwise keep it green unless a CF error arises.
@@ -3471,14 +3928,7 @@
       return "handled";
     }
 
-    // 2. Close stream player modal cleanly if open
-    const streamModal = $("streamPlayerModal");
-    if (streamModal && !streamModal.classList.contains("hidden")) {
-      closeStreamPlayer();
-      return "handled";
-    }
-
-    // 2b. Close any other open modals
+    // 2. Close any open modals
     const modals = document.querySelectorAll(".modal-overlay:not(.hidden), .dialog-overlay:not(.hidden)");
     if (modals.length > 0) {
       modals.forEach(m => m.classList.add("hidden"));
@@ -3502,520 +3952,6 @@
   window.handleBackPress = handleBackPress;
 
   /* ─────────────────────────────────────────────────────────────────
-   *  direct native streaming (Android Media3 + Desktop in-app HLS)
-   * ───────────────────────────────────────────────────────────────── */
-
-  const STREAM_PROGRESS_KEY = "paheflow_stream_progress_v1";
-  const streamState = {
-    open: false,
-    resolving: false,
-    reqSeq: 0,
-    streamId: "",
-    playlistUrl: "",
-    slug: "",
-    title: "",
-    episode: "",
-    session: "",
-    resolution: "",
-    audio: "",
-    variants: [],
-    episodes: [],
-    hls: null,
-    hlsScriptPromise: null,
-  };
-
-  function getActionBarStreamTarget() {
-    if (!state.selectedSlug) return null;
-    if (state.episodesSelected && state.episodesSelected.length > 0) {
-      const epNum = String(state.episodesSelected[0]);
-      const meta = state.allKnownEpisodes[epNum] || (state.episodes || []).find(e => epId(e.episode) === epNum);
-      return { episode: epNum, session: meta?.session || "" };
-    }
-    const visible = getDisplayEpisodes();
-    if (visible && visible.length > 0) {
-      const first = visible[0];
-      return { episode: epId(first.episode), session: first.session || "" };
-    }
-    return null;
-  }
-
-  function buildSurroundingEpisodes(targetEp) {
-    const raw = getDisplayEpisodes();
-    const list = (raw && raw.length ? raw : (state.episodes || [])).map(e => ({
-      episode: epId(e.episode),
-      session: e.session || "",
-      audio: e.audio || "",
-    }));
-    if (list.length <= 160) return list;
-    const idx = list.findIndex(e => String(e.episode) === String(targetEp));
-    const center = idx >= 0 ? idx : 0;
-    const start = Math.max(0, center - 80);
-    const end = Math.min(list.length, start + 160);
-    return list.slice(start, end);
-  }
-
-  function normalizeStreamAudioPref(raw) {
-    const v = String(raw || "").trim().toLowerCase();
-    if (v === "sub") return "jpn";
-    if (v === "dub") return "eng";
-    return v;
-  }
-
-  function formatStreamAudioLabel(audio) {
-    const v = String(audio || "").trim().toLowerCase();
-    if (v === "jpn" || v === "sub") return "SUB";
-    if (v === "eng" || v === "dub") return "DUB";
-    return v ? v.toUpperCase() : "";
-  }
-
-  function getSavedStreamProgress(slug, episode) {
-    try {
-      const map = JSON.parse(localStorage.getItem(STREAM_PROGRESS_KEY) || "{}");
-      const val = Number(map[`${slug}__${episode}`] || 0);
-      return Number.isFinite(val) && val > 5 ? val : 0;
-    } catch (_) {
-      return 0;
-    }
-  }
-
-  function saveStreamProgress(slug, episode, currentSecs, durationSecs) {
-    if (!slug || !episode) return;
-    try {
-      const map = JSON.parse(localStorage.getItem(STREAM_PROGRESS_KEY) || "{}");
-      const key = `${slug}__${episode}`;
-      if (Number.isFinite(durationSecs) && durationSecs > 0 && currentSecs >= durationSecs - 15) {
-        delete map[key];
-      } else if (Number.isFinite(currentSecs) && currentSecs > 5) {
-        map[key] = Math.floor(currentSecs);
-      }
-      const keys = Object.keys(map);
-      if (keys.length > 200) {
-        delete map[keys[0]];
-      }
-      localStorage.setItem(STREAM_PROGRESS_KEY, JSON.stringify(map));
-    } catch (_) { /* ignore storage quota issues */ }
-  }
-
-  function loadHlsJsLibrary() {
-    if (window.Hls) return Promise.resolve(window.Hls);
-    if (streamState.hlsScriptPromise) return streamState.hlsScriptPromise;
-    streamState.hlsScriptPromise = new Promise((resolve, reject) => {
-      const script = document.createElement("script");
-      script.src = "https://cdn.jsdelivr.net/npm/hls.js@1.5.18/dist/hls.min.js";
-      script.async = true;
-      script.onload = () => {
-        if (window.Hls) resolve(window.Hls);
-        else reject(new Error("hls.js loaded without global Hls export"));
-      };
-      script.onerror = () => {
-        streamState.hlsScriptPromise = null;
-        reject(new Error("Could not load HLS playback library (offline?)"));
-      };
-      document.head.appendChild(script);
-    });
-    return streamState.hlsScriptPromise;
-  }
-
-  function releaseActiveWebStreamSession() {
-    if (streamState.hls) {
-      try { streamState.hls.destroy(); } catch (_) {}
-      streamState.hls = null;
-    }
-    const prevId = streamState.streamId;
-    streamState.streamId = "";
-    streamState.playlistUrl = "";
-    if (prevId) {
-      api.post("/api/stream/close", { streamId: prevId }).catch(() => {});
-    }
-  }
-
-  function getAbsoluteStreamUrl() {
-    if (!streamState.playlistUrl) return "";
-    const sep = streamState.playlistUrl.includes("?") ? "&" : "?";
-    return `${window.location.origin}${streamState.playlistUrl}${sep}token=${encodeURIComponent(token())}`;
-  }
-
-  function setStreamOverlayState(mode, text = "", cfChallenge = false) {
-    const loading = $("streamLoadingOverlay");
-    const err = $("streamErrorOverlay");
-    const cfBtn = $("streamSolveCfBtn");
-    if (mode === "loading") {
-      if ($("streamLoadingText")) $("streamLoadingText").textContent = text || "Resolving stream…";
-      loading?.classList.remove("hidden");
-      err?.classList.add("hidden");
-    } else if (mode === "error") {
-      if ($("streamErrorText")) $("streamErrorText").textContent = text || "Unable to play stream.";
-      loading?.classList.add("hidden");
-      err?.classList.remove("hidden");
-      if (cfBtn) cfBtn.classList.toggle("hidden", !cfChallenge);
-    } else {
-      loading?.classList.add("hidden");
-      err?.classList.add("hidden");
-    }
-  }
-
-  function updateWebStreamHeaderAndNav() {
-    if ($("streamPlayerTitle")) $("streamPlayerTitle").textContent = streamState.title || streamState.slug || "PaheFlow Player";
-    const metaParts = [];
-    if (streamState.episode) metaParts.push(`Episode ${streamState.episode}`);
-    if (streamState.resolution) metaParts.push(`${streamState.resolution}p`);
-    const audioLabel = formatStreamAudioLabel(streamState.audio);
-    if (audioLabel) metaParts.push(audioLabel);
-    if ($("streamPlayerMeta")) $("streamPlayerMeta").textContent = metaParts.join(" · ") || "Resolving…";
-
-    const select = $("streamQualitySelect");
-    if (select) {
-      if (streamState.variants.length) {
-        select.innerHTML = streamState.variants.map((v, idx) => {
-          const al = formatStreamAudioLabel(v.audio);
-          const sz = v.filesize ? ` (${v.filesize})` : "";
-          const av1 = v.av1 ? " [AV1]" : "";
-          return `<option value="${idx}" ${v.selected ? "selected" : ""}>${escapeHtml(v.resolution)}p${al ? ` · ${escapeHtml(al)}` : ""}${escapeHtml(sz)}${av1}</option>`;
-        }).join("");
-        select.disabled = false;
-      } else {
-        select.innerHTML = `<option value="">Auto</option>`;
-        select.disabled = true;
-      }
-    }
-
-    const idx = streamState.episodes.findIndex(e => String(e.episode) === String(streamState.episode));
-    if ($("streamPrevEpBtn")) $("streamPrevEpBtn").disabled = !(idx > 0);
-    if ($("streamNextEpBtn")) $("streamNextEpBtn").disabled = !(idx >= 0 && idx < streamState.episodes.length - 1);
-  }
-
-  function closeStreamPlayer() {
-    const video = $("streamVideo");
-    if (video) {
-      saveStreamProgress(streamState.slug, streamState.episode, video.currentTime, video.duration);
-      try {
-        video.pause();
-        video.removeAttribute("src");
-        video.load();
-      } catch (_) {}
-    }
-    streamState.reqSeq++;
-    streamState.open = false;
-    streamState.resolving = false;
-    releaseActiveWebStreamSession();
-    $("streamPlayerModal")?.classList.add("hidden");
-  }
-
-  async function resolveAndPlayInWebModal(preserveSecs = null) {
-    const seq = ++streamState.reqSeq;
-    streamState.resolving = true;
-    releaseActiveWebStreamSession();
-
-    const video = $("streamVideo");
-    if (video) {
-      try { video.pause(); } catch (_) {}
-    }
-
-    updateWebStreamHeaderAndNav();
-    setStreamOverlayState("loading", `Resolving Episode ${streamState.episode} from AnimePahe…`);
-
-    try {
-      const payload = {
-        slug: streamState.slug,
-        title: streamState.title,
-        episode: String(streamState.episode),
-      };
-      if (streamState.session) payload.session = streamState.session;
-      if (streamState.resolution) payload.resolution = streamState.resolution;
-      if (streamState.audio) payload.audio = streamState.audio;
-
-      const res = await fetch("/api/stream/resolve", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-App-Token": token() },
-        body: JSON.stringify(payload),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (seq !== streamState.reqSeq || !streamState.open) {
-        if (data?.streamId) api.post("/api/stream/close", { streamId: data.streamId }).catch(() => {});
-        return;
-      }
-      if (!res.ok || !data.ok) {
-        const msg = data.error || `Stream resolve failed (HTTP ${res.status})`;
-        const cf = Boolean(data.cfChallenge) || isCloudflareError(msg);
-        if (cf) noteApiError(msg);
-        setStreamOverlayState("error", msg, cf);
-        streamState.resolving = false;
-        return;
-      }
-
-      markConnectionHealthy();
-      streamState.streamId = data.streamId || "";
-      streamState.playlistUrl = data.playlistUrl || "";
-      streamState.slug = data.slug || streamState.slug;
-      streamState.title = data.title || streamState.title;
-      streamState.session = data.session || streamState.session;
-      streamState.resolution = data.resolution || streamState.resolution;
-      streamState.audio = data.audio || streamState.audio;
-      streamState.variants = Array.isArray(data.variants) ? data.variants : [];
-      updateWebStreamHeaderAndNav();
-
-      const hintParts = [];
-      if (data.resolution) hintParts.push(`${data.resolution}p`);
-      const al = formatStreamAudioLabel(data.audio);
-      if (al) hintParts.push(al);
-      if (data.filesize) hintParts.push(data.filesize);
-      if (data.segmentCount) hintParts.push(`${data.segmentCount} segments`);
-      if ($("streamStatusHint")) $("streamStatusHint").textContent = hintParts.join(" · ") || "Direct local HLS stream";
-
-      const fullUrl = getAbsoluteStreamUrl();
-      const seekTarget = preserveSecs !== null
-        ? preserveSecs
-        : getSavedStreamProgress(streamState.slug, streamState.episode);
-
-      await attachHlsToVideoElement(video, fullUrl, seekTarget, seq);
-      streamState.resolving = false;
-    } catch (err) {
-      if (seq !== streamState.reqSeq || !streamState.open) return;
-      const msg = err?.message || "Failed to resolve stream";
-      const cf = isCloudflareError(msg);
-      if (cf) noteApiError(msg);
-      setStreamOverlayState("error", msg, cf);
-      streamState.resolving = false;
-    }
-  }
-
-  async function attachHlsToVideoElement(video, fullUrl, seekTargetSecs, seq) {
-    if (!video || !fullUrl) {
-      setStreamOverlayState("error", "Video player is unavailable.");
-      return;
-    }
-    const speed = parseFloat($("streamSpeedSelect")?.value || "1") || 1;
-    video.playbackRate = speed;
-
-    const applySeekAndPlay = () => {
-      if (seq !== streamState.reqSeq || !streamState.open) return;
-      if (seekTargetSecs > 0 && Number.isFinite(seekTargetSecs)) {
-        try { video.currentTime = seekTargetSecs; } catch (_) {}
-      }
-      video.playbackRate = parseFloat($("streamSpeedSelect")?.value || "1") || 1;
-      setStreamOverlayState("playing");
-      video.play().catch(() => {});
-    };
-
-    if (video.canPlayType("application/vnd.apple.mpegurl")) {
-      video.src = fullUrl;
-      video.addEventListener("loadedmetadata", applySeekAndPlay, { once: true });
-      video.load();
-      return;
-    }
-
-    setStreamOverlayState("loading", "Initializing HLS player…");
-    let HlsCtor;
-    try {
-      HlsCtor = await loadHlsJsLibrary();
-    } catch (e) {
-      if (seq !== streamState.reqSeq || !streamState.open) return;
-      setStreamOverlayState(
-        "error",
-        `${e.message}. You can still click "Copy HLS URL" and play it directly in MPV or VLC.`
-      );
-      return;
-    }
-
-    if (seq !== streamState.reqSeq || !streamState.open) return;
-    if (!HlsCtor.isSupported()) {
-      setStreamOverlayState(
-        "error",
-        "This browser does not support MediaSource HLS playback. Click \"Copy HLS URL\" to open it in MPV or VLC."
-      );
-      return;
-    }
-
-    const hls = new HlsCtor({
-      enableWorker: true,
-      lowLatencyMode: false,
-      maxBufferLength: 60,
-      maxMaxBufferLength: 120,
-      startPosition: seekTargetSecs > 0 ? seekTargetSecs : -1,
-    });
-    streamState.hls = hls;
-    hls.attachMedia(video);
-    hls.on(HlsCtor.Events.MEDIA_ATTACHED, () => {
-      if (seq !== streamState.reqSeq) return;
-      hls.loadSource(fullUrl);
-    });
-    hls.on(HlsCtor.Events.MANIFEST_PARSED, () => {
-      applySeekAndPlay();
-    });
-    hls.on(HlsCtor.Events.ERROR, (_evt, data) => {
-      if (seq !== streamState.reqSeq || !data?.fatal) return;
-      if (data.type === HlsCtor.ErrorTypes.NETWORK_ERROR) {
-        setStreamOverlayState("error", `Network error while streaming (${data.details || "unknown"}). Click Retry to refresh the stream.`);
-      } else if (data.type === HlsCtor.ErrorTypes.MEDIA_ERROR) {
-        hls.recoverMediaError();
-      } else {
-        setStreamOverlayState("error", `Stream playback failed (${data.details || "unknown"}).`);
-      }
-    });
-  }
-
-  function openEpisodeStream(opts) {
-    const slug = (opts?.slug || state.selectedSlug || "").trim();
-    const episode = String(opts?.episode || "").trim();
-    if (!slug || !episode) {
-      toast("Select an episode to stream", "error");
-      return;
-    }
-    const title = (opts?.title || state.selectedTitle || slug).trim();
-    const epMeta = state.allKnownEpisodes[episode] || (state.episodes || []).find(e => epId(e.episode) === episode);
-    const session = (opts?.session || epMeta?.session || "").trim();
-    const resolution = opts?.resolution !== undefined
-      ? String(opts.resolution || "").trim()
-      : ($("optResolution")?.value || "").trim();
-    const audio = opts?.audio !== undefined
-      ? normalizeStreamAudioPref(opts.audio)
-      : normalizeStreamAudioPref($("optAudio")?.value || state.audioFilter || "");
-    const episodes = Array.isArray(opts?.episodes)
-      ? opts.episodes
-      : (slug === state.selectedSlug ? buildSurroundingEpisodes(episode) : [{ episode, session, audio }]);
-
-    // Android native Media3 ExoPlayer path
-    if (window.AndroidBridge && typeof window.AndroidBridge.openStreamPlayer === "function") {
-      window.AndroidBridge.openStreamPlayer(JSON.stringify({
-        slug,
-        title,
-        episode,
-        session,
-        resolution,
-        audio,
-        episodes,
-      }));
-      return;
-    }
-
-    // Desktop / Web in-app HLS player modal
-    streamState.open = true;
-    streamState.slug = slug;
-    streamState.title = title;
-    streamState.episode = episode;
-    streamState.session = session;
-    streamState.resolution = resolution;
-    streamState.audio = audio;
-    streamState.variants = [];
-    streamState.episodes = episodes;
-
-    $("streamPlayerModal")?.classList.remove("hidden");
-    resolveAndPlayInWebModal(null);
-  }
-
-  function switchWebStreamEpisode(offset) {
-    const idx = streamState.episodes.findIndex(e => String(e.episode) === String(streamState.episode));
-    if (idx < 0) return;
-    const next = streamState.episodes[idx + offset];
-    if (!next) return;
-    const video = $("streamVideo");
-    if (video) {
-      saveStreamProgress(streamState.slug, streamState.episode, video.currentTime, video.duration);
-    }
-    streamState.episode = String(next.episode);
-    streamState.session = next.session || "";
-    resolveAndPlayInWebModal(null);
-  }
-
-  function bindStreamPlayer() {
-    const modal = $("streamPlayerModal");
-    const video = $("streamVideo");
-    if (!modal || !video) return;
-
-    $("streamCloseBtn")?.addEventListener("click", closeStreamPlayer);
-    modal.addEventListener("click", (e) => {
-      if (e.target === modal) closeStreamPlayer();
-    });
-
-    $("streamRetryBtn")?.addEventListener("click", () => {
-      const pos = Number.isFinite(video.currentTime) && video.currentTime > 0 ? video.currentTime : null;
-      resolveAndPlayInWebModal(pos);
-    });
-
-    $("streamSolveCfBtn")?.addEventListener("click", () => {
-      if (typeof window.openCfSolverModal === "function") {
-        window.openCfSolverModal();
-      } else {
-        openCfSolverModal();
-      }
-    });
-
-    const copyHandler = () => {
-      const url = getAbsoluteStreamUrl();
-      if (!url) {
-        toast("No active stream URL yet", "error");
-        return;
-      }
-      copyToClip(url, "Local HLS stream URL copied");
-    };
-    $("streamCopyUrlBtn")?.addEventListener("click", copyHandler);
-    $("streamCopyUrlErrBtn")?.addEventListener("click", copyHandler);
-
-    $("streamQualitySelect")?.addEventListener("change", (e) => {
-      const picked = streamState.variants[Number(e.target.value)];
-      if (!picked) return;
-      streamState.resolution = picked.resolution || "";
-      streamState.audio = picked.audio || "";
-      const pos = Number.isFinite(video.currentTime) && video.currentTime > 0 ? video.currentTime : 0;
-      resolveAndPlayInWebModal(pos);
-    });
-
-    $("streamSpeedSelect")?.addEventListener("change", (e) => {
-      const speed = parseFloat(e.target.value) || 1;
-      video.playbackRate = speed;
-    });
-
-    $("streamPrevEpBtn")?.addEventListener("click", () => switchWebStreamEpisode(-1));
-    $("streamNextEpBtn")?.addEventListener("click", () => switchWebStreamEpisode(1));
-    $("streamSkipOpBtn")?.addEventListener("click", () => {
-      if (!Number.isFinite(video.currentTime)) return;
-      const target = video.currentTime + 85;
-      video.currentTime = Number.isFinite(video.duration) && video.duration > 0
-        ? Math.min(video.duration, target)
-        : target;
-    });
-
-    video.addEventListener("timeupdate", debounce(() => {
-      if (streamState.open && !video.paused) {
-        saveStreamProgress(streamState.slug, streamState.episode, video.currentTime, video.duration);
-      }
-    }, 3000));
-
-    video.addEventListener("ended", () => {
-      saveStreamProgress(streamState.slug, streamState.episode, video.duration || 0, video.duration || 0);
-      const idx = streamState.episodes.findIndex(e => String(e.episode) === String(streamState.episode));
-      if (idx >= 0 && idx < streamState.episodes.length - 1) {
-        toast("Episode finished — click Next Ep ⏭ to continue", "ok");
-      }
-    });
-
-    document.addEventListener("keydown", (e) => {
-      if (!streamState.open) return;
-      const tag = (e.target?.tagName || "").toLowerCase();
-      if (tag === "input" || tag === "textarea" || tag === "select") return;
-      if (e.key === "Escape") {
-        e.preventDefault();
-        closeStreamPlayer();
-      } else if (e.key === " ") {
-        e.preventDefault();
-        if (video.paused) video.play().catch(() => {});
-        else video.pause();
-      } else if (e.key === "ArrowLeft") {
-        e.preventDefault();
-        video.currentTime = Math.max(0, (video.currentTime || 0) - 10);
-      } else if (e.key === "ArrowRight") {
-        e.preventDefault();
-        const next = (video.currentTime || 0) + 10;
-        video.currentTime = Number.isFinite(video.duration) ? Math.min(video.duration, next) : next;
-      } else if (e.key === "f" || e.key === "F") {
-        e.preventDefault();
-        if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-        else video.requestFullscreen?.().catch(() => {});
-      }
-    });
-  }
-
-  /* ─────────────────────────────────────────────────────────────────
    *  bindings
    * ───────────────────────────────────────────────────────────────── */
 
@@ -4027,25 +3963,6 @@
     const resultsList = $("resultsList");
     if (resultsList) {
       resultsList.addEventListener("click", (e) => {
-        const watchBtn = e.target.closest(".watch-btn");
-        if (watchBtn) {
-          e.stopPropagation();
-          const card = watchBtn.closest(".result");
-          if (card && card.dataset.session && card.dataset.ep) {
-            openEpisodeStream({
-              slug: card.dataset.session,
-              title: card.dataset.title || card.dataset.session,
-              episode: card.dataset.ep,
-              session: card.dataset.epSession || "",
-              episodes: [{
-                episode: card.dataset.ep,
-                session: card.dataset.epSession || "",
-                audio: "",
-              }],
-            });
-          }
-          return;
-        }
         const queueBtn = e.target.closest(".queue-btn");
         if (queueBtn) {
           handleQueueCardToggle(queueBtn);
@@ -4054,7 +3971,7 @@
         const card = e.target.closest(".result");
         if (!card) return;
         if (card.classList.contains("recent")) {
-          selectRecentEpisode(card.dataset.session, card.dataset.title, card.dataset.ep);
+          selectRecentEpisode(card.dataset.session, card.dataset.title, card.dataset.ep, card.dataset.audio);
         } else if (card.dataset.slug) {
           selectAnime(card.dataset.slug);
         }
@@ -4164,9 +4081,10 @@
           const group = (state.dlGroups || []).find(g => g.queueId === queueId);
           const epItems = group?.epItems || [];
           const pendingOrPaused = epItems.filter(i => ["queued", "paused", "downloading", "failed"].includes(i.status));
-          const allPaused = pendingOrPaused.length > 0
+          const itemsPaused = pendingOrPaused.length > 0
             ? pendingOrPaused.every(i => i.status === "paused" || i.status === "failed")
             : group?.status === "paused";
+          const allPaused = itemsPaused || (Boolean(state.queueHold) && group?.status !== "downloading");
           const endpoint = allPaused ? "/api/queue/group/resume" : "/api/queue/group/pause";
           setBusy(toggleGroupBtn, true);
           try {
@@ -4177,6 +4095,16 @@
           } finally {
             setBusy(toggleGroupBtn, false);
           }
+          return;
+        }
+
+        const moreGroupBtn = e.target.closest("[data-group-more]");
+        if (moreGroupBtn) {
+          const queueId = Number(moreGroupBtn.dataset.groupMore);
+          state.dlGroupLimits = state.dlGroupLimits || {};
+          const cur = state.dlGroupLimits[queueId] || DL_DEFAULT_WINDOW;
+          state.dlGroupLimits[queueId] = cur + 100;
+          renderDlGroups();
           return;
         }
 
@@ -4202,21 +4130,6 @@
     const epGrid = $("epGrid");
     if (epGrid) {
       epGrid.addEventListener("click", (e) => {
-        const playBtn = e.target.closest(".ep-play-btn");
-        if (playBtn) {
-          e.stopPropagation();
-          const ep = playBtn.dataset.streamEp;
-          const epSession = playBtn.dataset.streamSession || "";
-          if (ep) {
-            openEpisodeStream({
-              slug: state.selectedSlug,
-              title: state.selectedTitle || state.selectedSlug,
-              episode: ep,
-              session: epSession,
-            });
-          }
-          return;
-        }
         const el = e.target.closest(".ep");
         if (!el) return;
         const ep = el.dataset.ep;
@@ -4236,7 +4149,7 @@
 
     // episodes
     $("reloadEpisodes").onclick = () => loadEpisodes(state.selectedSlug, 1, state.audioFilter, null, true);
-    $("epFilter").addEventListener("input", debounce(() => { state.epFilter = $("epFilter").value; renderEpGrid(); }));
+    $("epFilter").addEventListener("input", debounce(() => { state.epFilter = $("epFilter").value; state.epGridLimit = EP_GRID_CHUNK; renderEpGrid(); }));
     $$("#epAudioSegmented .seg").forEach(btn => {
       btn.onclick = () => {
         const audio = btn.dataset.audio || "";
@@ -4357,6 +4270,12 @@
     }
     $("browseDownloadDir").onclick = browseDownloadDir;
     $("resetDownloadDir").onclick = resetDownloadDir;
+    $("cfgDownloadDir").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        void applyDownloadDirInput();
+      }
+    });
     $("uaPreset").onchange = (e) => { if (e.target.value) $("cfgUa").value = e.target.value; };
     $("useBrowserUa").onclick = useBrowserUa;
     $("setupUseBrowserUa").onclick = useBrowserUa;
@@ -4394,22 +4313,6 @@
     $("copyPlaylists").onclick = () => copyToClip(state.job?.playlists?.join("\n") || "", "All playlist links copied");
 
     // actions
-    if ($("watchBtn")) {
-      $("watchBtn").onclick = () => {
-        const target = getActionBarStreamTarget();
-        if (!target) {
-          toast("Select an episode to watch", "error");
-          return;
-        }
-        openEpisodeStream({
-          slug: state.selectedSlug,
-          title: state.selectedTitle || state.selectedSlug,
-          episode: target.episode,
-          session: target.session,
-        });
-      };
-    }
-    bindStreamPlayer();
     $("startBtn").onclick = handleMainAction;
     $("stopBtn").onclick = stopJob;
     if ($("queueSelectionBtn")) $("queueSelectionBtn").onclick = queueCurrentSelection;
@@ -4417,7 +4320,9 @@
       const btn = $("queueHoldBtn");
       if (btn && btn.dataset.busy === "1") return;
       if (btn) setBusy(btn, true);
-      const url = state.queueHold ? "/api/queue/resume" : "/api/queue/pause";
+      const allPausedNoActive = (state.queue || []).length > 0 &&
+        state.queue.every(e => e.status === "paused" || e.status === "failed");
+      const url = (state.queueHold || allPausedNoActive) ? "/api/queue/resume" : "/api/queue/pause";
       api.post(url, {})
         .then(res => applyQueueResponse(res))
         .catch(e => toast("Queue update failed: " + e.message, "error"))
@@ -4570,14 +4475,6 @@
         applyQueueResponse(res);
         toast("Cloudflare solved! Resuming downloads…", "ok");
       } catch (_) {}
-    }
-
-    if (streamState.open && !$("streamErrorOverlay")?.classList.contains("hidden")) {
-      const video = $("streamVideo");
-      const pos = video && Number.isFinite(video.currentTime) && video.currentTime > 0
-        ? video.currentTime
-        : null;
-      resolveAndPlayInWebModal(pos);
     }
 
     if (state.selectedSlug) {

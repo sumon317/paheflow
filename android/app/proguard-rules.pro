@@ -1,5 +1,6 @@
 # Shrink unused code/resources while preserving readable names and JNI/WebView entrypoints.
 -dontobfuscate
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod,SourceFile,LineNumberTable
 
 -keep class com.animepahe.app.** { *; }
 

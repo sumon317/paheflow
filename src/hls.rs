@@ -110,8 +110,241 @@ fn format_reqwest_err(e: &reqwest::Error) -> String {
     }
 }
 
+/// Picks the highest-bandwidth (and highest-resolution tie-break) variant URI
+/// from an HLS master playlist.
+pub(crate) fn pick_best_master_variant(body: &str, base_url: &url::Url) -> Option<String> {
+    let lines: Vec<&str> = body.lines().collect();
+    let mut best: Option<(u64, u64, String)> = None;
+    for i in 0..lines.len() {
+        let line = lines[i].trim();
+        if !line.starts_with("#EXT-X-STREAM-INF") || i + 1 >= lines.len() {
+            continue;
+        }
+        let next_line = lines[i + 1].trim();
+        if next_line.is_empty() || next_line.starts_with('#') {
+            continue;
+        }
+        let attrs = parse_hls_attributes(line.strip_prefix("#EXT-X-STREAM-INF:").unwrap_or(""));
+        let bandwidth = attrs
+            .iter()
+            .find(|(k, _)| k == "BANDWIDTH")
+            .and_then(|(_, v)| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        let height = attrs
+            .iter()
+            .find(|(k, _)| k == "RESOLUTION")
+            .and_then(|(_, v)| v.split_once('x'))
+            .and_then(|(_, h)| h.parse::<u64>().ok())
+            .unwrap_or(0);
+        if let Ok(resolved) = base_url.join(next_line) {
+            let score = (bandwidth, height);
+            if best
+                .as_ref()
+                .map(|(b, h, _)| score > (*b, *h))
+                .unwrap_or(true)
+            {
+                best = Some((bandwidth, height, resolved.to_string()));
+            }
+        }
+    }
+    best.map(|(_, _, url)| url)
+}
+
+fn apply_hls_headers(
+    req: reqwest::RequestBuilder,
+    referer: Option<&str>,
+) -> reqwest::RequestBuilder {
+    let mut req = req
+        .header("Accept", "*/*")
+        .header("Accept-Language", "en-US,en;q=0.9")
+        .header("Sec-Fetch-Dest", "empty")
+        .header("Sec-Fetch-Mode", "cors")
+        .header("Sec-Fetch-Site", "cross-site");
+    if let Some(ref_str) = referer.filter(|r| !r.is_empty()) {
+        req = req.header("Referer", ref_str);
+        if let Some(origin) = crate::kwik::origin_of(ref_str) {
+            req = req.header("Origin", origin);
+        }
+    }
+    req
+}
+
+const HLS_HTTP_POOL_SIZE: usize = 6;
+const GLOBAL_SEGMENT_CONCURRENCY: usize = 64;
+#[cfg(target_os = "android")]
+const BROWSER_FALLBACK_CONCURRENCY: usize = 6;
+#[cfg(not(target_os = "android"))]
+const BROWSER_FALLBACK_CONCURRENCY: usize = 8;
+
+/// Computes the deterministic 16-hex-char cache stem used under
+/// `<cache_dir>/fragments/` for a given `cache_key` (or `dest_path`).
+pub fn stream_cache_stem(cache_key: Option<&str>, dest_path: Option<&Path>) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    if let Some(key) = cache_key {
+        key.hash(&mut hasher);
+    } else if let Some(path) = dest_path {
+        path.hash(&mut hasher);
+    }
+    format!("{:016x}", hasher.finish())
+}
+
+/// Removes cached fragment directories and intermediate temp files for a single
+/// `cache_key` inside the provided `fragments/` directory.
+pub fn cleanup_fragment_cache_for_key_in(cache_frag_root: &Path, cache_key: &str) {
+    let stem = stream_cache_stem(Some(cache_key), None);
+    let _ = fs::remove_dir_all(cache_frag_root.join(&stem));
+    let _ = fs::remove_file(cache_frag_root.join(format!("{}.ts", stem)));
+    let _ = fs::remove_file(cache_frag_root.join(format!("{}.part.mp4", stem)));
+    let _ = fs::remove_file(cache_frag_root.join(format!("{}.part.mdat.tmp", stem)));
+}
+
+/// Removes cached fragment directories and intermediate temp files for a single
+/// `cache_key` (e.g. when the user removes a paused/queued episode or anime).
+pub fn cleanup_fragment_cache_for_key(cache_key: &str) {
+    let cache_frag_root = crate::config::cache_dir().join("fragments");
+    cleanup_fragment_cache_for_key_in(&cache_frag_root, cache_key);
+}
+
+/// Cleans up leftover crash temp files (`*.ts`, `*.part.mp4`, `*.mdat.tmp`,
+/// `*.ts.tmp`) inside the provided `fragments/` directory and prunes orphaned
+/// fragment directories older than 14 days not in `active_cache_stems`.
+pub fn cleanup_orphan_temp_files_in(cache_frag_root: &Path, active_cache_stems: &HashSet<String>) {
+    let Ok(entries) = fs::read_dir(cache_frag_root) else {
+        return;
+    };
+    let max_age = Duration::from_secs(14 * 24 * 3600);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if path.is_file() {
+            if name.ends_with(".ts")
+                || name.ends_with(".part.mp4")
+                || name.ends_with(".mdat.tmp")
+                || name.ends_with(".ts.tmp")
+            {
+                let _ = fs::remove_file(&path);
+            }
+        } else if path.is_dir() && !active_cache_stems.contains(&name) {
+            let stale = fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|mtime| mtime.elapsed().ok())
+                .map(|age| age > max_age)
+                .unwrap_or(false);
+            if stale {
+                let _ = fs::remove_dir_all(&path);
+            }
+        }
+    }
+}
+
+/// Cleans up leftover crash temp files (`*.ts`, `*.part.mp4`, `*.mdat.tmp`,
+/// `*.ts.tmp`) under `cache/fragments/` at startup and prunes orphaned fragment
+/// directories older than 14 days that do not belong to `active_cache_stems`.
+pub fn cleanup_orphan_temp_files(active_cache_stems: &HashSet<String>) {
+    let cache_frag_root = crate::config::cache_dir().join("fragments");
+    cleanup_orphan_temp_files_in(&cache_frag_root, active_cache_stems);
+}
+
+/// Locates the `ffmpeg` binary across explicit env override, `PATH`,
+/// executable/project local `bin/` folders, and Windows `%LOCALAPPDATA%\PaheFlow\bin`.
+pub fn find_ffmpeg() -> Option<PathBuf> {
+    if let Ok(env_path) = std::env::var("ANIMEPAHE_FFMPEG_PATH") {
+        let trimmed = env_path.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_file() {
+                return Some(p);
+            }
+            if let Ok(resolved) = which::which(trimmed) {
+                return Some(resolved);
+            }
+        }
+    }
+
+    if let Ok(path) = which::which("ffmpeg") {
+        return Some(path);
+    }
+
+    let bin_name = if cfg!(target_os = "windows") {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
+
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            candidates.push(exe_dir.join(bin_name));
+            candidates.push(exe_dir.join("bin").join(bin_name));
+        }
+    }
+    let project = crate::config::resource_dir();
+    candidates.push(project.join("bin").join(bin_name));
+    candidates.push(project.join(".uv").join("bin").join(bin_name));
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            candidates.push(
+                PathBuf::from(local)
+                    .join("PaheFlow")
+                    .join("bin")
+                    .join(bin_name),
+            );
+        }
+    }
+
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Optional browser-like fetch context (Android WebView bridge / desktop
+/// `curl-impersonate`) used for AES-128 key requests (`mon.key`) and automatic
+/// fallback if a segment CDN rejects plain `reqwest` with HTTP 403.
+#[derive(Clone)]
+pub struct BrowserFetchContext {
+    pub client: crate::client::HttpClient,
+    pub cfg: crate::config::AppConfig,
+}
+
+async fn fetch_segment_via_browser(
+    bctx: &BrowserFetchContext,
+    browser_sem: &Semaphore,
+    seg_url: &str,
+    referer: Option<&str>,
+    seg_key_bytes: Option<&[u8]>,
+    seg_iv: Option<&[u8; 16]>,
+    stop: &AtomicBool,
+    notify: &tokio::sync::Notify,
+) -> Result<Vec<u8>, String> {
+    let _b_permit = tokio::select! {
+        p = browser_sem.acquire() => p.map_err(|e| e.to_string())?,
+        _ = wait_for_stop(stop, Some(notify)) => {
+            return Err("Cancelled by user".to_string());
+        }
+    };
+    let bytes = tokio::select! {
+        r = bctx.client.fetch_binary(seg_url, referer, &bctx.cfg) => r?,
+        _ = wait_for_stop(stop, Some(notify)) => {
+            return Err("Cancelled by user".to_string());
+        }
+    };
+    if bytes.is_empty() {
+        return Err("Empty fragment response from browser fallback".to_string());
+    }
+    if let (Some(key), Some(iv)) = (seg_key_bytes, seg_iv) {
+        decrypt_aes128_cbc(&bytes, key, iv)
+            .map_err(|e| format!("Decrypt failed (corrupt/truncated fragment): {}", e))
+    } else {
+        Ok(bytes)
+    }
+}
+
 pub struct HlsDownloader {
-    client: reqwest::Client,
+    clients: Vec<reqwest::Client>,
+    global_seg_sem: Arc<Semaphore>,
+    browser_fallback_sem: Arc<Semaphore>,
 }
 
 impl Default for HlsDownloader {
@@ -126,20 +359,39 @@ impl HlsDownloader {
             Some(u) if !u.trim().is_empty() => u.trim(),
             _ => "Mozilla/5.0 (X11; Linux x86_64; rv:159.0) Gecko/20100101 Firefox/159.0",
         };
-        let client = reqwest::Client::builder()
-            .dns_resolver(Arc::new(crate::dns::SmartDnsResolver::new()))
-            .http1_only()
-            .tcp_nodelay(true)
-            .pool_max_idle_per_host(64)
-            .timeout(Duration::from_secs(120))
-            .read_timeout(Duration::from_secs(25))
-            .connect_timeout(Duration::from_secs(15))
-            .user_agent(ua)
-            .tcp_keepalive(Duration::from_secs(30))
-            .pool_idle_timeout(Duration::from_secs(90))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        Self { client }
+        let resolver = Arc::new(crate::dns::SmartDnsResolver::new());
+        let mut clients = Vec::with_capacity(HLS_HTTP_POOL_SIZE);
+        for _ in 0..HLS_HTTP_POOL_SIZE {
+            // Use multiple independent HTTP/2-capable client pools sharing one
+            // cached SmartDnsResolver. This opens multiple parallel TCP sockets
+            // for full-bandwidth throughput without forcing `.http1_only()`,
+            // which Cloudflare WAFs flag when paired with a browser User-Agent.
+            let client = reqwest::Client::builder()
+                .dns_resolver(resolver.clone())
+                .tcp_nodelay(true)
+                .http2_adaptive_window(true)
+                .http2_initial_stream_window_size(4 * 1024 * 1024)
+                .http2_initial_connection_window_size(16 * 1024 * 1024)
+                .pool_max_idle_per_host(16)
+                .timeout(Duration::from_secs(300))
+                .read_timeout(Duration::from_secs(25))
+                .connect_timeout(Duration::from_secs(15))
+                .user_agent(ua)
+                .tcp_keepalive(Duration::from_secs(30))
+                .pool_idle_timeout(Duration::from_secs(90))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new());
+            clients.push(client);
+        }
+        Self {
+            clients,
+            global_seg_sem: Arc::new(Semaphore::new(GLOBAL_SEGMENT_CONCURRENCY)),
+            browser_fallback_sem: Arc::new(Semaphore::new(BROWSER_FALLBACK_CONCURRENCY)),
+        }
+    }
+
+    fn client_for(&self, idx: usize) -> reqwest::Client {
+        self.clients[idx % self.clients.len()].clone()
     }
 
     /// Resolves an m3u8 playlist to its segment information (including AES-128 decryption keys).
@@ -167,12 +419,7 @@ impl HlsDownloader {
                     return Err("Cancelled by user".to_string());
                 }
             }
-            let mut req = self.client.get(m3u8_url);
-            if let Some(ref_str) = referer {
-                req = req.header("Referer", ref_str);
-            }
-            req = req.header("Accept", "*/*");
-            req = req.header("Accept-Language", "en-US,en;q=0.9");
+            let req = apply_hls_headers(self.client_for(0).get(m3u8_url), referer);
 
             let send_res = if let Some((stop, notify)) = cancel {
                 tokio::select! {
@@ -261,6 +508,20 @@ impl HlsDownloader {
                 "Empty m3u8 response".to_string()
             });
         }
+        self.parse_playlist_from_body_cancellable(&body, m3u8_url, referer, cancel)
+            .await
+    }
+
+    /// Parses an already-downloaded playlist body. Used when the manifest was
+    /// fetched by the browser-like client (which can pass Cloudflare checks
+    /// that plain `reqwest` cannot) instead of by this downloader.
+    pub(crate) async fn parse_playlist_from_body_cancellable(
+        &self,
+        body: &str,
+        m3u8_url: &str,
+        referer: Option<&str>,
+        cancel: Option<(&AtomicBool, &tokio::sync::Notify)>,
+    ) -> Result<Vec<SegmentInfo>, String> {
         let base_url = match url::Url::parse(m3u8_url) {
             Ok(u) => u,
             Err(_) => return Err("Invalid m3u8 URL".to_string()),
@@ -269,53 +530,62 @@ impl HlsDownloader {
         // If master playlist with STREAM-INF, choose the highest-bandwidth
         // variant instead of blindly taking the first (often the lowest).
         if body.contains("#EXT-X-STREAM-INF") {
-            let lines: Vec<&str> = body.lines().collect();
-            let mut best: Option<(u64, u64, String)> = None;
-            for i in 0..lines.len() {
-                let line = lines[i].trim();
-                if !line.starts_with("#EXT-X-STREAM-INF") || i + 1 >= lines.len() {
-                    continue;
-                }
-                let next_line = lines[i + 1].trim();
-                if next_line.is_empty() || next_line.starts_with('#') {
-                    continue;
-                }
-                let attrs =
-                    parse_hls_attributes(line.strip_prefix("#EXT-X-STREAM-INF:").unwrap_or(""));
-                let bandwidth = attrs
-                    .iter()
-                    .find(|(k, _)| k == "BANDWIDTH")
-                    .and_then(|(_, v)| v.parse::<u64>().ok())
-                    .unwrap_or(0);
-                let height = attrs
-                    .iter()
-                    .find(|(k, _)| k == "RESOLUTION")
-                    .and_then(|(_, v)| v.split_once('x'))
-                    .and_then(|(_, h)| h.parse::<u64>().ok())
-                    .unwrap_or(0);
-                if let Ok(resolved) = base_url.join(next_line) {
-                    let score = (bandwidth, height);
-                    if best
-                        .as_ref()
-                        .map(|(b, h, _)| score > (*b, *h))
-                        .unwrap_or(true)
-                    {
-                        best = Some((bandwidth, height, resolved.to_string()));
-                    }
-                }
-            }
-            if let Some((_, _, best_url)) = best {
+            if let Some(best_url) = pick_best_master_variant(body, &base_url) {
                 return Box::pin(self.parse_playlist_cancellable(&best_url, referer, cancel)).await;
             }
         }
 
-        parse_media_playlist(&body, &base_url)
+        parse_media_playlist(body, &base_url)
     }
 
-    /// Downloads segments concurrently with progress tracking and remuxes with ffmpeg.
+    /// Downloads segments concurrently with progress tracking and muxes to MP4.
     ///
     /// All options are passed via [`DownloadConfig`] to avoid an overlong argument list.
     pub async fn download_stream<F>(&self, config: DownloadConfig<F>) -> Result<(), String>
+    where
+        F: Fn(ProgressUpdate) + Send + Sync + 'static,
+    {
+        self.download_stream_inner(config, None, None).await
+    }
+
+    /// Same as [`Self::download_stream`], but uses an already-fetched playlist
+    /// body. This lets the caller fetch the manifest through curl-impersonate
+    /// (desktop) or the WebView bridge (Android), which can pass Cloudflare's
+    /// TLS-fingerprint checks that plain `reqwest` cannot.
+    pub async fn download_stream_with_optional_playlist<F>(
+        &self,
+        config: DownloadConfig<F>,
+        playlist_body: Option<String>,
+    ) -> Result<(), String>
+    where
+        F: Fn(ProgressUpdate) + Send + Sync + 'static,
+    {
+        self.download_stream_inner(config, playlist_body, None)
+            .await
+    }
+
+    /// Same as [`Self::download_stream_with_optional_playlist`], and also
+    /// provides a browser-like fetch context for AES-128 keys (`mon.key`) and
+    /// automatic HTTP 403 segment fallback.
+    pub async fn download_stream_with_context<F>(
+        &self,
+        config: DownloadConfig<F>,
+        playlist_body: Option<String>,
+        browser_ctx: Option<BrowserFetchContext>,
+    ) -> Result<(), String>
+    where
+        F: Fn(ProgressUpdate) + Send + Sync + 'static,
+    {
+        self.download_stream_inner(config, playlist_body, browser_ctx)
+            .await
+    }
+
+    async fn download_stream_inner<F>(
+        &self,
+        config: DownloadConfig<F>,
+        playlist_body: Option<String>,
+        browser_ctx: Option<BrowserFetchContext>,
+    ) -> Result<(), String>
     where
         F: Fn(ProgressUpdate) + Send + Sync + 'static,
     {
@@ -349,14 +619,7 @@ impl HlsDownloader {
         // On Android, this avoids writing hundreds of tiny chunks and dot/temp files
         // through the MediaProvider FUSE layer in public storage (e.g. Download/PaheFlow),
         // which triggers "Operation not permitted" (EPERM / os error 1).
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        if let Some(ref key) = cache_key {
-            key.hash(&mut hasher);
-        } else {
-            final_mp4.hash(&mut hasher);
-        }
-        let stream_hash = format!("{:016x}", hasher.finish());
+        let stream_hash = stream_cache_stem(cache_key.as_deref(), Some(&final_mp4));
 
         let cache_frag_root = crate::config::cache_dir().join("fragments");
         let temp_dir = cache_frag_root.join(&stream_hash);
@@ -370,9 +633,19 @@ impl HlsDownloader {
             )
         })?;
 
-        let segments = self
-            .parse_playlist_cancellable(m3u8_url, referer, Some((&stop_signal, &pause_notify)))
-            .await?;
+        let playlist_body = playlist_body.filter(|body| body.contains("#EXTM3U"));
+        let segments = if let Some(ref body) = playlist_body {
+            self.parse_playlist_from_body_cancellable(
+                body,
+                m3u8_url,
+                referer,
+                Some((&stop_signal, &pause_notify)),
+            )
+            .await?
+        } else {
+            self.parse_playlist_cancellable(m3u8_url, referer, Some((&stop_signal, &pause_notify)))
+                .await?
+        };
         let total_segments = segments.len();
 
         if stop_signal.load(Ordering::Relaxed) {
@@ -394,74 +667,104 @@ impl HlsDownloader {
             }
             let mut key_bytes = None;
             let mut last_err = String::new();
-            for attempt in 1..=6 {
-                if stop_signal.load(Ordering::Relaxed) {
-                    return Err("Cancelled by user".to_string());
-                }
-                let mut req = self.client.get(&key_url);
-                if let Some(r) = referer {
-                    req = req.header("Referer", r);
-                }
-                req = req.header("Accept", "*/*");
-                let send_res = tokio::select! {
-                    r = req.send() => r,
+
+            // AES-128 keys (`mon.key`) are typically hosted on the same
+            // Cloudflare-protected CDN as `uwu.m3u8`, so try the browser-like
+            // client (Android WebView / desktop curl-impersonate) first.
+            if let Some(ref bctx) = browser_ctx {
+                let b_res = tokio::select! {
+                    r = bctx.client.fetch_binary(&key_url, referer, &bctx.cfg) => r,
                     _ = wait_for_stop(&stop_signal, Some(&pause_notify)) => {
                         return Err("Cancelled by user".to_string());
                     }
                 };
-                let mut retry_delay = Duration::from_millis(500 * attempt as u64);
-                match send_res {
-                    Ok(res) => {
-                        let status = res.status();
-                        if !status.is_success() {
-                            last_err = format!("Key request failed with HTTP {}", status);
-                            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                                retry_delay = Duration::from_secs(2);
-                            } else if status == reqwest::StatusCode::NOT_FOUND
-                                || status == reqwest::StatusCode::GONE
-                            {
-                                return Err(last_err);
-                            }
-                        } else {
-                            let bytes_res = tokio::select! {
-                                b = res.bytes() => b,
-                                _ = wait_for_stop(&stop_signal, Some(&pause_notify)) => {
-                                    return Err("Cancelled by user".to_string());
+                match b_res {
+                    Ok(bytes) if bytes.len() == 16 => {
+                        key_bytes = Some(bytes);
+                    }
+                    Ok(bytes) => {
+                        last_err = format!(
+                            "Invalid AES key length from browser client (expected 16 bytes, got {})",
+                            bytes.len()
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[HLS] Browser-like key fetch failed ({}), falling back to direct fetch",
+                            e
+                        );
+                        last_err = e;
+                    }
+                }
+            }
+
+            if key_bytes.is_none() {
+                for attempt in 1..=6 {
+                    if stop_signal.load(Ordering::Relaxed) {
+                        return Err("Cancelled by user".to_string());
+                    }
+                    let req = apply_hls_headers(self.client_for(0).get(&key_url), referer);
+                    let send_res = tokio::select! {
+                        r = req.send() => r,
+                        _ = wait_for_stop(&stop_signal, Some(&pause_notify)) => {
+                            return Err("Cancelled by user".to_string());
+                        }
+                    };
+                    let mut retry_delay = Duration::from_millis(500 * attempt as u64);
+                    match send_res {
+                        Ok(res) => {
+                            let status = res.status();
+                            if !status.is_success() {
+                                last_err = format!("Key request failed with HTTP {}", status);
+                                if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                                    retry_delay = Duration::from_secs(2);
+                                } else if status == reqwest::StatusCode::NOT_FOUND
+                                    || status == reqwest::StatusCode::GONE
+                                    || (status == reqwest::StatusCode::FORBIDDEN && attempt >= 2)
+                                {
+                                    return Err(last_err);
                                 }
-                            };
-                            match bytes_res {
-                                Ok(bytes) => {
-                                    if bytes.len() != 16 {
-                                        last_err = format!(
-                                            "Invalid AES key length (expected 16 bytes, got {})",
-                                            bytes.len()
-                                        );
-                                    } else {
-                                        key_bytes = Some(bytes.to_vec());
-                                        break;
+                            } else {
+                                let bytes_res = tokio::select! {
+                                    b = res.bytes() => b,
+                                    _ = wait_for_stop(&stop_signal, Some(&pause_notify)) => {
+                                        return Err("Cancelled by user".to_string());
                                     }
-                                }
-                                Err(e) => {
-                                    last_err = format!(
-                                        "Failed to read key bytes: {}",
-                                        format_reqwest_err(&e)
-                                    );
+                                };
+                                match bytes_res {
+                                    Ok(bytes) => {
+                                        if bytes.len() != 16 {
+                                            last_err = format!(
+                                                "Invalid AES key length (expected 16 bytes, got {})",
+                                                bytes.len()
+                                            );
+                                        } else {
+                                            key_bytes = Some(bytes.to_vec());
+                                            break;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        last_err = format!(
+                                            "Failed to read key bytes: {}",
+                                            format_reqwest_err(&e)
+                                        );
+                                    }
                                 }
                             }
                         }
+                        Err(e) => {
+                            last_err = format!(
+                                "Failed to fetch key {}: {}",
+                                key_url,
+                                format_reqwest_err(&e)
+                            );
+                        }
                     }
-                    Err(e) => {
-                        last_err = format!(
-                            "Failed to fetch key {}: {}",
-                            key_url,
-                            format_reqwest_err(&e)
-                        );
+                    if attempt < 6
+                        && cancellable_sleep(retry_delay, &stop_signal, Some(&pause_notify)).await
+                    {
+                        return Err("Cancelled by user".to_string());
                     }
-                }
-                if attempt < 6
-                    && cancellable_sleep(retry_delay, &stop_signal, Some(&pause_notify)).await
-                {
-                    return Err("Cancelled by user".to_string());
                 }
             }
             let bytes = key_bytes.ok_or(last_err)?;
@@ -537,28 +840,37 @@ impl HlsDownloader {
             });
         }
 
-        let semaphore = Arc::new(Semaphore::new(concurrency.clamp(1, 64)));
+        let worker_count = concurrency.clamp(1, 64).min(missing_segments.len());
+        let missing_arc = Arc::new(missing_segments);
+        let work_cursor = Arc::new(AtomicUsize::new(0));
+        let keys_map = Arc::new(keys_map);
         let completed_segments = Arc::new(AtomicUsize::new(preexisting_count));
         let total_bytes_acc = Arc::new(AtomicU64::new(preexisting_bytes));
         let session_bytes_acc = Arc::new(AtomicU64::new(0));
+        let last_progress_ms = Arc::new(AtomicU64::new(0));
         let start_time = Instant::now();
         let speed_window: Arc<std::sync::Mutex<std::collections::VecDeque<(Instant, u64)>>> =
             Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from([(
                 start_time, 0u64,
             )])));
 
+        let use_browser_segments = Arc::new(AtomicBool::new(false));
         let mut join_set = JoinSet::new();
 
-        for (idx, seg, seg_path) in missing_segments {
-            let sem = semaphore.clone();
-            let seg_url = seg.url;
-            let seg_key_bytes = seg.key_url.as_ref().and_then(|k| keys_map.get(k).cloned());
-            let seg_iv = seg.iv;
+        for worker_id in 0..worker_count {
+            let missing = missing_arc.clone();
+            let cursor = work_cursor.clone();
+            let keys = keys_map.clone();
+            let clients = self.clients.clone();
+            let global_sem = self.global_seg_sem.clone();
+            let browser_sem = self.browser_fallback_sem.clone();
             let referer_str = referer.map(|s| s.to_string());
-            let client = self.client.clone();
+            let browser_for_seg = browser_ctx.clone();
+            let use_browser = use_browser_segments.clone();
             let completed = completed_segments.clone();
             let total_acc = total_bytes_acc.clone();
             let session_acc = session_bytes_acc.clone();
+            let last_prog_ms = last_progress_ms.clone();
             let speed_win = speed_window.clone();
             let stop = stop_signal.clone();
             let pause = pause_signal.clone();
@@ -567,205 +879,319 @@ impl HlsDownloader {
             let fname = file_name.clone();
 
             join_set.spawn(async move {
-                let _permit = sem.acquire().await.map_err(|e| e.to_string())?;
-
-                while pause.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
-                    tokio::select! {
-                        _ = p_notify.notified() => {}
-                        _ = tokio::time::sleep(Duration::from_millis(200)) => {}
-                    }
-                }
-
-                if stop.load(Ordering::Relaxed) {
-                    return Err("Cancelled by user".to_string());
-                }
-
-                // Download + decrypt segment with up to 8 retries so transient CDN
-                // truncations or decryption failures recover cleanly.
-                let mut payload_opt = None;
-                let mut last_err = String::from("No response");
-                for attempt in 1..=8 {
+                loop {
                     while pause.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
                         tokio::select! {
                             _ = p_notify.notified() => {}
                             _ = tokio::time::sleep(Duration::from_millis(200)) => {}
                         }
                     }
+
                     if stop.load(Ordering::Relaxed) {
                         return Err("Cancelled by user".to_string());
                     }
-                    let mut req = client.get(&seg_url);
-                    if let Some(ref r) = referer_str {
-                        req = req.header("Referer", r);
-                    }
-                    req = req.header("Accept", "*/*");
 
-                    let send_res = tokio::select! {
-                        r = req.send() => r,
+                    let pos = cursor.fetch_add(1, Ordering::Relaxed);
+                    let Some((idx, seg, seg_path)) = missing.get(pos) else {
+                        break;
+                    };
+                    let idx = *idx;
+                    let seg_url = seg.url.as_str();
+                    let seg_key_bytes = seg.key_url.as_ref().and_then(|k| keys.get(k).cloned());
+                    let seg_iv = seg.iv;
+                    let client = clients[(idx + worker_id) % clients.len()].clone();
+
+                    let _global_permit = tokio::select! {
+                        p = global_sem.acquire() => p.map_err(|e| e.to_string())?,
                         _ = wait_for_stop(&stop, Some(&p_notify)) => {
                             return Err("Cancelled by user".to_string());
                         }
                     };
 
-                    let mut retry_delay = Duration::from_millis(
-                        (400 * (1u64 << (attempt - 1).min(4))).min(8000)
-                            + fastrand::u64(50..250),
-                    );
+                    // Download + decrypt segment with up to 8 retries so transient CDN
+                    // truncations or decryption failures recover cleanly.
+                    let mut payload_opt = None;
+                    let mut last_err = String::from("No response");
+                    for attempt in 1..=8 {
+                        while pause.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
+                            tokio::select! {
+                                _ = p_notify.notified() => {}
+                                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                            }
+                        }
+                        if stop.load(Ordering::Relaxed) {
+                            return Err("Cancelled by user".to_string());
+                        }
 
-                    match send_res {
-                        Ok(res) => {
-                            let status = res.status();
-                            if status.is_success() {
-                                let bytes_res = tokio::select! {
-                                    b = res.bytes() => b,
-                                    _ = wait_for_stop(&stop, Some(&p_notify)) => {
-                                        return Err("Cancelled by user".to_string());
-                                    }
-                                };
-                                match bytes_res {
+                        let mut retry_delay = Duration::from_millis(
+                            (400 * (1u64 << (attempt - 1).min(4))).min(8000)
+                                + fastrand::u64(50..250),
+                        );
+
+                        // If an earlier segment already tripped a Cloudflare 403 on plain
+                        // `reqwest`, fetch directly through the bounded browser-like binary bridge.
+                        if use_browser.load(Ordering::Relaxed) {
+                            if let Some(ref bctx) = browser_for_seg {
+                                match fetch_segment_via_browser(
+                                    bctx,
+                                    &browser_sem,
+                                    seg_url,
+                                    referer_str.as_deref(),
+                                    seg_key_bytes.as_deref().map(Vec::as_slice),
+                                    seg_iv.as_ref(),
+                                    &stop,
+                                    &p_notify,
+                                )
+                                .await
+                                {
                                     Ok(bytes) => {
-                                        if bytes.is_empty() {
-                                            last_err = "Empty fragment response".to_string();
-                                        } else if let (Some(ref key), Some(ref iv)) =
-                                            (&seg_key_bytes, &seg_iv)
+                                        payload_opt = Some(bytes);
+                                        break;
+                                    }
+                                    Err(e) if e == "Cancelled by user" => return Err(e),
+                                    Err(e) => {
+                                        last_err = e;
+                                        if (last_err.contains("403")
+                                            || last_err.contains("404")
+                                            || last_err.contains("410"))
+                                            && attempt >= 2
                                         {
-                                            match decrypt_aes128_cbc(&bytes, key, iv) {
-                                                Ok(dec) => {
-                                                    payload_opt = Some(dec);
-                                                    break;
-                                                }
-                                                Err(e) => {
-                                                    last_err = format!(
-                                                        "Decrypt failed (corrupt/truncated fragment): {}",
-                                                        e
-                                                    );
-                                                }
-                                            }
-                                        } else {
-                                            payload_opt = Some(bytes.to_vec());
                                             break;
                                         }
                                     }
-                                    Err(e) => {
-                                        last_err = format!(
-                                            "Failed to read fragment body: {}",
-                                            format_reqwest_err(&e)
-                                        );
-                                    }
                                 }
-                            } else {
-                                last_err = format!("HTTP {}", status);
-                                if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                                    let ra = res
-                                        .headers()
-                                        .get(reqwest::header::RETRY_AFTER)
-                                        .and_then(|v| v.to_str().ok())
-                                        .and_then(|s| s.parse::<u64>().ok())
-                                        .unwrap_or(2);
-                                    retry_delay = Duration::from_secs(ra.clamp(1, 10));
-                                } else if (status == reqwest::StatusCode::FORBIDDEN
-                                    || status == reqwest::StatusCode::NOT_FOUND
-                                    || status == reqwest::StatusCode::GONE)
-                                    && attempt >= 2
+                                if attempt < 8
+                                    && cancellable_sleep(retry_delay, &stop, Some(&p_notify)).await
                                 {
-                                    break;
+                                    return Err("Cancelled by user".to_string());
                                 }
+                                continue;
                             }
                         }
-                        Err(e) => {
-                            last_err = format!("Connection error: {}", format_reqwest_err(&e));
+
+                        let req = apply_hls_headers(client.get(seg_url), referer_str.as_deref());
+
+                        let send_res = tokio::select! {
+                            r = req.send() => r,
+                            _ = wait_for_stop(&stop, Some(&p_notify)) => {
+                                return Err("Cancelled by user".to_string());
+                            }
+                        };
+
+                        match send_res {
+                            Ok(res) => {
+                                let status = res.status();
+                                if status.is_success() {
+                                    let bytes_res = tokio::select! {
+                                        b = res.bytes() => b,
+                                        _ = wait_for_stop(&stop, Some(&p_notify)) => {
+                                            return Err("Cancelled by user".to_string());
+                                        }
+                                    };
+                                    match bytes_res {
+                                        Ok(bytes) => {
+                                            if bytes.is_empty() {
+                                                last_err = "Empty fragment response".to_string();
+                                            } else if let (Some(ref key), Some(ref iv)) =
+                                                (&seg_key_bytes, &seg_iv)
+                                            {
+                                                match decrypt_aes128_cbc(&bytes, key, iv) {
+                                                    Ok(dec) => {
+                                                        payload_opt = Some(dec);
+                                                        break;
+                                                    }
+                                                    Err(e) => {
+                                                        last_err = format!(
+                                                            "Decrypt failed (corrupt/truncated fragment): {}",
+                                                            e
+                                                        );
+                                                    }
+                                                }
+                                            } else {
+                                                payload_opt = Some(bytes.to_vec());
+                                                break;
+                                            }
+                                        }
+                                        Err(e) => {
+                                            last_err = format!(
+                                                "Failed to read fragment body: {}",
+                                                format_reqwest_err(&e)
+                                            );
+                                        }
+                                    }
+                                } else if status == reqwest::StatusCode::FORBIDDEN {
+                                    // Segment host rejected plain `reqwest` (e.g. Cloudflare TLS
+                                    // fingerprint check). Immediately try the bounded browser-like binary
+                                    // bridge and remember it for all remaining segments if it works.
+                                    last_err = format!("HTTP {}", status);
+                                    if let Some(ref bctx) = browser_for_seg {
+                                        match fetch_segment_via_browser(
+                                            bctx,
+                                            &browser_sem,
+                                            seg_url,
+                                            referer_str.as_deref(),
+                                            seg_key_bytes.as_deref().map(Vec::as_slice),
+                                            seg_iv.as_ref(),
+                                            &stop,
+                                            &p_notify,
+                                        )
+                                        .await
+                                        {
+                                            Ok(bytes) => {
+                                                use_browser.store(true, Ordering::Relaxed);
+                                                payload_opt = Some(bytes);
+                                                break;
+                                            }
+                                            Err(e) if e == "Cancelled by user" => return Err(e),
+                                            Err(e) => {
+                                                last_err = e;
+                                                if attempt >= 2 {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    } else if attempt >= 2 {
+                                        break;
+                                    }
+                                } else {
+                                    last_err = format!("HTTP {}", status);
+                                    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                                        let ra = res
+                                            .headers()
+                                            .get(reqwest::header::RETRY_AFTER)
+                                            .and_then(|v| v.to_str().ok())
+                                            .and_then(|s| s.parse::<u64>().ok())
+                                            .unwrap_or(2);
+                                        retry_delay = Duration::from_secs(ra.clamp(1, 10));
+                                    } else if (status == reqwest::StatusCode::NOT_FOUND
+                                        || status == reqwest::StatusCode::GONE)
+                                        && attempt >= 2
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                last_err = format!("Connection error: {}", format_reqwest_err(&e));
+                            }
+                        }
+
+                        if attempt < 8
+                            && cancellable_sleep(retry_delay, &stop, Some(&p_notify)).await
+                        {
+                            return Err("Cancelled by user".to_string());
                         }
                     }
 
-                    if attempt < 8
-                        && cancellable_sleep(retry_delay, &stop, Some(&p_notify)).await
-                    {
-                        return Err("Cancelled by user".to_string());
+                    let payload = payload_opt.ok_or_else(|| {
+                        format!("Fragment {} failed after retries: {}", idx, last_err)
+                    })?;
+
+                    let byte_len = payload.len() as u64;
+                    let seg_path_write = seg_path.clone();
+                    tokio::task::spawn_blocking(move || -> Result<(), String> {
+                        let tmp_seg = seg_path_write.with_extension("ts.tmp");
+                        fs::write(&tmp_seg, &payload)
+                            .map_err(|e| format!("Writing fragment {} failed: {}", idx, e))?;
+                        if fs::rename(&tmp_seg, &seg_path_write).is_err() {
+                            if let Err(e) = fs::copy(&tmp_seg, &seg_path_write) {
+                                let _ = fs::remove_file(&tmp_seg);
+                                return Err(format!("Saving fragment {} failed: {}", idx, e));
+                            }
+                            let _ = fs::remove_file(&tmp_seg);
+                        }
+                        Ok(())
+                    })
+                    .await
+                    .map_err(|e| format!("Fragment {} write task failed: {}", idx, e))??;
+
+                    drop(_global_permit);
+
+                    let total_bytes = total_acc.fetch_add(byte_len, Ordering::Relaxed) + byte_len;
+                    let session_bytes =
+                        session_acc.fetch_add(byte_len, Ordering::Relaxed) + byte_len;
+                    let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+
+                    // Throttle progress computations and UI callbacks (~180 ms) while
+                    // always emitting on final segment completion so high-concurrency
+                    // downloads do not flood the mutex/state lock.
+                    let elapsed_ms = start_time.elapsed().as_millis() as u64;
+                    let mut should_emit = done >= total_segments;
+                    if !should_emit {
+                        let prev_ms = last_prog_ms.load(Ordering::Relaxed);
+                        if elapsed_ms.saturating_sub(prev_ms) >= 180
+                            && last_prog_ms
+                                .compare_exchange(
+                                    prev_ms,
+                                    elapsed_ms,
+                                    Ordering::Relaxed,
+                                    Ordering::Relaxed,
+                                )
+                                .is_ok()
+                        {
+                            should_emit = true;
+                        }
+                    } else {
+                        last_prog_ms.store(elapsed_ms, Ordering::Relaxed);
+                    }
+
+                    if should_emit {
+                        // Update progress metrics using a 4-second rolling window for responsive live speed
+                        let now = Instant::now();
+                        let speed_bps = {
+                            let mut win = speed_win.lock().unwrap_or_else(|e| e.into_inner());
+                            win.push_back((now, session_bytes));
+                            while win.len() > 2
+                                && now.duration_since(win[1].0) >= Duration::from_secs(4)
+                            {
+                                win.pop_front();
+                            }
+                            let (anchor_time, anchor_bytes) =
+                                win.front().copied().unwrap_or((start_time, 0));
+                            let elapsed = now.duration_since(anchor_time).as_secs_f64().max(0.1);
+                            let delta = session_bytes.saturating_sub(anchor_bytes);
+                            delta as f64 / elapsed
+                        };
+                        let pct = (done as f64 / total_segments as f64) * 100.0;
+
+                        let avg_seg_bytes = if done > 0 {
+                            total_bytes as f64 / done as f64
+                        } else {
+                            0.0
+                        };
+                        let rem_segs = total_segments.saturating_sub(done) as f64;
+                        let rem_bytes = (avg_seg_bytes * rem_segs).max(0.0);
+                        let eta_secs = if speed_bps > 0.0 {
+                            rem_bytes / speed_bps
+                        } else {
+                            0.0
+                        };
+
+                        let eta_str = if eta_secs > 0.0 && eta_secs < 86400.0 {
+                            let mins = (eta_secs as u64) / 60;
+                            let secs = (eta_secs as u64) % 60;
+                            format!("{:02}:{:02}", mins, secs)
+                        } else {
+                            "--:--".to_string()
+                        };
+
+                        let speed_str = if speed_bps > 1_048_576.0 {
+                            format!("{:.2} MiB/s", speed_bps / 1_048_576.0)
+                        } else {
+                            format!("{:.1} KiB/s", speed_bps / 1024.0)
+                        };
+
+                        let size_str = format!("{:.1} MiB", total_bytes as f64 / 1_048_576.0);
+
+                        cb(ProgressUpdate {
+                            percent: pct,
+                            size_str,
+                            speed_str,
+                            eta_str,
+                            file_name: fname.clone(),
+                        });
                     }
                 }
-
-                let payload = payload_opt.ok_or_else(|| {
-                    format!("Fragment {} failed after retries: {}", idx, last_err)
-                })?;
-
-                let byte_len = payload.len() as u64;
-                let seg_path_write = seg_path.clone();
-                tokio::task::spawn_blocking(move || -> Result<(), String> {
-                    let tmp_seg = seg_path_write.with_extension("ts.tmp");
-                    fs::write(&tmp_seg, &payload)
-                        .map_err(|e| format!("Writing fragment {} failed: {}", idx, e))?;
-                    if fs::rename(&tmp_seg, &seg_path_write).is_err() {
-                        if let Err(e) = fs::copy(&tmp_seg, &seg_path_write) {
-                            let _ = fs::remove_file(&tmp_seg);
-                            return Err(format!("Saving fragment {} failed: {}", idx, e));
-                        }
-                        let _ = fs::remove_file(&tmp_seg);
-                    }
-                    Ok(())
-                })
-                .await
-                .map_err(|e| format!("Fragment {} write task failed: {}", idx, e))??;
-
-                drop(_permit);
-
-                let total_bytes = total_acc.fetch_add(byte_len, Ordering::Relaxed) + byte_len;
-                let session_bytes = session_acc.fetch_add(byte_len, Ordering::Relaxed) + byte_len;
-                let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
-
-                // Update progress metrics using a 4-second rolling window for responsive live speed
-                let now = Instant::now();
-                let speed_bps = {
-                    let mut win = speed_win.lock().unwrap_or_else(|e| e.into_inner());
-                    win.push_back((now, session_bytes));
-                    while win.len() > 2
-                        && now.duration_since(win[1].0) >= Duration::from_secs(4)
-                    {
-                        win.pop_front();
-                    }
-                    let (anchor_time, anchor_bytes) =
-                        win.front().copied().unwrap_or((start_time, 0));
-                    let elapsed = now.duration_since(anchor_time).as_secs_f64().max(0.1);
-                    let delta = session_bytes.saturating_sub(anchor_bytes);
-                    delta as f64 / elapsed
-                };
-                let pct = (done as f64 / total_segments as f64) * 100.0;
-
-                let avg_seg_bytes = if done > 0 {
-                    total_bytes as f64 / done as f64
-                } else {
-                    0.0
-                };
-                let rem_segs = total_segments.saturating_sub(done) as f64;
-                let rem_bytes = (avg_seg_bytes * rem_segs).max(0.0);
-                let eta_secs = if speed_bps > 0.0 {
-                    rem_bytes / speed_bps
-                } else {
-                    0.0
-                };
-
-                let eta_str = if eta_secs > 0.0 && eta_secs < 86400.0 {
-                    let mins = (eta_secs as u64) / 60;
-                    let secs = (eta_secs as u64) % 60;
-                    format!("{:02}:{:02}", mins, secs)
-                } else {
-                    "--:--".to_string()
-                };
-
-                let speed_str = if speed_bps > 1_048_576.0 {
-                    format!("{:.2} MiB/s", speed_bps / 1_048_576.0)
-                } else {
-                    format!("{:.1} KiB/s", speed_bps / 1024.0)
-                };
-
-                let size_str = format!("{:.1} MiB", total_bytes as f64 / 1_048_576.0);
-
-                cb(ProgressUpdate {
-                    percent: pct,
-                    size_str,
-                    speed_str,
-                    eta_str,
-                    file_name: fname,
-                });
 
                 Ok::<(), String>(())
             });
@@ -815,6 +1241,22 @@ impl HlsDownloader {
             return Err("Cancelled by user".to_string());
         }
 
+        let final_size_str = format!(
+            "{:.1} MiB",
+            total_bytes_acc.load(Ordering::Relaxed) as f64 / 1_048_576.0
+        );
+        let emit_phase = |phase: &str| {
+            progress_cb(ProgressUpdate {
+                percent: 100.0,
+                size_str: final_size_str.clone(),
+                speed_str: phase.to_string(),
+                eta_str: "--:--".to_string(),
+                file_name: file_name.clone(),
+            });
+        };
+
+        emit_phase("Assembling...");
+
         // Assemble fragments into temp_ts off the async runtime (preserving temp_dir if cancelled mid-assembly)
         {
             let temp_ts_blk = temp_ts.clone();
@@ -832,60 +1274,99 @@ impl HlsDownloader {
             return Err("Cancelled by user".to_string());
         }
 
-        // Remux with ffmpeg into target_file, or fall back to stream copy if ffmpeg is unavailable.
-        // `.kill_on_drop(true)` ensures cancelling mid-remux terminates ffmpeg immediately.
-        let ffmpeg_bin =
-            std::env::var("ANIMEPAHE_FFMPEG_PATH").unwrap_or_else(|_| "ffmpeg".to_string());
-        let mut ffmpeg = Command::new(&ffmpeg_bin);
-        ffmpeg
-            .kill_on_drop(true)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .arg("-y")
-            .arg("-i")
-            .arg(&temp_ts)
-            .arg("-c")
-            .arg("copy")
-            .arg("-bsf:a")
-            .arg("aac_adtstoasc")
-            .arg("-movflags")
-            .arg("+faststart")
-            .arg("-f")
-            .arg("mp4")
-            .arg(&target_file);
+        emit_phase("Remuxing...");
 
-        let remux_success = match ffmpeg.spawn() {
-            Ok(child) => {
-                let wait_fut = child.wait_with_output();
-                tokio::select! {
-                    out = wait_fut => match out {
-                        Ok(output) if output.status.success() => true,
-                        Ok(output) => {
-                            let err = String::from_utf8_lossy(&output.stderr);
-                            eprintln!(
-                                "[HLS] ffmpeg exited with error: {}, falling back to assembled stream",
-                                err
-                            );
-                            false
+        // Primary path: pure-Rust MPEG-TS -> MP4 (+faststart) muxer.
+        // Works identically on Android (no ffmpeg) and desktop without external binaries.
+        let native_mux_res = {
+            let src_blk = temp_ts.clone();
+            let dst_blk = target_file.clone();
+            let stop_blk = stop_signal.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::muxer::remux_ts_to_mp4(&src_blk, &dst_blk, &stop_blk)
+            })
+            .await
+            .map_err(|e| format!("Native muxer task failed: {}", e))?
+        };
+
+        if stop_signal.load(Ordering::Relaxed) {
+            let _ = fs::remove_file(&temp_ts);
+            let _ = fs::remove_file(&target_file);
+            return Err("Cancelled by user".to_string());
+        }
+
+        let remux_success = match native_mux_res {
+            Ok(()) => true,
+            Err(native_err) => {
+                if native_err.contains("Cancelled") {
+                    let _ = fs::remove_file(&temp_ts);
+                    let _ = fs::remove_file(&target_file);
+                    return Err("Cancelled by user".to_string());
+                }
+                eprintln!(
+                    "[HLS] native MP4 muxer fallback ({}), trying ffmpeg",
+                    native_err
+                );
+
+                // Secondary fallback: remux with ffmpeg if installed, or fall back to stream copy.
+                // `.kill_on_drop(true)` ensures cancelling mid-remux terminates ffmpeg immediately.
+                let ffmpeg_bin = find_ffmpeg().unwrap_or_else(|| PathBuf::from("ffmpeg"));
+                let mut ffmpeg = Command::new(&ffmpeg_bin);
+                #[cfg(target_os = "windows")]
+                {
+                    ffmpeg.creation_flags(0x08000000);
+                }
+                ffmpeg
+                    .kill_on_drop(true)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .arg("-y")
+                    .arg("-i")
+                    .arg(&temp_ts)
+                    .arg("-c")
+                    .arg("copy")
+                    .arg("-bsf:a")
+                    .arg("aac_adtstoasc")
+                    .arg("-movflags")
+                    .arg("+faststart")
+                    .arg("-f")
+                    .arg("mp4")
+                    .arg(&target_file);
+
+                match ffmpeg.spawn() {
+                    Ok(child) => {
+                        let wait_fut = child.wait_with_output();
+                        tokio::select! {
+                            out = wait_fut => match out {
+                                Ok(output) if output.status.success() => true,
+                                Ok(output) => {
+                                    let err = String::from_utf8_lossy(&output.stderr);
+                                    eprintln!(
+                                        "[HLS] ffmpeg exited with error: {}, falling back to assembled stream",
+                                        err
+                                    );
+                                    false
+                                }
+                                Err(e) => {
+                                    eprintln!("[HLS] ffmpeg wait error ({}), falling back", e);
+                                    false
+                                }
+                            },
+                            _ = wait_for_stop(&stop_signal, Some(&pause_notify)) => {
+                                let _ = fs::remove_file(&temp_ts);
+                                let _ = fs::remove_file(&target_file);
+                                return Err("Cancelled by user".to_string());
+                            }
                         }
-                        Err(e) => {
-                            eprintln!("[HLS] ffmpeg wait error ({}), falling back", e);
-                            false
-                        }
-                    },
-                    _ = wait_for_stop(&stop_signal, Some(&pause_notify)) => {
-                        let _ = fs::remove_file(&temp_ts);
-                        let _ = fs::remove_file(&target_file);
-                        return Err("Cancelled by user".to_string());
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[HLS] ffmpeg not available ({}), falling back to assembled stream",
+                            e
+                        );
+                        false
                     }
                 }
-            }
-            Err(e) => {
-                eprintln!(
-                    "[HLS] ffmpeg not available ({}), falling back to assembled stream",
-                    e
-                );
-                false
             }
         };
 
@@ -916,6 +1397,8 @@ impl HlsDownloader {
                 .map_err(|e| format!("Failed to create destination folder {:?}: {}", parent, e))?;
         }
 
+        emit_phase("Saving to disk...");
+
         // Only swap in the finished file after stream assembly succeeds. A failed or
         // interrupted attempt therefore cannot masquerade as a completed
         // episode on the next run. Keep temp_dir until final move succeeds so
@@ -924,8 +1407,29 @@ impl HlsDownloader {
             let src_blk = target_file.clone();
             let dst_blk = final_mp4.clone();
             let stop_blk = stop_signal.clone();
+            let cb_blk = progress_cb.clone();
+            let size_blk = final_size_str.clone();
+            let fname_blk = file_name.clone();
             tokio::task::spawn_blocking(move || {
-                safe_replace_file_cancellable(&src_blk, &dst_blk, &stop_blk)
+                safe_replace_file_with_progress(
+                    &src_blk,
+                    &dst_blk,
+                    &stop_blk,
+                    Some(&|copied, total| {
+                        let pct = if total > 0 {
+                            ((copied as f64 / total as f64) * 100.0).clamp(0.0, 100.0)
+                        } else {
+                            100.0
+                        };
+                        cb_blk(ProgressUpdate {
+                            percent: 100.0,
+                            size_str: size_blk.clone(),
+                            speed_str: format!("Saving... {:.0}%", pct),
+                            eta_str: "--:--".to_string(),
+                            file_name: fname_blk.clone(),
+                        });
+                    }),
+                )
             })
             .await
             .map_err(|e| format!("Replacing output file task failed: {}", e))?
@@ -935,6 +1439,31 @@ impl HlsDownloader {
         let _ = fs::remove_dir_all(&temp_dir);
         let _ = fs::remove_file(&temp_ts);
         let _ = fs::remove_file(&target_file);
+
+        emit_phase("Finalizing...");
+
+        // On Android, notify MediaStore to index the finished MP4 video so the
+        // system gallery and file managers automatically generate and display
+        // the video's thumbnail natively, without creating loose .jpg image files.
+        #[cfg(target_os = "android")]
+        {
+            let mp4_path = final_mp4.to_string_lossy().to_string();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::android::android_post_download(&mp4_path);
+            })
+            .await;
+        }
+
+        #[cfg(not(target_os = "android"))]
+        {
+            // Desktop file managers (Windows Explorer, macOS Finder, Linux Nautilus/Dolphin)
+            // render video thumbnails natively from the MP4 container. Clean up any loose
+            // thumbnail file if present so the video exists as a single standalone file.
+            let thumb = final_mp4.with_extension("jpg");
+            if thumb.exists() {
+                let _ = fs::remove_file(&thumb);
+            }
+        }
 
         Ok(())
     }
@@ -996,6 +1525,15 @@ fn safe_replace_file_cancellable(
     dst: &Path,
     stop_signal: &AtomicBool,
 ) -> Result<(), std::io::Error> {
+    safe_replace_file_with_progress(src, dst, stop_signal, None)
+}
+
+fn safe_replace_file_with_progress(
+    src: &Path,
+    dst: &Path,
+    stop_signal: &AtomicBool,
+    progress_cb: Option<&dyn Fn(u64, u64)>,
+) -> Result<(), std::io::Error> {
     if stop_signal.load(Ordering::Relaxed) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::Interrupted,
@@ -1020,8 +1558,12 @@ fn safe_replace_file_cancellable(
 
     let copy_res = (|| -> Result<(), std::io::Error> {
         let mut reader = File::open(src)?;
+        let total_len = reader.metadata().map(|m| m.len()).unwrap_or(0);
         let mut writer = File::create(&tmp_dst)?;
-        let mut buf = [0u8; 128 * 1024];
+        let mut buf = vec![0u8; 1024 * 1024];
+        let mut copied: u64 = 0;
+        let mut bytes_since_cb: u64 = 0;
+        let mut last_cb = Instant::now();
         loop {
             if stop_signal.load(Ordering::Relaxed) {
                 return Err(std::io::Error::new(
@@ -1034,8 +1576,22 @@ fn safe_replace_file_cancellable(
                 break;
             }
             writer.write_all(&buf[..n])?;
+            copied += n as u64;
+            bytes_since_cb += n as u64;
+            if let Some(cb) = progress_cb {
+                if bytes_since_cb >= 8 * 1024 * 1024
+                    || last_cb.elapsed() >= Duration::from_millis(250)
+                {
+                    cb(copied, total_len);
+                    bytes_since_cb = 0;
+                    last_cb = Instant::now();
+                }
+            }
         }
-        writer.sync_all()?;
+        writer.flush()?;
+        if let Some(cb) = progress_cb {
+            cb(copied, total_len);
+        }
         Ok(())
     })();
 
@@ -1044,17 +1600,39 @@ fn safe_replace_file_cancellable(
         return Err(e);
     }
 
-    if let Err(e) = fs::rename(&tmp_dst, dst) {
-        if dst.exists() {
-            let _ = fs::remove_file(dst);
-            if let Err(e2) = fs::rename(&tmp_dst, dst) {
-                let _ = fs::remove_file(&tmp_dst);
-                return Err(e2);
-            }
-        } else {
+    let mut last_rename_err = None;
+    for attempt in 0..5 {
+        if stop_signal.load(Ordering::Relaxed) {
             let _ = fs::remove_file(&tmp_dst);
-            return Err(e);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "Cancelled by user",
+            ));
         }
+        match fs::rename(&tmp_dst, dst) {
+            Ok(()) => {
+                last_rename_err = None;
+                break;
+            }
+            Err(e) => {
+                if dst.exists() {
+                    let _ = fs::remove_file(dst);
+                    if fs::rename(&tmp_dst, dst).is_ok() {
+                        last_rename_err = None;
+                        break;
+                    }
+                }
+                last_rename_err = Some(e);
+                if attempt < 4 && !stop_signal.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+    }
+
+    if let Some(e) = last_rename_err {
+        let _ = fs::remove_file(&tmp_dst);
+        return Err(e);
     }
 
     let _ = fs::remove_file(src);
@@ -1705,6 +2283,142 @@ seg2.ts
         safe_replace_file_cancellable(&real_src, &dst, &stop).unwrap();
         assert_eq!(fs::read(&dst).unwrap(), b"replacement");
         assert!(!real_src.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_download_sends_origin_and_referer_headers() {
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::{routing::get, Router};
+
+        let check_headers = |headers: &HeaderMap| -> bool {
+            let ref_ok = headers
+                .get("referer")
+                .and_then(|v| v.to_str().ok())
+                .map(|v| v == "https://kwik.si/")
+                .unwrap_or(false);
+            let origin_ok = headers
+                .get("origin")
+                .and_then(|v| v.to_str().ok())
+                .map(|v| v == "https://kwik.si")
+                .unwrap_or(false);
+            ref_ok && origin_ok
+        };
+
+        let app = Router::new()
+            .route(
+                "/uwu.m3u8",
+                get(move |headers: HeaderMap| async move {
+                    if !check_headers(&headers) {
+                        return (StatusCode::FORBIDDEN, "forbidden");
+                    }
+                    (
+                        StatusCode::OK,
+                        "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:2.0,\nseg0.ts\n#EXT-X-ENDLIST\n",
+                    )
+                }),
+            )
+            .route(
+                "/seg0.ts",
+                get(move |headers: HeaderMap| async move {
+                    if !check_headers(&headers) {
+                        return (StatusCode::FORBIDDEN, Vec::new());
+                    }
+                    (StatusCode::OK, vec![0x47u8; 188])
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let downloader = HlsDownloader::new(None);
+        let dest = std::env::temp_dir().join(format!("paheflow_hdrs_{}.mp4", fastrand::u64(..)));
+        let res = downloader
+            .download_stream(DownloadConfig {
+                m3u8_url: format!("http://127.0.0.1:{}/uwu.m3u8", port),
+                referer: Some("https://kwik.si/".to_string()),
+                dest_path: dest.clone(),
+                cache_key: None,
+                replace_existing: true,
+                concurrency: 2,
+                stop_signal: Arc::new(AtomicBool::new(false)),
+                pause_signal: Arc::new(AtomicBool::new(false)),
+                pause_notify: Arc::new(tokio::sync::Notify::new()),
+                progress_cb: |_| {},
+            })
+            .await;
+
+        assert!(
+            res.is_ok(),
+            "Download with Origin/Referer failed: {:?}",
+            res
+        );
+        let _ = fs::remove_file(&dest);
+    }
+
+    #[test]
+    fn test_safe_replace_file_cancellable_overwrites_and_cancels() {
+        let temp_root =
+            std::env::temp_dir().join(format!("paheflow_replace_{}", fastrand::u64(..)));
+        fs::create_dir_all(&temp_root).unwrap();
+
+        let src = temp_root.join("src.mp4");
+        let dst = temp_root.join("dst.mp4");
+        fs::write(&src, b"new video bytes").unwrap();
+        fs::write(&dst, b"old video bytes").unwrap();
+
+        let stop_false = AtomicBool::new(false);
+        safe_replace_file_cancellable(&src, &dst, &stop_false).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"new video bytes");
+        assert!(!src.exists());
+
+        // Pre-cancelled signal must leave existing dst untouched and not create temp leftovers
+        fs::write(&src, b"cancelled bytes").unwrap();
+        let stop_true = AtomicBool::new(true);
+        let err = safe_replace_file_cancellable(&src, &dst, &stop_true).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+        assert_eq!(fs::read(&dst).unwrap(), b"new video bytes");
+        let leftover_tmp = fs::read_dir(&temp_root).unwrap().flatten().any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".paheflow_tmp_")
+        });
+        assert!(!leftover_tmp);
+
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn test_cleanup_fragment_cache_and_orphan_temps() {
+        let dir =
+            std::env::temp_dir().join(format!("paheflow_frag_cleanup_{}", fastrand::u64(..)));
+        let frag_root = dir.join("fragments");
+        fs::create_dir_all(&frag_root).unwrap();
+
+        let key = "slug-abc:1:false";
+        let stem = stream_cache_stem(Some(key), None);
+        let seg_dir = frag_root.join(&stem);
+        fs::create_dir_all(&seg_dir).unwrap();
+        fs::write(seg_dir.join("000000.ts"), b"seg").unwrap();
+        fs::write(frag_root.join(format!("{}.ts", stem)), b"ts").unwrap();
+        fs::write(frag_root.join(format!("{}.part.mp4", stem)), b"mp4").unwrap();
+        fs::write(frag_root.join(format!("{}.part.mdat.tmp", stem)), b"mdat").unwrap();
+
+        // Orphan temp files should be cleaned while keeping active directory
+        let active: HashSet<String> = [stem.clone()].into_iter().collect();
+        cleanup_orphan_temp_files_in(&frag_root, &active);
+        assert!(seg_dir.exists());
+        assert!(!frag_root.join(format!("{}.ts", stem)).exists());
+        assert!(!frag_root.join(format!("{}.part.mp4", stem)).exists());
+        assert!(!frag_root.join(format!("{}.part.mdat.tmp", stem)).exists());
+
+        // Explicit key cleanup removes the cached fragment directory too
+        cleanup_fragment_cache_for_key_in(&frag_root, key);
+        assert!(!seg_dir.exists());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -8,12 +8,49 @@ use tokio::sync::{broadcast, Mutex};
 
 use crate::api::{self, ep_matches, PlaySource};
 use crate::client::HttpClient;
-use crate::config::{clamp_fragments, read_config, resolve_download_dir, AppConfig};
-use crate::hls::{DownloadConfig, HlsDownloader, ProgressUpdate};
+use crate::config::{
+    clamp_concurrent_episodes, clamp_fragments, read_config, resolve_download_dir, AppConfig,
+};
+use crate::hls::{BrowserFetchContext, DownloadConfig, HlsDownloader, ProgressUpdate};
 use crate::kwik;
 
 pub const MAX_LOGS: usize = 2000;
 const MAX_EPISODE_RANGE: u32 = 5000;
+
+/// Fetches an HLS manifest through the browser-like HTTP client.
+///
+/// The CDN in front of Kwik streams rejects plain `reqwest` requests with
+/// HTTP 403 based on their TLS fingerprint. `HttpClient` uses
+/// curl-impersonate on desktop and the Chromium WebView bridge on Android —
+/// the same path that successfully loads the Kwik embed page — so the
+/// manifest must be fetched through it too.
+async fn fetch_manifest_via_client(
+    client: &HttpClient,
+    m3u8_url: &str,
+    referer: &str,
+    cfg: &AppConfig,
+) -> Result<(String, String), String> {
+    let mut body = client.fetch(m3u8_url, Some(referer), cfg).await?;
+    if !body.contains("#EXTM3U") {
+        return Err("Manifest response was not an HLS playlist".to_string());
+    }
+    let mut url = m3u8_url.to_string();
+
+    // Resolve master playlists through the same client so the selected
+    // variant cannot fail the same 403 check.
+    if body.contains("#EXT-X-STREAM-INF") {
+        let base = url::Url::parse(&url).map_err(|_| "Invalid m3u8 URL".to_string())?;
+        if let Some(best) = crate::hls::pick_best_master_variant(&body, &base) {
+            body = client.fetch(&best, Some(referer), cfg).await?;
+            if !body.contains("#EXTM3U") {
+                return Err("Variant playlist response was not an HLS playlist".to_string());
+            }
+            url = best;
+        }
+    }
+
+    Ok((body, url))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogEntry {
@@ -120,10 +157,41 @@ pub fn queue_file_path() -> PathBuf {
 
 /// Serialize + atomically replace the queue file (tmp file, then rename).
 pub fn save_queue_file(path: &Path, file: &QueueFile) -> Result<(), String> {
-    let json = serde_json::to_vec_pretty(file).map_err(|e| e.to_string())?;
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let json = serde_json::to_vec(file).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp, &json).map_err(|e| e.to_string())?;
+    let mut last_err = None;
+    for attempt in 0..4 {
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => {
+                last_err = None;
+                break;
+            }
+            Err(e) => {
+                last_err = Some(e);
+                #[cfg(windows)]
+                if attempt < 3 {
+                    std::thread::sleep(Duration::from_millis(25 * (attempt + 1) as u64));
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    if let Some(e) = last_err {
+        #[cfg(windows)]
+        {
+            if std::fs::copy(&tmp, path).is_ok() {
+                let _ = std::fs::remove_file(&tmp);
+                return Ok(());
+            }
+        }
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
     Ok(())
 }
 
@@ -238,9 +306,11 @@ pub struct Runner {
     state: Arc<Mutex<JobState>>,
     logs: Arc<Mutex<VecDeque<LogEntry>>>,
     seq: Arc<AtomicU64>,
+    state_rev: Arc<AtomicU64>,
     stop_signal: Arc<AtomicBool>,
     pause_signal: Arc<AtomicBool>,
     ep_cancel_signal: Arc<AtomicBool>,
+    cancelled_eps: Arc<std::sync::Mutex<HashSet<(String, String)>>>,
     job_pause_signal: Arc<AtomicBool>,
     suppress_hold_on_stop: Arc<AtomicBool>,
     pause_notify: Arc<tokio::sync::Notify>,
@@ -253,6 +323,7 @@ pub struct Runner {
     queue_next_id: Arc<AtomicU64>,
     /// Consecutive auto-started jobs that ended failed; trips the pump breaker.
     queue_failures: Arc<AtomicU64>,
+    persist_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Default for Runner {
@@ -269,40 +340,40 @@ impl Runner {
 }
 
 fn probe_dir_writable(dir: &Path) -> bool {
-    if std::fs::create_dir_all(dir).is_err() {
-        return false;
-    }
-    let test_file = dir.join(format!(
-        "paheflow_probe_{}_{}.tmp",
-        std::process::id(),
-        fastrand::u32(..)
-    ));
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&test_file)
-    {
-        Ok(file) => {
-            drop(file);
-            let _ = std::fs::remove_file(test_file);
-            true
-        }
-        Err(_) => false,
-    }
+    crate::config::check_dir_writable(dir).is_ok()
 }
 
 impl Runner {
     pub fn new() -> Self {
-        let (tx, _) = broadcast::channel(100);
+        let (tx, _) = broadcast::channel(1024);
         let persisted = load_queue_file(&queue_file_path());
         let next_id = persisted.next_id.max(1);
+        #[cfg(not(test))]
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let mut active_stems = HashSet::new();
+            for entry in &persisted.entries {
+                for item in &entry.episode_items {
+                    if item.status != "done" && item.status != "skipped" {
+                        for is_dub in [false, true] {
+                            let key = format!("{}:{}:{}", entry.slug, item.ep_id, is_dub);
+                            active_stems.insert(crate::hls::stream_cache_stem(Some(&key), None));
+                        }
+                    }
+                }
+            }
+            handle.spawn_blocking(move || {
+                crate::hls::cleanup_orphan_temp_files(&active_stems);
+            });
+        }
         Self {
             state: Arc::new(Mutex::new(JobState::default())),
             logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOGS))),
             seq: Arc::new(AtomicU64::new(0)),
+            state_rev: Arc::new(AtomicU64::new(1)),
             stop_signal: Arc::new(AtomicBool::new(false)),
             pause_signal: Arc::new(AtomicBool::new(false)),
             ep_cancel_signal: Arc::new(AtomicBool::new(false)),
+            cancelled_eps: Arc::new(std::sync::Mutex::new(HashSet::new())),
             job_pause_signal: Arc::new(AtomicBool::new(false)),
             suppress_hold_on_stop: Arc::new(AtomicBool::new(false)),
             pause_notify: Arc::new(tokio::sync::Notify::new()),
@@ -312,11 +383,21 @@ impl Runner {
             queue_hold: Arc::new(AtomicBool::new(persisted.hold)),
             queue_next_id: Arc::new(AtomicU64::new(next_id)),
             queue_failures: Arc::new(AtomicU64::new(0)),
+            persist_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<String> {
         self.event_tx.subscribe()
+    }
+
+    pub fn state_revision(&self) -> u64 {
+        self.state_rev.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn bump_state_rev(&self) {
+        self.state_rev.fetch_add(1, Ordering::Relaxed);
     }
 
     pub async fn snapshot(&self, include_logs: bool) -> JobState {
@@ -333,59 +414,75 @@ impl Runner {
                 .iter_mut()
                 .find(|e| e.slug == job_slug && e.status == "downloading")
             {
-                // Mark completed episodes as "done"
-                for ep_id in &st.episodes.completed {
-                    if let Some(item) = entry.episode_items.iter_mut().find(|i| &i.ep_id == ep_id) {
-                        if item.status != "paused" && item.status != "skipped" {
-                            item.status = "done".to_string();
-                            item.percent = 100.0;
-                        }
-                    } else if entry.episodes == "*" {
-                        // Lazy-populate: add item for a newly discovered episode
-                        let label = if let Ok(n) = ep_id.parse::<u32>() {
-                            format!("EP {:02}", n)
+                if entry.episodes == "*" && !entry.expanded_from_releases {
+                    let mut item_idx: std::collections::HashMap<String, usize> = entry
+                        .episode_items
+                        .iter()
+                        .enumerate()
+                        .map(|(i, item)| (item.ep_id.clone(), i))
+                        .collect();
+
+                    for ep_id in &st.episodes.completed {
+                        if let Some(&idx) = item_idx.get(ep_id) {
+                            let item = &mut entry.episode_items[idx];
+                            if item.status != "paused" && item.status != "skipped" {
+                                item.status = "done".to_string();
+                                item.percent = 100.0;
+                            }
                         } else {
-                            format!("EP {}", ep_id)
-                        };
-                        entry.episode_items.push(EpisodeItem {
-                            ep_id: ep_id.clone(),
-                            label,
-                            status: "done".to_string(),
-                            percent: 100.0,
-                            speed: String::new(),
-                            eta: String::new(),
-                            size: String::new(),
-                            error: String::new(),
-                        });
+                            let label = if let Ok(n) = ep_id.parse::<u32>() {
+                                format!("EP {:02}", n)
+                            } else {
+                                format!("EP {}", ep_id)
+                            };
+                            let new_idx = entry.episode_items.len();
+                            entry.episode_items.push(EpisodeItem {
+                                ep_id: ep_id.clone(),
+                                label,
+                                status: "done".to_string(),
+                                percent: 100.0,
+                                speed: String::new(),
+                                eta: String::new(),
+                                size: String::new(),
+                                error: String::new(),
+                            });
+                            item_idx.insert(ep_id.clone(), new_idx);
+                        }
+                    }
+                    for ep_id in &st.episodes.failed {
+                        if let Some(&idx) = item_idx.get(ep_id) {
+                            let item = &mut entry.episode_items[idx];
+                            if item.status != "paused" && item.status != "skipped" {
+                                item.status = "failed".to_string();
+                            }
+                        } else {
+                            let label = if let Ok(n) = ep_id.parse::<u32>() {
+                                format!("EP {:02}", n)
+                            } else {
+                                format!("EP {}", ep_id)
+                            };
+                            let new_idx = entry.episode_items.len();
+                            entry.episode_items.push(EpisodeItem {
+                                ep_id: ep_id.clone(),
+                                label,
+                                status: "failed".to_string(),
+                                percent: 0.0,
+                                speed: String::new(),
+                                eta: String::new(),
+                                size: String::new(),
+                                error: String::new(),
+                            });
+                            item_idx.insert(ep_id.clone(), new_idx);
+                        }
                     }
                 }
-                // Mark failed episodes
-                for ep_id in &st.episodes.failed {
-                    if let Some(item) = entry.episode_items.iter_mut().find(|i| &i.ep_id == ep_id) {
-                        if item.status != "paused" && item.status != "skipped" {
-                            item.status = "failed".to_string();
-                        }
-                    } else if entry.episodes == "*" {
-                        let label = if let Ok(n) = ep_id.parse::<u32>() {
-                            format!("EP {:02}", n)
-                        } else {
-                            format!("EP {}", ep_id)
-                        };
-                        entry.episode_items.push(EpisodeItem {
-                            ep_id: ep_id.clone(),
-                            label,
-                            status: "failed".to_string(),
-                            percent: 0.0,
-                            speed: String::new(),
-                            eta: String::new(),
-                            size: String::new(),
-                            error: String::new(),
-                        });
-                    }
-                }
+
                 // Mark currently downloading episode with live progress
                 if let Some(ref cur_ep) = st.episodes.current.clone() {
-                    if let Some(item) = entry.episode_items.iter_mut().find(|i| &i.ep_id == cur_ep)
+                    if let Some(item) = entry
+                        .episode_items
+                        .iter_mut()
+                        .find(|i| i.ep_id == *cur_ep)
                     {
                         if item.status != "paused"
                             && item.status != "skipped"
@@ -394,10 +491,20 @@ impl Runner {
                         {
                             item.status = "downloading".to_string();
                             if let Some(pct) = st.progress.percent {
-                                item.percent = pct;
+                                if pct > item.percent {
+                                    item.percent = pct;
+                                }
                             }
-                            item.speed = st.progress.speed.clone().unwrap_or_default();
-                            item.eta = st.progress.eta.clone().unwrap_or_default();
+                            if let Some(ref spd) = st.progress.speed {
+                                if !spd.is_empty() {
+                                    item.speed = spd.clone();
+                                }
+                            }
+                            if let Some(ref eta) = st.progress.eta {
+                                if !eta.is_empty() {
+                                    item.eta = eta.clone();
+                                }
+                            }
                             if let Some(ref sz) = st.progress.size {
                                 if !sz.is_empty() {
                                     item.size = sz.clone();
@@ -471,7 +578,7 @@ impl Runner {
     }
 
     pub async fn pause(&self) -> bool {
-        let snapshot = {
+        let (paused_title, has_next_queued) = {
             let mut st = self.state.lock().await;
             if !st.running {
                 return false;
@@ -484,14 +591,9 @@ impl Runner {
             self.job_pause_signal.store(true, Ordering::Relaxed);
             self.ep_cancel_signal.store(true, Ordering::Relaxed);
             self.pause_signal.store(false, Ordering::Relaxed);
-            st.paused = false;
             st.episodes.current = None;
             st.progress = ProgressState::default();
-            (active_slug, cur_ep, cur_pct, cur_size)
-        };
 
-        let (active_slug, cur_ep, cur_pct, cur_size) = snapshot;
-        let (paused_title, has_next_queued) = {
             let mut q = self.queue.lock().await;
             let mut title = None;
             let idx = q
@@ -529,12 +631,13 @@ impl Runner {
                     && (e.episode_items.is_empty()
                         || e.episode_items.iter().any(|i| i.status == "queued"))
             });
+            st.paused = !has_next;
             (title, has_next)
         };
 
-        self.queue_persist().await;
         self.pause_notify.notify_waiters();
         self.pump_notify.notify_one();
+        self.queue_persist().await;
 
         let msg = match (paused_title, has_next_queued) {
             (Some(t), true) => format!("Paused '{}' — starting next queued anime.", t),
@@ -561,6 +664,10 @@ impl Runner {
                 self.add_log("info", "Download resumed.").await;
                 return true;
             }
+            if !st.running {
+                self.job_pause_signal.store(false, Ordering::Relaxed);
+                self.ep_cancel_signal.store(false, Ordering::Relaxed);
+            }
             st.paused = false;
             st.anime.slug.clone()
         };
@@ -580,7 +687,10 @@ impl Runner {
                                 .iter()
                                 .any(|i| i.status == "paused" || i.status == "failed")
                     })
-                });
+                })
+                // Last resort: retry an anime that ended up "failed" so Resume never
+                // reports "nothing to resume" while a failed entry is sitting in the queue.
+                .or_else(|| q.iter().position(|e| e.status == "failed"));
             if let Some(i) = idx {
                 let was_cf = crate::client::is_cloudflare_error(&q[i].error)
                     || q[i]
@@ -631,21 +741,86 @@ impl Runner {
         if let Some(title) = resumed_title {
             self.queue_hold.store(false, Ordering::Relaxed);
             self.queue_failures.store(0, Ordering::Relaxed);
-            self.queue_persist().await;
             self.pump_notify.notify_one();
+            self.queue_persist().await;
             self.add_log("info", &format!("Resumed '{}'.", title)).await;
             return true;
         }
 
         if self.queue_hold.swap(false, Ordering::Relaxed) {
             self.queue_failures.store(0, Ordering::Relaxed);
-            self.queue_persist().await;
             self.pump_notify.notify_one();
+            self.queue_persist().await;
             self.add_log("info", "Download queue resumed.").await;
             return true;
         }
 
         false
+    }
+
+    /// Global queue resume used by the Downloads tab "Resume downloads" controls.
+    /// Clears any queue hold and, when nothing runnable is queued yet, unpauses
+    /// all paused queue entries and episodes so downloads resume immediately.
+    pub async fn queue_resume_all(&self) -> bool {
+        {
+            let mut st = self.state.lock().await;
+            if !st.running {
+                self.job_pause_signal.store(false, Ordering::Relaxed);
+                self.ep_cancel_signal.store(false, Ordering::Relaxed);
+            }
+            st.paused = false;
+        }
+
+        let was_held = self.queue_hold.swap(false, Ordering::Relaxed);
+        let (unpaused_count, has_runnable) = {
+            let mut q = self.queue.lock().await;
+            let already_runnable = q.iter().any(|e| {
+                e.status == "downloading"
+                    || (e.status == "queued"
+                        && (e.episode_items.is_empty()
+                            || e.episode_items.iter().any(|i| i.status == "queued")))
+            });
+            let mut touched = 0usize;
+            if !already_runnable {
+                for entry in q.iter_mut() {
+                    let mut entry_changed = false;
+                    for item in &mut entry.episode_items {
+                        if item.status == "paused" {
+                            item.status = "queued".to_string();
+                            item.error.clear();
+                            entry_changed = true;
+                        }
+                    }
+                    if entry.status == "paused" {
+                        entry.status = "queued".to_string();
+                        entry.error.clear();
+                        entry_changed = true;
+                    }
+                    if entry_changed {
+                        touched += 1;
+                    }
+                }
+            }
+            let runnable_now = q.iter().any(|e| {
+                e.status == "downloading"
+                    || (e.status == "queued"
+                        && (e.episode_items.is_empty()
+                            || e.episode_items.iter().any(|i| i.status == "queued")))
+            });
+            (touched, runnable_now)
+        };
+
+        if was_held || unpaused_count > 0 {
+            self.queue_failures.store(0, Ordering::Relaxed);
+            if has_runnable {
+                self.pump_notify.notify_one();
+            }
+            self.queue_persist().await;
+            self.add_log("info", "Download queue resumed.").await;
+            return true;
+        }
+
+        self.resume().await
     }
 
     pub async fn stop(&self) -> bool {
@@ -658,6 +833,12 @@ impl Runner {
             self.pause_notify.notify_waiters();
             st.stopped = true;
             st.paused = false;
+            self.bump_state_rev();
+            true
+        } else if st.paused {
+            st.paused = false;
+            st.stopped = true;
+            self.bump_state_rev();
             true
         } else {
             false
@@ -695,36 +876,6 @@ impl Runner {
             .unwrap_or("")
             .trim()
             .to_string();
-        let episode_spec = spec
-            .get("episodes")
-            .and_then(|v| v.as_str())
-            .unwrap_or("*")
-            .trim()
-            .to_string();
-        let resolution = spec
-            .get("resolution")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        let audio_raw = spec
-            .get("audio")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim();
-        let audio = match audio_raw.to_lowercase().as_str() {
-            "dub" => "eng".to_string(),
-            "sub" => "jpn".to_string(),
-            other => other.to_string(),
-        };
-        let replace = spec
-            .get("replace")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let list_only = spec
-            .get("listOnly")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
 
         if slug.is_empty() {
             return Err("No anime selected.".to_string());
@@ -743,6 +894,43 @@ impl Runner {
                 slug.clone()
             }
         };
+
+        let episode_spec = spec
+            .get("episodes")
+            .and_then(|v| v.as_str())
+            .unwrap_or("*")
+            .trim()
+            .to_string();
+        let resolution = spec
+            .get("resolution")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let title_lower = resolved_title.to_lowercase();
+        let is_dub_title = title_lower.contains("(dub)")
+            || title_lower.contains("[dub]")
+            || title_lower.ends_with(" dub")
+            || title_lower.contains(" dub ");
+        let audio_raw = spec
+            .get("audio")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let audio = match audio_raw.to_lowercase().as_str() {
+            "dub" => "eng".to_string(),
+            "sub" => "jpn".to_string(),
+            "" if is_dub_title => "eng".to_string(),
+            other => other.to_string(),
+        };
+        let replace = spec
+            .get("replace")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let list_only = spec
+            .get("listOnly")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let folder_name = sanitize_folder_name(&resolved_title, &slug);
 
         api::ensure_entry(&slug, &resolved_title);
@@ -750,9 +938,17 @@ impl Runner {
         let cfg = read_config();
         let fragments = clamp_fragments(
             spec.get("concurrent_fragments")
+                .or_else(|| spec.get("concurrentFragments"))
                 .and_then(|v| v.as_u64())
                 .map(|v| v as usize)
                 .unwrap_or(cfg.concurrent_fragments),
+        );
+        let concurrent_episodes = clamp_concurrent_episodes(
+            spec.get("concurrent_episodes")
+                .or_else(|| spec.get("concurrentEpisodes"))
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize)
+                .unwrap_or(cfg.concurrent_episodes),
         );
 
         let download_root = resolve_download_dir(&cfg);
@@ -804,6 +1000,10 @@ impl Runner {
         self.stop_signal.store(false, Ordering::Relaxed);
         self.pause_signal.store(false, Ordering::Relaxed);
         self.ep_cancel_signal.store(false, Ordering::Relaxed);
+        self.cancelled_eps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.job_pause_signal.store(false, Ordering::Relaxed);
         self.suppress_hold_on_stop.store(false, Ordering::Relaxed);
         if !from_queue {
@@ -939,16 +1139,20 @@ impl Runner {
         let stop_arc = self.stop_signal.clone();
         let pause_arc = self.pause_signal.clone();
         let ep_cancel_arc = self.ep_cancel_signal.clone();
+        let cancelled_eps_arc = self.cancelled_eps.clone();
         let job_pause_arc = self.job_pause_signal.clone();
         let suppress_hold_arc = self.suppress_hold_on_stop.clone();
         let pause_notify_arc = self.pause_notify.clone();
         let pump_notify_arc = self.pump_notify.clone();
         let runner_seq = self.seq.clone();
+        let state_rev_arc = self.state_rev.clone();
         let event_tx = self.event_tx.clone();
         let logs_arc = self.logs.clone();
         let queue_arc = self.queue.clone();
         let queue_hold_arc = self.queue_hold.clone();
         let queue_next_id_arc = self.queue_next_id.clone();
+        let persist_lock_arc = self.persist_lock.clone();
+        self.bump_state_rev();
 
         tokio::spawn(async move {
             let runner_helper = RunnerHelper {
@@ -959,13 +1163,16 @@ impl Runner {
                 stop: stop_arc,
                 pause: pause_arc,
                 ep_cancel: ep_cancel_arc,
+                cancelled_eps: cancelled_eps_arc,
                 job_pause: job_pause_arc,
                 suppress_hold_on_stop: suppress_hold_arc,
                 pause_notify: pause_notify_arc,
                 pump_notify: pump_notify_arc,
                 seq: runner_seq,
+                state_rev: state_rev_arc,
                 event_tx,
                 logs: logs_arc,
+                persist_lock: persist_lock_arc,
             };
 
             runner_helper
@@ -979,6 +1186,7 @@ impl Runner {
                     replace,
                     list_only,
                     fragments,
+                    concurrent_episodes,
                     anime_dir,
                     app_ext_dir,
                     storage_warning,
@@ -999,18 +1207,17 @@ impl Runner {
      *  drop the `queue` lock before logging or persisting.
      * ───────────────────────────────────────────────────────────────── */
 
-    /// Persist the current queue + hold state to `queue.json`.
+    /// Persist the current queue + hold state to `queue.json` off the async
+    /// runtime threads while serializing writes via `persist_lock`.
     async fn queue_persist(&self) {
-        let entries = self.queue.lock().await.clone();
-        let file = QueueFile {
-            version: 1,
-            hold: self.queue_hold.load(Ordering::Relaxed),
-            next_id: self.queue_next_id.load(Ordering::Relaxed),
-            entries,
-        };
-        if let Err(e) = save_queue_file(&queue_file_path(), &file) {
-            eprintln!("[Queue] Failed to save queue.json: {}", e);
-        }
+        self.bump_state_rev();
+        persist_queue_snapshot(
+            &self.queue,
+            &self.queue_hold,
+            &self.queue_next_id,
+            &self.persist_lock,
+        )
+        .await;
     }
 
     /// Add an anime to the download queue (or refresh its options when it is
@@ -1053,7 +1260,7 @@ impl Runner {
             .unwrap_or("*")
             .trim()
             .chars()
-            .take(2000)
+            .take(100_000)
             .collect::<String>();
         if episodes.is_empty() {
             episodes = "*".to_string();
@@ -1066,6 +1273,11 @@ impl Runner {
             .chars()
             .take(16)
             .collect::<String>();
+        let title_lower = resolved_title.to_lowercase();
+        let is_dub_title = title_lower.contains("(dub)")
+            || title_lower.contains("[dub]")
+            || title_lower.ends_with(" dub")
+            || title_lower.contains(" dub ");
         let audio_raw = spec
             .get("audio")
             .and_then(|v| v.as_str())
@@ -1075,6 +1287,7 @@ impl Runner {
         let audio = match audio_raw.to_lowercase().as_str() {
             "dub" => "eng".to_string(),
             "sub" => "jpn".to_string(),
+            "" if is_dub_title => "eng".to_string(),
             _ => audio_raw.chars().take(16).collect(),
         };
         let replace = spec
@@ -1237,13 +1450,16 @@ impl Runner {
             self.suppress_hold_on_stop.store(true, Ordering::Relaxed);
             self.stop().await;
         }
-        let mut q = self.queue.lock().await;
-        let position = q
-            .iter()
-            .position(|e| e.slug == slug)
-            .ok_or_else(|| "That anime is not in the queue.".to_string())?;
-        let title = q.remove(position).title;
-        drop(q);
+        let removed_entry = {
+            let mut q = self.queue.lock().await;
+            let position = q
+                .iter()
+                .position(|e| e.slug == slug)
+                .ok_or_else(|| "That anime is not in the queue.".to_string())?;
+            q.remove(position)
+        };
+        let title = removed_entry.title.clone();
+        spawn_cleanup_entry_cache(removed_entry, is_active);
         self.queue_persist().await;
         self.pump_notify.notify_one();
         self.add_log("info", &format!("Removed '{}' from the queue.", title))
@@ -1253,13 +1469,25 @@ impl Runner {
 
     /// Drop every entry that is not actively downloading.
     pub async fn queue_clear(&self) -> usize {
-        let removed = {
+        let removed_entries = {
             let mut q = self.queue.lock().await;
-            let before = q.len();
-            q.retain(|e| e.status == "downloading");
-            before - q.len()
+            let mut dropped = Vec::new();
+            let mut kept = Vec::with_capacity(q.len());
+            for entry in q.drain(..) {
+                if entry.status == "downloading" {
+                    kept.push(entry);
+                } else {
+                    dropped.push(entry);
+                }
+            }
+            *q = kept;
+            dropped
         };
+        let removed = removed_entries.len();
         if removed > 0 {
+            for entry in removed_entries {
+                spawn_cleanup_entry_cache(entry, false);
+            }
             self.queue_persist().await;
             self.add_log("info", &format!("Cleared {} queue entries.", removed))
                 .await;
@@ -1290,7 +1518,7 @@ impl Runner {
                     self.job_pause_signal.store(true, Ordering::Relaxed);
                     self.ep_cancel_signal.store(true, Ordering::Relaxed);
                     self.pause_signal.store(false, Ordering::Relaxed);
-                    st.paused = false;
+                    st.paused = true;
                     st.episodes.current = None;
                     st.progress = ProgressState::default();
                     Some((slug, cur_ep, cur_pct, cur_size))
@@ -1340,12 +1568,19 @@ impl Runner {
                 }
             }
             self.pause_notify.notify_waiters();
+        } else {
+            let mut st = self.state.lock().await;
+            st.paused = false;
+            if !st.running {
+                self.job_pause_signal.store(false, Ordering::Relaxed);
+                self.ep_cancel_signal.store(false, Ordering::Relaxed);
+            }
         }
 
-        self.queue_persist().await;
         if !hold {
             self.pump_notify.notify_one();
         }
+        self.queue_persist().await;
         if hold != previous {
             self.add_log(
                 "info",
@@ -1377,7 +1612,6 @@ impl Runner {
     /// entry was reaped so the caller can immediately check for the next entry.
     async fn queue_tick(&self, client: HttpClient) -> bool {
         let snap = self.snapshot(false).await;
-        let entries = self.queue.lock().await.clone();
         let hold = self.queue_hold.load(Ordering::Relaxed);
 
         match pump_decision(
@@ -1386,7 +1620,7 @@ impl Runner {
             snap.exit_code,
             &snap.anime.slug,
             hold,
-            &entries,
+            &snap.queue,
         ) {
             PumpDecision::Idle => false,
             PumpDecision::HoldAfterStop => {
@@ -1623,7 +1857,7 @@ impl Runner {
             )
         };
 
-        let (is_active_ep, has_remaining_queued) = {
+        let (is_active_ep, entry_slug, has_remaining_queued, has_other_queued) = {
             let mut q = self.queue.lock().await;
             let entry = q
                 .iter_mut()
@@ -1631,7 +1865,7 @@ impl Runner {
                 .ok_or_else(|| format!("Queue entry {} not found.", queue_id))?;
             let is_active_entry =
                 is_running && entry.slug == active_slug && entry.status == "downloading";
-            let is_active_ep = is_active_entry && active_cur_ep.as_deref() == Some(ep_id);
+            let entry_slug = entry.slug.clone();
 
             let item = entry
                 .episode_items
@@ -1641,13 +1875,21 @@ impl Runner {
                     format!("Episode {} not found in queue entry {}.", ep_id, queue_id)
                 })?;
 
+            let is_active_ep = is_active_entry
+                && (item.status == "downloading" || active_cur_ep.as_deref() == Some(ep_id));
+
+            // A finished episode can never be paused (it would turn a completed
+            // download back into a pending one).
+            if status == "paused" && (item.status == "done" || item.status == "skipped") {
+                return Err(format!("Episode {} is already completed.", ep_id));
+            }
             item.status = status.to_string();
             if status == "queued" {
                 item.error.clear();
             } else if status == "paused" {
                 item.speed.clear();
                 item.eta.clear();
-                if is_active_ep {
+                if is_active_ep && active_cur_ep.as_deref() == Some(ep_id) {
                     if cur_pct > item.percent {
                         item.percent = cur_pct;
                     }
@@ -1658,9 +1900,15 @@ impl Runner {
             }
 
             let has_queued = entry.episode_items.iter().any(|i| i.status == "queued");
+            let has_downloading = entry
+                .episode_items
+                .iter()
+                .any(|i| i.status == "downloading");
             if is_active_entry {
-                if status == "paused" && !has_queued {
-                    // No queued episodes left in the active anime: pause the anime so the next queued anime starts.
+                if status == "paused" && !has_queued && !has_downloading {
+                    // Nothing queued and nothing downloading in the active anime: pause the
+                    // anime so the next queued anime starts. (If a different episode is
+                    // still downloading, the anime stays active until it finishes.)
                     entry.status = "paused".to_string();
                 }
             } else if status == "queued" {
@@ -1676,22 +1924,44 @@ impl Runner {
                     entry.status = "paused".to_string();
                 }
             }
-            (is_active_ep, has_queued)
+            let has_other = q.iter().any(|e| {
+                e.id != queue_id
+                    && e.status == "queued"
+                    && (e.episode_items.is_empty()
+                        || e.episode_items.iter().any(|i| i.status == "queued"))
+            });
+            (is_active_ep, entry_slug, has_queued, has_other)
         };
 
         if status == "queued" {
             // Unpausing an episode indicates intent to resume downloading
+            {
+                let mut st = self.state.lock().await;
+                st.paused = false;
+                if !st.running {
+                    self.job_pause_signal.store(false, Ordering::Relaxed);
+                    self.ep_cancel_signal.store(false, Ordering::Relaxed);
+                }
+            }
             self.queue_hold.store(false, Ordering::Relaxed);
             self.queue_failures.store(0, Ordering::Relaxed);
         }
-        self.queue_persist().await;
-
         if is_active_ep && status == "paused" {
+            self.cancelled_eps
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert((entry_slug, ep_id.to_string()));
             {
                 let mut st = self.state.lock().await;
                 if st.episodes.current.as_deref() == Some(ep_id) {
                     st.episodes.current = None;
                     st.progress = ProgressState::default();
+                }
+                if !has_remaining_queued
+                    && !has_other_queued
+                    && !self.queue_hold.load(Ordering::Relaxed)
+                {
+                    st.paused = true;
                 }
             }
             if !has_remaining_queued {
@@ -1699,20 +1969,26 @@ impl Runner {
             }
             self.cancel_current_ep();
             self.pump_notify.notify_one();
+            self.queue_persist().await;
             self.add_log(
                 "info",
                 &if has_remaining_queued {
                     format!("Paused episode {} — starting next queued episode.", ep_id)
-                } else {
+                } else if has_other_queued {
                     format!(
                         "Paused episode {} (no queued episodes left) — starting next queued anime.",
                         ep_id
                     )
+                } else {
+                    format!("Paused episode {}.", ep_id)
                 },
             )
             .await;
         } else if status == "queued" {
             self.pump_notify.notify_one();
+            self.queue_persist().await;
+        } else {
+            self.queue_persist().await;
         }
         Ok(())
     }
@@ -1730,7 +2006,7 @@ impl Runner {
             )
         };
 
-        let was_active = {
+        let (was_active, has_other_queued) = {
             let mut q = self.queue.lock().await;
             let entry = q
                 .iter_mut()
@@ -1739,7 +2015,10 @@ impl Runner {
             let is_active_entry =
                 entry.status == "downloading" || (is_running && entry.slug == active_slug);
             for item in &mut entry.episode_items {
-                if item.status != "done" && (status == "queued" || item.status != "failed") {
+                if item.status != "done"
+                    && item.status != "skipped"
+                    && (status == "queued" || item.status != "failed")
+                {
                     item.status = status.to_string();
                     if status == "queued" {
                         item.error.clear();
@@ -1757,19 +2036,39 @@ impl Runner {
                     }
                 }
             }
-            entry.status = status.to_string();
+            // Resuming an anime that is already actively downloading must not demote
+            // it to "queued" (that would hide its live progress and confuse the pump).
+            let keep_downloading = status == "queued"
+                && is_running
+                && entry.slug == active_slug
+                && entry.status == "downloading";
+            if !keep_downloading {
+                entry.status = status.to_string();
+            }
             if status == "queued" {
                 entry.error.clear();
             }
-            is_active_entry
+            let has_other = q.iter().any(|e| {
+                e.id != queue_id
+                    && e.status == "queued"
+                    && (e.episode_items.is_empty()
+                        || e.episode_items.iter().any(|i| i.status == "queued"))
+            });
+            (is_active_entry, has_other)
         };
 
         if status == "queued" {
+            {
+                let mut st = self.state.lock().await;
+                st.paused = false;
+                if !st.running {
+                    self.job_pause_signal.store(false, Ordering::Relaxed);
+                    self.ep_cancel_signal.store(false, Ordering::Relaxed);
+                }
+            }
             self.queue_hold.store(false, Ordering::Relaxed);
             self.queue_failures.store(0, Ordering::Relaxed);
         }
-        self.queue_persist().await;
-
         if was_active && status == "paused" {
             {
                 let mut st = self.state.lock().await;
@@ -1777,14 +2076,28 @@ impl Runner {
                     st.episodes.current = None;
                     st.progress = ProgressState::default();
                 }
+                if !has_other_queued && !self.queue_hold.load(Ordering::Relaxed) {
+                    st.paused = true;
+                }
             }
             self.job_pause_signal.store(true, Ordering::Relaxed);
             self.cancel_current_ep();
             self.pump_notify.notify_one();
-            self.add_log("info", "Anime paused — starting next queued anime.")
-                .await;
+            self.queue_persist().await;
+            self.add_log(
+                "info",
+                if has_other_queued {
+                    "Anime paused — starting next queued anime."
+                } else {
+                    "Anime paused."
+                },
+            )
+            .await;
         } else if status == "queued" {
             self.pump_notify.notify_one();
+            self.queue_persist().await;
+        } else {
+            self.queue_persist().await;
         }
         Ok(())
     }
@@ -1800,12 +2113,16 @@ impl Runner {
             )
         };
 
-        let (is_active_ep, no_more_queued) = {
+        let (is_active_ep, entry_slug, pause_job) = {
             let mut q = self.queue.lock().await;
             let pos = q
                 .iter()
                 .position(|e| e.id == queue_id)
                 .ok_or_else(|| format!("Queue entry {} not found.", queue_id))?;
+            let was_downloading = q[pos]
+                .episode_items
+                .iter()
+                .any(|i| i.ep_id == ep_id && i.status == "downloading");
             let before = q[pos].episode_items.len();
             q[pos].episode_items.retain(|i| i.ep_id != ep_id);
             if q[pos].episode_items.len() == before {
@@ -1814,10 +2131,16 @@ impl Runner {
                     ep_id, queue_id
                 ));
             }
+            let entry_slug = q[pos].slug.clone();
             let is_active_entry =
                 is_running && q[pos].slug == active_slug && q[pos].status == "downloading";
-            let active_ep = is_active_entry && cur_ep.as_deref() == Some(ep_id);
+            let active_ep =
+                is_active_entry && (was_downloading || cur_ep.as_deref() == Some(ep_id));
             let has_queued = q[pos].episode_items.iter().any(|i| i.status == "queued");
+            let has_downloading = q[pos]
+                .episode_items
+                .iter()
+                .any(|i| i.status == "downloading");
 
             if !is_active_entry {
                 if q[pos].episode_items.is_empty()
@@ -1832,16 +2155,42 @@ impl Runner {
                 }
             } else if active_ep
                 && !has_queued
+                && !has_downloading
                 && q[pos].episode_items.iter().any(|i| i.status == "paused")
             {
                 q[pos].status = "paused".to_string();
             }
 
-            (active_ep, !has_queued)
+            // Only force the whole job to pause when paused episodes remain. If the removed
+            // episode was the last unfinished one, let the job end naturally so the pump
+            // drops the finished entry instead of leaving an empty "paused" shell behind.
+            let pause_job = active_ep
+                && !has_queued
+                && !has_downloading
+                && q[pos].episode_items.iter().any(|i| i.status == "paused");
+            (active_ep, entry_slug, pause_job)
         };
         self.queue_persist().await;
 
+        let slug_for_cleanup = entry_slug.clone();
+        let ep_for_cleanup = ep_id.to_string();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                if is_active_ep {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                for is_dub in [false, true] {
+                    let key = format!("{}:{}:{}", slug_for_cleanup, ep_for_cleanup, is_dub);
+                    crate::hls::cleanup_fragment_cache_for_key(&key);
+                }
+            });
+        }
+
         if is_active_ep {
+            self.cancelled_eps
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert((entry_slug, ep_id.to_string()));
             {
                 let mut st = self.state.lock().await;
                 if st.episodes.current.as_deref() == Some(ep_id) {
@@ -1849,7 +2198,7 @@ impl Runner {
                     st.progress = ProgressState::default();
                 }
             }
-            if no_more_queued {
+            if pause_job {
                 self.job_pause_signal.store(true, Ordering::Relaxed);
             }
             self.cancel_current_ep();
@@ -2009,6 +2358,7 @@ fn build_episode_items(episodes: &str) -> Vec<EpisodeItem> {
         return Vec::new();
     }
     let mut items = Vec::new();
+    let mut seen = HashSet::new();
     for part in trimmed.split(',') {
         let part = part.trim();
         if part.is_empty() {
@@ -2021,16 +2371,19 @@ fn build_episode_items(episodes: &str) -> Vec<EpisodeItem> {
             ) {
                 if end >= start && end - start <= MAX_EPISODE_RANGE {
                     for n in start..=end {
-                        items.push(EpisodeItem {
-                            ep_id: n.to_string(),
-                            label: format!("EP {:02}", n),
-                            status: "queued".to_string(),
-                            percent: 0.0,
-                            speed: String::new(),
-                            eta: String::new(),
-                            size: String::new(),
-                            error: String::new(),
-                        });
+                        let ep_id = n.to_string();
+                        if seen.insert(ep_id.clone()) {
+                            items.push(EpisodeItem {
+                                ep_id,
+                                label: format!("EP {:02}", n),
+                                status: "queued".to_string(),
+                                percent: 0.0,
+                                speed: String::new(),
+                                eta: String::new(),
+                                size: String::new(),
+                                error: String::new(),
+                            });
+                        }
                     }
                     continue;
                 }
@@ -2038,21 +2391,23 @@ fn build_episode_items(episodes: &str) -> Vec<EpisodeItem> {
         }
         // Single episode (possibly non-integer like "2.5")
         let ep_id = part.to_string();
-        let label = if let Ok(n) = part.parse::<u32>() {
-            format!("EP {:02}", n)
-        } else {
-            format!("EP {}", part)
-        };
-        items.push(EpisodeItem {
-            ep_id,
-            label,
-            status: "queued".to_string(),
-            percent: 0.0,
-            speed: String::new(),
-            eta: String::new(),
-            size: String::new(),
-            error: String::new(),
-        });
+        if seen.insert(ep_id.clone()) {
+            let label = if let Ok(n) = part.parse::<u32>() {
+                format!("EP {:02}", n)
+            } else {
+                format!("EP {}", part)
+            };
+            items.push(EpisodeItem {
+                ep_id,
+                label,
+                status: "queued".to_string(),
+                percent: 0.0,
+                speed: String::new(),
+                eta: String::new(),
+                size: String::new(),
+                error: String::new(),
+            });
+        }
     }
     items
 }
@@ -2077,11 +2432,23 @@ fn build_or_cached_episode_items(episodes: &str, audio: &str, slug: &str) -> Vec
     if items.is_empty() {
         let cached = api::load_release_cache(slug);
         if !cached.is_empty() {
-            let has_audio_match = !audio.trim().is_empty()
-                && cached.iter().any(|e| audio_matches_pref(&e.audio, audio));
+            let cat_title = api::title_for_slug(slug).to_lowercase();
+            let is_dub = cat_title.contains("(dub)")
+                || cat_title.contains("[dub]")
+                || cat_title.ends_with(" dub")
+                || cat_title.contains(" dub ");
+            let pref_audio = if audio.trim().is_empty() && is_dub {
+                "eng"
+            } else {
+                audio
+            };
+            let has_audio_match = !pref_audio.trim().is_empty()
+                && cached
+                    .iter()
+                    .any(|e| audio_matches_pref(&e.audio, pref_audio));
             let mut seen = std::collections::HashSet::new();
             for item in cached {
-                if has_audio_match && !audio_matches_pref(&item.audio, audio) {
+                if has_audio_match && !audio_matches_pref(&item.audio, pref_audio) {
                     continue;
                 }
                 let ep_str = match &item.episode {
@@ -2166,13 +2533,42 @@ fn clean_component(value: &str) -> String {
         .to_string()
 }
 
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim();
+    matches!(
+        stem.to_ascii_lowercase().as_str(),
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    )
+}
+
 /// Build a single, safe directory name for an anime title. The result never
 /// contains separators and cannot escape the download root or collide with
-/// application folders in a project checkout.
+/// application folders in a project checkout or Windows reserved device names.
 fn sanitize_folder_name(title: &str, fallback: &str) -> String {
     let fallback = {
         let cleaned = clean_component(fallback);
-        if cleaned.is_empty() {
+        if cleaned.is_empty() || is_windows_reserved_device_name(&cleaned) {
             "anime".to_string()
         } else {
             cleaned
@@ -2187,7 +2583,7 @@ fn sanitize_folder_name(title: &str, fallback: &str) -> String {
     };
 
     let lower = name.to_lowercase();
-    if RESERVED_FOLDER_NAMES.contains(&lower.as_str()) {
+    if RESERVED_FOLDER_NAMES.contains(&lower.as_str()) || is_windows_reserved_device_name(&name) {
         name = format!("{} (anime)", fallback);
     }
 
@@ -2238,21 +2634,65 @@ struct JobSpec {
     replace: bool,
     list_only: bool,
     fragments: usize,
+    concurrent_episodes: usize,
     anime_dir: PathBuf,
     app_ext_dir: PathBuf,
     storage_warning: Option<String>,
     cfg: AppConfig,
 }
 
+fn spawn_cleanup_entry_cache(entry: QueueEntry, delay_for_cancel: bool) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    handle.spawn_blocking(move || {
+        if delay_for_cancel {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        for item in &entry.episode_items {
+            if item.status != "done" && item.status != "skipped" {
+                for is_dub in [false, true] {
+                    let key = format!("{}:{}:{}", entry.slug, item.ep_id, is_dub);
+                    crate::hls::cleanup_fragment_cache_for_key(&key);
+                }
+            }
+        }
+    });
+}
+
+async fn persist_queue_snapshot(
+    queue: &Arc<Mutex<Vec<QueueEntry>>>,
+    queue_hold: &Arc<AtomicBool>,
+    queue_next_id: &Arc<AtomicU64>,
+    persist_lock: &Arc<tokio::sync::Mutex<()>>,
+) {
+    let entries = queue.lock().await.clone();
+    let file = QueueFile {
+        version: 1,
+        hold: queue_hold.load(Ordering::Relaxed),
+        next_id: queue_next_id.load(Ordering::Relaxed),
+        entries,
+    };
+    let path = queue_file_path();
+    let _guard = persist_lock.lock().await;
+    match tokio::task::spawn_blocking(move || save_queue_file(&path, &file)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => eprintln!("[Queue] Failed to save queue.json: {}", e),
+        Err(e) => eprintln!("[Queue] Queue persist task failed: {}", e),
+    }
+}
+
 struct RunGuard {
     state: Arc<Mutex<JobState>>,
     pump_notify: Arc<tokio::sync::Notify>,
+    state_rev: Arc<AtomicU64>,
 }
 
 impl Drop for RunGuard {
     fn drop(&mut self) {
         let state = self.state.clone();
         let pump_notify = self.pump_notify.clone();
+        let state_rev = self.state_rev.clone();
         tokio::spawn(async move {
             let mut st = state.lock().await;
             st.running = false;
@@ -2261,11 +2701,13 @@ impl Drop for RunGuard {
                 st.finished_at = Some(chrono::Utc::now().timestamp_millis() as f64 / 1000.0);
             }
             drop(st);
+            state_rev.fetch_add(1, Ordering::Relaxed);
             pump_notify.notify_one();
         });
     }
 }
 
+#[derive(Clone)]
 struct RunnerHelper {
     state: Arc<Mutex<JobState>>,
     queue: Arc<Mutex<Vec<QueueEntry>>>,
@@ -2274,27 +2716,119 @@ struct RunnerHelper {
     stop: Arc<AtomicBool>,
     pause: Arc<AtomicBool>,
     ep_cancel: Arc<AtomicBool>,
+    cancelled_eps: Arc<std::sync::Mutex<HashSet<(String, String)>>>,
     job_pause: Arc<AtomicBool>,
     suppress_hold_on_stop: Arc<AtomicBool>,
     pause_notify: Arc<tokio::sync::Notify>,
     pump_notify: Arc<tokio::sync::Notify>,
     seq: Arc<AtomicU64>,
+    state_rev: Arc<AtomicU64>,
     event_tx: broadcast::Sender<String>,
     logs: Arc<Mutex<VecDeque<LogEntry>>>,
+    persist_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl RunnerHelper {
-    async fn queue_persist(&self) {
-        let entries = self.queue.lock().await.clone();
-        let file = QueueFile {
-            version: 1,
-            hold: self.queue_hold.load(Ordering::Relaxed),
-            next_id: self.queue_next_id.load(Ordering::Relaxed),
-            entries,
+    #[inline]
+    fn bump_state_rev(&self) {
+        self.state_rev.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn spawn_progress_relay(
+        &self,
+        slug: String,
+        ep_num: String,
+    ) -> (
+        tokio::task::JoinHandle<()>,
+        impl Fn(ProgressUpdate) + Send + Sync + Clone,
+    ) {
+        let state = self.state.clone();
+        let queue = self.queue.clone();
+        let state_rev = self.state_rev.clone();
+        let max_pct_bits = Arc::new(AtomicU64::new(0));
+        let latest: Arc<std::sync::Mutex<Option<(f64, ProgressUpdate)>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let notify = Arc::new(tokio::sync::Notify::new());
+
+        let task_latest = latest.clone();
+        let task_notify = notify.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                task_notify.notified().await;
+                let item = task_latest.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some((monotonic_pct, update)) = item {
+                    let mut updated = false;
+                    // Strict lock discipline: update `state` first and drop it before acquiring `queue`.
+                    {
+                        let mut st = state.lock().await;
+                        if st.running && st.episodes.current.as_deref() == Some(ep_num.as_str()) {
+                            st.progress.percent = Some(monotonic_pct);
+                            st.progress.size = Some(update.size_str.clone());
+                            st.progress.speed = Some(update.speed_str.clone());
+                            st.progress.eta = Some(update.eta_str.clone());
+                            st.progress.file = Some(update.file_name.clone());
+                            updated = true;
+                        }
+                    }
+                    {
+                        let mut q = queue.lock().await;
+                        if let Some(entry) = q
+                            .iter_mut()
+                            .find(|e| e.slug == slug && e.status == "downloading")
+                        {
+                            if let Some(ep_item) =
+                                entry.episode_items.iter_mut().find(|i| i.ep_id == ep_num)
+                            {
+                                if ep_item.status == "downloading" {
+                                    if monotonic_pct > ep_item.percent {
+                                        ep_item.percent = monotonic_pct;
+                                    }
+                                    ep_item.size = update.size_str;
+                                    ep_item.speed = update.speed_str;
+                                    ep_item.eta = update.eta_str;
+                                    updated = true;
+                                }
+                            }
+                        }
+                    }
+                    if updated {
+                        state_rev.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        });
+
+        let cb = move |update: ProgressUpdate| {
+            let new_pct = update.percent;
+            let mut prev_bits = max_pct_bits.load(Ordering::Relaxed);
+            while new_pct > f64::from_bits(prev_bits) {
+                match max_pct_bits.compare_exchange_weak(
+                    prev_bits,
+                    new_pct.to_bits(),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(b) => prev_bits = b,
+                }
+            }
+            let monotonic_pct = f64::from_bits(max_pct_bits.load(Ordering::Relaxed));
+            *latest.lock().unwrap_or_else(|e| e.into_inner()) = Some((monotonic_pct, update));
+            notify.notify_one();
         };
-        if let Err(e) = save_queue_file(&queue_file_path(), &file) {
-            eprintln!("[Queue] Failed to save queue.json: {}", e);
-        }
+
+        (task, cb)
+    }
+
+    async fn queue_persist(&self) {
+        self.bump_state_rev();
+        persist_queue_snapshot(
+            &self.queue,
+            &self.queue_hold,
+            &self.queue_next_id,
+            &self.persist_lock,
+        )
+        .await;
     }
     async fn log(&self, level: &str, text: &str) {
         let next_seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
@@ -2330,11 +2864,36 @@ impl RunnerHelper {
         }
     }
 
-    async fn wait_ep_cancelled(&self) {
+    fn is_this_ep_cancelled(&self, slug: &str, ep_num: &str, single_ep_mode: bool) -> bool {
+        if single_ep_mode && self.ep_cancel.load(Ordering::Relaxed) {
+            return true;
+        }
+        let guard = self.cancelled_eps.lock().unwrap_or_else(|e| e.into_inner());
+        guard.iter().any(|(s, e)| s == slug && e == ep_num)
+    }
+
+    fn take_this_ep_cancelled(&self, slug: &str, ep_num: &str, single_ep_mode: bool) -> bool {
+        let matched = {
+            let mut guard = self.cancelled_eps.lock().unwrap_or_else(|e| e.into_inner());
+            let prev_len = guard.len();
+            guard.retain(|(s, e)| !(s == slug && e == ep_num));
+            guard.len() < prev_len
+        };
+        if single_ep_mode {
+            self.ep_cancel.swap(false, Ordering::Relaxed) || matched
+        } else {
+            if matched {
+                self.ep_cancel.store(false, Ordering::Relaxed);
+            }
+            matched
+        }
+    }
+
+    async fn wait_ep_cancelled_for(&self, slug: &str, ep_num: &str, single_ep_mode: bool) {
         loop {
             if self.stop.load(Ordering::Relaxed)
                 || self.job_pause.load(Ordering::Relaxed)
-                || self.ep_cancel.load(Ordering::Relaxed)
+                || self.is_this_ep_cancelled(slug, ep_num, single_ep_mode)
             {
                 return;
             }
@@ -2345,16 +2904,30 @@ impl RunnerHelper {
         }
     }
 
-    fn spawn_ep_stop_watcher(&self, this_ep_stop: Arc<AtomicBool>) -> tokio::task::JoinHandle<()> {
+    fn spawn_ep_stop_watcher_for(
+        &self,
+        this_ep_stop: Arc<AtomicBool>,
+        slug: String,
+        ep_num: String,
+        single_ep_mode: bool,
+    ) -> tokio::task::JoinHandle<()> {
         let watcher_stop = self.stop.clone();
         let watcher_ep_cancel = self.ep_cancel.clone();
+        let watcher_cancelled_eps = self.cancelled_eps.clone();
         let watcher_job_pause = self.job_pause.clone();
         let notify = self.pause_notify.clone();
         tokio::spawn(async move {
             while !this_ep_stop.load(Ordering::Relaxed) {
+                let per_ep = {
+                    let g = watcher_cancelled_eps
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    g.iter().any(|(s, e)| s == &slug && e == &ep_num)
+                };
                 if watcher_stop.load(Ordering::Relaxed)
-                    || watcher_ep_cancel.load(Ordering::Relaxed)
                     || watcher_job_pause.load(Ordering::Relaxed)
+                    || per_ep
+                    || (single_ep_mode && watcher_ep_cancel.load(Ordering::Relaxed))
                 {
                     this_ep_stop.store(true, Ordering::Relaxed);
                     notify.notify_waiters();
@@ -2444,14 +3017,1039 @@ impl RunnerHelper {
         }
         self.job_pause.store(true, Ordering::Relaxed);
         self.queue_hold.store(true, Ordering::Relaxed);
-        self.queue_persist().await;
         self.pause_notify.notify_waiters();
+        self.queue_persist().await;
+    }
+
+    async fn pause_for_consecutive_failures(&self, slug: &str, anime_title: &str, count: u32) {
+        let err_msg = format!(
+            "Paused after {} consecutive episode failures — tap Resume when connection recovers.",
+            count
+        );
+        self.log("warn", &format!("'{}': {}", anime_title, err_msg))
+            .await;
+        {
+            let mut st = self.state.lock().await;
+            st.paused = false;
+            st.episodes.current = None;
+            st.progress = ProgressState::default();
+        }
+        {
+            let mut q = self.queue.lock().await;
+            if let Some(entry) = q.iter_mut().find(|e| e.slug == slug) {
+                entry.status = "paused".to_string();
+                entry.error = err_msg;
+            }
+        }
+        self.job_pause.store(true, Ordering::Relaxed);
+        self.queue_hold.store(true, Ordering::Relaxed);
+        self.pause_notify.notify_waiters();
+        self.queue_persist().await;
+    }
+}
+
+type EpPrefetchHandle = tokio::task::JoinHandle<Option<(Vec<PlaySource>, PlaySource, String)>>;
+
+#[derive(Clone)]
+struct EpisodeWorkerCtx {
+    client: HttpClient,
+    downloader: Arc<HlsDownloader>,
+    releases: Arc<Vec<crate::api::EpisodeItem>>,
+    actual_slug: String,
+    anime_title: String,
+    resolution: String,
+    job_audio: String,
+    anime_is_dub: bool,
+    replace: bool,
+    list_only: bool,
+    fragments: usize,
+    anime_dir: PathBuf,
+    app_ext_dir: PathBuf,
+    use_app_ext_dir: Arc<AtomicBool>,
+    single_ep_mode: bool,
+    fast_skip_count: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[derive(Default)]
+struct EpisodeWorkerOutcome {
+    failures: i32,
+    succeeded: bool,
+    break_job: bool,
+    prefetched_next: Option<(String, EpPrefetchHandle)>,
+}
+
+impl RunnerHelper {
+    async fn finish_ep_in_state_and_queue(
+        &self,
+        actual_slug: &str,
+        ep_num: &str,
+        completed: bool,
+        failed_err: Option<&str>,
+        playlist_url: Option<String>,
+    ) {
+        self.finish_ep_in_state_and_queue_inner(
+            actual_slug,
+            ep_num,
+            completed,
+            failed_err,
+            playlist_url,
+            true,
+        )
+        .await;
+    }
+
+    async fn finish_ep_in_state_and_queue_inner(
+        &self,
+        actual_slug: &str,
+        ep_num: &str,
+        completed: bool,
+        failed_err: Option<&str>,
+        playlist_url: Option<String>,
+        persist: bool,
+    ) {
+        let mut next_active_ep: Option<String> = None;
+        {
+            let mut q = self.queue.lock().await;
+            if let Some(entry) = q.iter_mut().find(|e| e.slug == actual_slug) {
+                if let Some(item) = entry.episode_items.iter_mut().find(|i| i.ep_id == ep_num) {
+                    if completed {
+                        item.status = "done".to_string();
+                        item.percent = 100.0;
+                    } else if let Some(err) = failed_err {
+                        item.status = "failed".to_string();
+                        item.error = err.to_string();
+                    }
+                    item.speed.clear();
+                    item.eta.clear();
+                }
+                next_active_ep = entry
+                    .episode_items
+                    .iter()
+                    .find(|i| i.status == "downloading")
+                    .map(|i| i.ep_id.clone());
+            }
+        }
+        {
+            let mut st = self.state.lock().await;
+            if let Some(url) = playlist_url {
+                st.playlists.push(url);
+            }
+            if completed {
+                st.episodes.completed.push(ep_num.to_string());
+            } else if failed_err.is_some() {
+                st.episodes.failed.push(ep_num.to_string());
+            }
+            if st.episodes.current.as_deref() == Some(ep_num) {
+                st.episodes.current = next_active_ep;
+                st.progress = ProgressState::default();
+            }
+        }
+        if persist {
+            self.queue_persist().await;
+        } else {
+            self.bump_state_rev();
+        }
+    }
+
+    async fn process_single_episode(
+        &self,
+        ctx: EpisodeWorkerCtx,
+        ep_num: String,
+        prev_pct: f64,
+        prev_size: String,
+        prefetched_next: Option<(String, EpPrefetchHandle)>,
+    ) -> EpisodeWorkerOutcome {
+        let mut outcome = EpisodeWorkerOutcome::default();
+        let actual_slug = &ctx.actual_slug;
+        let single_ep = ctx.single_ep_mode;
+
+        {
+            let mut st = self.state.lock().await;
+            if st.episodes.current.is_none() || single_ep {
+                st.episodes.current = Some(ep_num.clone());
+                st.progress = ProgressState {
+                    percent: if prev_pct > 0.0 { Some(prev_pct) } else { None },
+                    size: if prev_size.is_empty() {
+                        None
+                    } else {
+                        Some(prev_size)
+                    },
+                    ..ProgressState::default()
+                };
+            }
+        }
+        self.bump_state_rev();
+
+        self.log("info", &format!("Processing Episode {}...", ep_num))
+            .await;
+
+        let target_ep = ctx
+            .releases
+            .iter()
+            .find(|e| {
+                let ep_str = match &e.episode {
+                    serde_json::Value::Number(n) => n.to_string(),
+                    serde_json::Value::String(s) => s.clone(),
+                    _ => String::new(),
+                };
+                ep_matches(&ep_str, &ep_num) && audio_matches_pref(&e.audio, &ctx.job_audio)
+            })
+            .or_else(|| {
+                ctx.releases.iter().find(|e| {
+                    let ep_str = match &e.episode {
+                        serde_json::Value::Number(n) => n.to_string(),
+                        serde_json::Value::String(s) => s.clone(),
+                        _ => String::new(),
+                    };
+                    ep_matches(&ep_str, &ep_num)
+                })
+            });
+
+        let target_ep_audio = target_ep
+            .as_ref()
+            .map(|e| e.audio.trim().to_lowercase())
+            .unwrap_or_default();
+        let effective_audio = if !ctx.job_audio.is_empty() {
+            ctx.job_audio.clone()
+        } else if target_ep_audio == "eng" || target_ep_audio == "dub" || ctx.anime_is_dub {
+            "eng".to_string()
+        } else if target_ep_audio == "jpn" || target_ep_audio == "sub" {
+            "jpn".to_string()
+        } else {
+            String::new()
+        };
+
+        let ep_session = match target_ep {
+            Some(e) => &e.session,
+            None => {
+                if let Some((_, pf_handle)) = prefetched_next {
+                    pf_handle.abort();
+                }
+                self.log(
+                    "warn",
+                    &format!("Episode {} not found in release list.", ep_num),
+                )
+                .await;
+                outcome.failures += 1;
+                self.finish_ep_in_state_and_queue(
+                    actual_slug,
+                    &ep_num,
+                    false,
+                    Some("Not found in release list"),
+                    None,
+                )
+                .await;
+                return outcome;
+            }
+        };
+
+        // Fast-skip existing non-empty output files before hitting AnimePahe/Kwik
+        // so resuming or re-running large batches (100s–1000s of episodes) skips
+        // completed episodes instantly without triggering rate limits.
+        if !ctx.replace && !ctx.list_only {
+            let base_dir = if ctx.use_app_ext_dir.load(Ordering::Relaxed) {
+                &ctx.app_ext_dir
+            } else {
+                &ctx.anime_dir
+            };
+            let expected_is_dub = audio_track_matches(&effective_audio, "eng")
+                || audio_track_matches(&target_ep_audio, "eng")
+                || ctx.anime_is_dub;
+            let expected_name = episode_filename(&ep_num, expected_is_dub);
+            let expected_file = base_dir.join(&expected_name);
+            if expected_file
+                .metadata()
+                .map(|m| m.is_file() && m.len() > 0)
+                .unwrap_or(false)
+            {
+                if let Some((_, pf_handle)) = prefetched_next {
+                    pf_handle.abort();
+                }
+                self.log(
+                    "info",
+                    &format!(
+                        "Episode {} already exists ({}); skipping (enable Replace existing to replace).",
+                        ep_num, expected_name
+                    ),
+                )
+                .await;
+                let n = ctx.fast_skip_count.fetch_add(1, Ordering::Relaxed) + 1;
+                self.finish_ep_in_state_and_queue_inner(
+                    actual_slug,
+                    &ep_num,
+                    true,
+                    None,
+                    None,
+                    n % 25 == 0,
+                )
+                .await;
+                outcome.succeeded = true;
+                return outcome;
+            }
+        }
+
+        // Consume prefetched metadata if ready for this episode, otherwise
+        // fetch play sources + stream URL normally in foreground.
+        let mut current_cfg = read_config();
+        let mut prefetched_hit: Option<(Vec<PlaySource>, PlaySource, String)> = None;
+        if let Some((pf_ep, mut pf_handle)) = prefetched_next {
+            if pf_ep == ep_num {
+                prefetched_hit = tokio::select! {
+                    res = &mut pf_handle => res.ok().flatten(),
+                    _ = self.wait_ep_cancelled_for(actual_slug, &ep_num, single_ep) => {
+                        pf_handle.abort();
+                        None
+                    }
+                };
+            } else {
+                pf_handle.abort();
+            }
+        }
+
+        let (sources, pre_resolved) = if let Some((pf_sources, pf_src, pf_m3u8)) = prefetched_hit {
+            (pf_sources, Some((pf_src, pf_m3u8)))
+        } else {
+            let mut sources_res = tokio::select! {
+                res = api::play_sources(&ctx.client, actual_slug, ep_session, &current_cfg) => res,
+                _ = self.wait_ep_cancelled_for(actual_slug, &ep_num, single_ep) => Err("Cancelled".to_string()),
+            };
+
+            if let Err(ref e) = sources_res {
+                if crate::client::is_cloudflare_error(e) {
+                    let fresh_cfg = read_config();
+                    if fresh_cfg.cf != current_cfg.cf {
+                        current_cfg = fresh_cfg;
+                        sources_res = tokio::select! {
+                            res = api::play_sources(&ctx.client, actual_slug, ep_session, &current_cfg) => res,
+                            _ = self.wait_ep_cancelled_for(actual_slug, &ep_num, single_ep) => Err("Cancelled".to_string()),
+                        };
+                    }
+                }
+            }
+            let sources = match sources_res {
+                Ok(s) => s,
+                Err(e) => {
+                    if self.stop.load(Ordering::Relaxed) || self.job_pause.load(Ordering::Relaxed) {
+                        if self.job_pause.load(Ordering::Relaxed) {
+                            self.handle_ep_paused(actual_slug, &ep_num).await;
+                        }
+                        self.take_this_ep_cancelled(actual_slug, &ep_num, single_ep);
+                        outcome.break_job = true;
+                        return outcome;
+                    }
+                    if self.take_this_ep_cancelled(actual_slug, &ep_num, single_ep) {
+                        self.handle_ep_paused(actual_slug, &ep_num).await;
+                        return outcome;
+                    }
+
+                    if crate::client::is_cloudflare_error(&e) {
+                        self.pause_for_cloudflare(actual_slug, &ctx.anime_title, Some(&ep_num), &e)
+                            .await;
+                        outcome.break_job = true;
+                        return outcome;
+                    }
+
+                    self.log(
+                        "warn",
+                        &format!("Episode {}: could not load play page: {}", ep_num, e),
+                    )
+                    .await;
+                    outcome.failures += 1;
+                    self.finish_ep_in_state_and_queue(actual_slug, &ep_num, false, Some(&e), None)
+                        .await;
+                    return outcome;
+                }
+            };
+            (sources, None)
+        };
+
+        if self.stop.load(Ordering::Relaxed) || self.job_pause.load(Ordering::Relaxed) {
+            if self.job_pause.load(Ordering::Relaxed) {
+                self.handle_ep_paused(actual_slug, &ep_num).await;
+            }
+            self.take_this_ep_cancelled(actual_slug, &ep_num, single_ep);
+            outcome.break_job = true;
+            return outcome;
+        }
+        if self.take_this_ep_cancelled(actual_slug, &ep_num, single_ep) {
+            self.handle_ep_paused(actual_slug, &ep_num).await;
+            return outcome;
+        }
+
+        let candidate_sources =
+            select_candidate_sources(&sources, &ctx.resolution, &effective_audio);
+        if candidate_sources.is_empty() && pre_resolved.is_none() {
+            self.log(
+                "warn",
+                &format!("Episode {}: no playable source found.", ep_num),
+            )
+            .await;
+            outcome.failures += 1;
+            self.finish_ep_in_state_and_queue(
+                actual_slug,
+                &ep_num,
+                false,
+                Some("No playable source found"),
+                None,
+            )
+            .await;
+            return outcome;
+        }
+
+        let mut resolved_stream: Option<(PlaySource, String)> = pre_resolved;
+        let mut stream_cf_error: Option<String> = None;
+        let mut cf_blocked_hosts: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        if resolved_stream.is_none() {
+            for (idx, src) in candidate_sources.iter().enumerate() {
+                if self.stop.load(Ordering::Relaxed)
+                    || self.job_pause.load(Ordering::Relaxed)
+                    || self.is_this_ep_cancelled(actual_slug, &ep_num, single_ep)
+                {
+                    break;
+                }
+                let src_host = url::Url::parse(&src.url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+                    .unwrap_or_default();
+                if !src_host.is_empty() && cf_blocked_hosts.contains(&src_host) {
+                    continue;
+                }
+                let mut html_opt = None;
+                for attempt in 1..=2 {
+                    if self.stop.load(Ordering::Relaxed)
+                        || self.job_pause.load(Ordering::Relaxed)
+                        || self.is_this_ep_cancelled(actual_slug, &ep_num, single_ep)
+                    {
+                        break;
+                    }
+                    let fetch_res = tokio::select! {
+                        res = ctx.client.fetch(&src.url, Some("https://animepahe.pw/"), &current_cfg) => res,
+                        _ = self.wait_ep_cancelled_for(actual_slug, &ep_num, single_ep) => Err("Cancelled".to_string()),
+                    };
+                    match fetch_res {
+                        Ok(h) => {
+                            html_opt = Some(h);
+                            break;
+                        }
+                        Err(e) => {
+                            if self.stop.load(Ordering::Relaxed)
+                                || self.job_pause.load(Ordering::Relaxed)
+                                || self.is_this_ep_cancelled(actual_slug, &ep_num, single_ep)
+                            {
+                                break;
+                            }
+                            if crate::client::is_cloudflare_error(&e) {
+                                if stream_cf_error.is_none() {
+                                    stream_cf_error = Some(e.clone());
+                                }
+                                if !src_host.is_empty() {
+                                    cf_blocked_hosts.insert(src_host.clone());
+                                }
+                                break;
+                            }
+                            if attempt < 2 {
+                                tokio::select! {
+                                    _ = tokio::time::sleep(Duration::from_millis(600)) => {}
+                                    _ = self.wait_ep_cancelled_for(actual_slug, &ep_num, single_ep) => {}
+                                }
+                            } else if idx == candidate_sources.len() - 1 {
+                                self.log(
+                                    "warn",
+                                    &format!(
+                                        "Episode {}: could not load stream page: {}",
+                                        ep_num, e
+                                    ),
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                }
+
+                if let Some(ref html) = html_opt {
+                    if let Some(m3u8) = kwik::extract_m3u8_from_kwik(html) {
+                        resolved_stream = Some(((*src).clone(), m3u8));
+                        break;
+                    }
+                }
+            }
+        }
+
+        if self.stop.load(Ordering::Relaxed) || self.job_pause.load(Ordering::Relaxed) {
+            if self.job_pause.load(Ordering::Relaxed) {
+                self.handle_ep_paused(actual_slug, &ep_num).await;
+            }
+            self.take_this_ep_cancelled(actual_slug, &ep_num, single_ep);
+            outcome.break_job = true;
+            return outcome;
+        }
+        if self.take_this_ep_cancelled(actual_slug, &ep_num, single_ep) {
+            self.handle_ep_paused(actual_slug, &ep_num).await;
+            return outcome;
+        }
+
+        let (chosen_source, m3u8_url) = match resolved_stream {
+            Some((s, u)) => (Some(s), u),
+            None => {
+                if let Some(cf_err) = stream_cf_error {
+                    self.pause_for_cloudflare(
+                        actual_slug,
+                        &ctx.anime_title,
+                        Some(&ep_num),
+                        &cf_err,
+                    )
+                    .await;
+                    outcome.break_job = true;
+                    return outcome;
+                }
+                self.log(
+                    "warn",
+                    &format!("Episode {}: stream resolver did not find playlist.", ep_num),
+                )
+                .await;
+                outcome.failures += 1;
+                self.finish_ep_in_state_and_queue(
+                    actual_slug,
+                    &ep_num,
+                    false,
+                    Some("Stream resolver did not find playlist"),
+                    None,
+                )
+                .await;
+                return outcome;
+            }
+        };
+
+        if ctx.list_only {
+            self.log("info", &format!("Playlist: {}", m3u8_url)).await;
+            self.finish_ep_in_state_and_queue(actual_slug, &ep_num, true, None, Some(m3u8_url))
+                .await;
+            outcome.succeeded = true;
+            return outcome;
+        }
+
+        let is_dub = chosen_source
+            .as_ref()
+            .map(|s| audio_track_matches(&s.audio, "eng"))
+            .unwrap_or_else(|| {
+                audio_track_matches(&effective_audio, "eng")
+                    || audio_track_matches(&target_ep_audio, "eng")
+                    || ctx.anime_is_dub
+            });
+
+        let base_dir = if ctx.use_app_ext_dir.load(Ordering::Relaxed) {
+            ctx.app_ext_dir.clone()
+        } else {
+            ctx.anime_dir.clone()
+        };
+        let filename = episode_filename(&ep_num, is_dub);
+        let final_file = base_dir.join(&filename);
+        if final_file
+            .metadata()
+            .map(|m| m.is_file() && m.len() > 0)
+            .unwrap_or(false)
+            && !ctx.replace
+        {
+            self.log(
+                "info",
+                &format!(
+                    "Episode {} already exists ({}); skipping (enable Replace existing to replace).",
+                    ep_num, filename
+                ),
+            )
+            .await;
+            self.finish_ep_in_state_and_queue(actual_slug, &ep_num, true, None, None)
+                .await;
+            outcome.succeeded = true;
+            return outcome;
+        }
+
+        let size_info = chosen_source
+            .as_ref()
+            .and_then(|s| s.filesize.as_ref())
+            .map(|sz| format!(" ({})", sz))
+            .unwrap_or_default();
+
+        self.log(
+            "info",
+            &format!(
+                "Downloading Episode {}{} with {} fragments...",
+                ep_num, size_info, ctx.fragments
+            ),
+        )
+        .await;
+
+        let cache_key = format!("{}:{}:{}", actual_slug, ep_num, is_dub);
+        let this_ep_stop = Arc::new(AtomicBool::new(false));
+        let watcher = self.spawn_ep_stop_watcher_for(
+            this_ep_stop.clone(),
+            actual_slug.clone(),
+            ep_num.clone(),
+            single_ep,
+        );
+        let (progress_task, progress_cb) =
+            self.spawn_progress_relay(actual_slug.clone(), ep_num.clone());
+
+        // Prefetch the next queued episode's metadata when running sequentially.
+        if single_ep {
+            let next_queued_id = {
+                let q = self.queue.lock().await;
+                q.iter().find(|e| e.slug == *actual_slug).and_then(|entry| {
+                    entry
+                        .episode_items
+                        .iter()
+                        .find(|i| i.status == "queued")
+                        .map(|i| i.ep_id.clone())
+                })
+            };
+            if let Some(next_id) = next_queued_id {
+                let next_target = ctx
+                    .releases
+                    .iter()
+                    .find(|e| {
+                        let ep_str = match &e.episode {
+                            serde_json::Value::Number(n) => n.to_string(),
+                            serde_json::Value::String(s) => s.clone(),
+                            _ => String::new(),
+                        };
+                        ep_matches(&ep_str, &next_id)
+                            && audio_matches_pref(&e.audio, &ctx.job_audio)
+                    })
+                    .or_else(|| {
+                        ctx.releases.iter().find(|e| {
+                            let ep_str = match &e.episode {
+                                serde_json::Value::Number(n) => n.to_string(),
+                                serde_json::Value::String(s) => s.clone(),
+                                _ => String::new(),
+                            };
+                            ep_matches(&ep_str, &next_id)
+                        })
+                    });
+                if let Some(next_rel) = next_target {
+                    let next_rel_audio = next_rel.audio.trim().to_lowercase();
+                    let next_eff_audio = if !ctx.job_audio.is_empty() {
+                        ctx.job_audio.clone()
+                    } else if next_rel_audio == "eng" || next_rel_audio == "dub" || ctx.anime_is_dub
+                    {
+                        "eng".to_string()
+                    } else if next_rel_audio == "jpn" || next_rel_audio == "sub" {
+                        "jpn".to_string()
+                    } else {
+                        String::new()
+                    };
+                    let next_is_dub = audio_track_matches(&next_eff_audio, "eng")
+                        || audio_track_matches(&next_rel_audio, "eng")
+                        || ctx.anime_is_dub;
+                    let next_file = base_dir.join(episode_filename(&next_id, next_is_dub));
+                    if ctx.replace || !next_file.exists() {
+                        let pf_client = ctx.client.clone();
+                        let pf_slug = actual_slug.clone();
+                        let pf_session = next_rel.session.clone();
+                        let pf_cfg = current_cfg.clone();
+                        let pf_res = ctx.resolution.clone();
+                        let pf_stop = self.stop.clone();
+                        let pf_job_pause = self.job_pause.clone();
+                        let pf_handle = tokio::spawn(async move {
+                            if pf_stop.load(Ordering::Relaxed)
+                                || pf_job_pause.load(Ordering::Relaxed)
+                            {
+                                return None;
+                            }
+                            let sources =
+                                api::play_sources(&pf_client, &pf_slug, &pf_session, &pf_cfg)
+                                    .await
+                                    .ok()?;
+                            let candidates =
+                                select_candidate_sources(&sources, &pf_res, &next_eff_audio);
+                            for src in candidates {
+                                if pf_stop.load(Ordering::Relaxed)
+                                    || pf_job_pause.load(Ordering::Relaxed)
+                                {
+                                    return None;
+                                }
+                                if let Ok(html) = pf_client
+                                    .fetch(&src.url, Some("https://animepahe.pw/"), &pf_cfg)
+                                    .await
+                                {
+                                    if let Some(m3u8) = kwik::extract_m3u8_from_kwik(&html) {
+                                        let chosen = (*src).clone();
+                                        return Some((sources, chosen, m3u8));
+                                    }
+                                }
+                            }
+                            None
+                        });
+                        outcome.prefetched_next = Some((next_id, pf_handle));
+                    }
+                }
+            }
+        }
+
+        let stream_referer = chosen_source
+            .as_ref()
+            .map(|s| kwik::referer_for_embed(&s.url))
+            .unwrap_or_else(|| "https://kwik.cx/".to_string());
+
+        let manifest_fetch_res = tokio::select! {
+            res = fetch_manifest_via_client(
+                &ctx.client,
+                &m3u8_url,
+                &stream_referer,
+                &current_cfg,
+            ) => res,
+            _ = self.wait_ep_cancelled_for(actual_slug, &ep_num, single_ep) => Err("Cancelled".to_string()),
+        };
+
+        if self.stop.load(Ordering::Relaxed) {
+            watcher.abort();
+            progress_task.abort();
+            self.take_this_ep_cancelled(actual_slug, &ep_num, single_ep);
+            outcome.break_job = true;
+            return outcome;
+        }
+        if self.job_pause.load(Ordering::Relaxed) {
+            watcher.abort();
+            progress_task.abort();
+            self.handle_ep_paused(actual_slug, &ep_num).await;
+            self.take_this_ep_cancelled(actual_slug, &ep_num, single_ep);
+            outcome.break_job = true;
+            return outcome;
+        }
+        if self.take_this_ep_cancelled(actual_slug, &ep_num, single_ep) {
+            watcher.abort();
+            progress_task.abort();
+            self.handle_ep_paused(actual_slug, &ep_num).await;
+            self.log(
+                "info",
+                &format!("Episode {} paused — continuing remaining queue.", ep_num),
+            )
+            .await;
+            return outcome;
+        }
+
+        let (dl_url, dl_manifest) = match manifest_fetch_res {
+            Ok((body, url)) => (url, Some(body)),
+            Err(e) => {
+                eprintln!(
+                    "[Runner] Browser-like manifest fetch failed ({}), falling back to direct fetch",
+                    e
+                );
+                (m3u8_url.clone(), None)
+            }
+        };
+
+        let browser_ctx = BrowserFetchContext {
+            client: ctx.client.clone(),
+            cfg: current_cfg.clone(),
+        };
+
+        let mut dl_res = ctx
+            .downloader
+            .download_stream_with_context(
+                DownloadConfig {
+                    m3u8_url: dl_url.clone(),
+                    referer: Some(stream_referer.clone()),
+                    dest_path: final_file.clone(),
+                    cache_key: Some(cache_key.clone()),
+                    replace_existing: ctx.replace,
+                    concurrency: ctx.fragments,
+                    stop_signal: this_ep_stop.clone(),
+                    pause_signal: self.pause.clone(),
+                    pause_notify: self.pause_notify.clone(),
+                    progress_cb,
+                },
+                dl_manifest.clone(),
+                Some(browser_ctx.clone()),
+            )
+            .await;
+
+        watcher.abort();
+        progress_task.abort();
+
+        let finished_ok = dl_res.is_ok();
+
+        if self.stop.load(Ordering::Relaxed) {
+            self.take_this_ep_cancelled(actual_slug, &ep_num, single_ep);
+            outcome.break_job = true;
+            return outcome;
+        }
+        if !finished_ok && self.job_pause.load(Ordering::Relaxed) {
+            self.handle_ep_paused(actual_slug, &ep_num).await;
+            self.take_this_ep_cancelled(actual_slug, &ep_num, single_ep);
+            outcome.break_job = true;
+            return outcome;
+        }
+        if !finished_ok && self.take_this_ep_cancelled(actual_slug, &ep_num, single_ep) {
+            self.handle_ep_paused(actual_slug, &ep_num).await;
+            self.log(
+                "info",
+                &format!("Episode {} paused — continuing remaining queue.", ep_num),
+            )
+            .await;
+            return outcome;
+        }
+
+        if let Err(ref e) = dl_res {
+            let err_lower = e.to_lowercase();
+            if (err_lower.contains("operation not permitted")
+                || err_lower.contains("permission denied")
+                || err_lower.contains("failed to create destination folder")
+                || err_lower.contains("replacing output file failed"))
+                && base_dir != ctx.app_ext_dir
+            {
+                self.log(
+                    "warn",
+                    &format!(
+                        "Storage write to '{}' failed ({}). Retrying with app storage '{}'...",
+                        base_dir.display(),
+                        e,
+                        ctx.app_ext_dir.display()
+                    ),
+                )
+                .await;
+                let fallback_file = ctx.app_ext_dir.join(&filename);
+                let retry_watcher = self.spawn_ep_stop_watcher_for(
+                    this_ep_stop.clone(),
+                    actual_slug.clone(),
+                    ep_num.clone(),
+                    single_ep,
+                );
+                let (retry_progress_task, retry_progress_cb) =
+                    self.spawn_progress_relay(actual_slug.clone(), ep_num.clone());
+                dl_res = ctx
+                    .downloader
+                    .download_stream_with_context(
+                        DownloadConfig {
+                            m3u8_url: dl_url.clone(),
+                            referer: Some(stream_referer.clone()),
+                            dest_path: fallback_file.clone(),
+                            cache_key: Some(cache_key.clone()),
+                            replace_existing: ctx.replace,
+                            concurrency: ctx.fragments,
+                            stop_signal: this_ep_stop.clone(),
+                            pause_signal: self.pause.clone(),
+                            pause_notify: self.pause_notify.clone(),
+                            progress_cb: retry_progress_cb,
+                        },
+                        dl_manifest.clone(),
+                        Some(browser_ctx.clone()),
+                    )
+                    .await;
+                retry_watcher.abort();
+                retry_progress_task.abort();
+                if dl_res.is_ok() {
+                    ctx.use_app_ext_dir.store(true, Ordering::Relaxed);
+                }
+            } else if !self.stop.load(Ordering::Relaxed)
+                && !self.is_this_ep_cancelled(actual_slug, &ep_num, single_ep)
+                && !self.job_pause.load(Ordering::Relaxed)
+            {
+                self.log(
+                    "warn",
+                    &format!(
+                        "Episode {} download encountered an interruption ({}). Resuming remaining fragments...",
+                        ep_num, e
+                    ),
+                )
+                .await;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(1500)) => {}
+                    _ = self.wait_ep_cancelled_for(actual_slug, &ep_num, single_ep) => {}
+                }
+                if self.stop.load(Ordering::Relaxed) {
+                    self.take_this_ep_cancelled(actual_slug, &ep_num, single_ep);
+                    outcome.break_job = true;
+                    return outcome;
+                }
+                if self.job_pause.load(Ordering::Relaxed) {
+                    self.handle_ep_paused(actual_slug, &ep_num).await;
+                    self.take_this_ep_cancelled(actual_slug, &ep_num, single_ep);
+                    outcome.break_job = true;
+                    return outcome;
+                }
+                if self.take_this_ep_cancelled(actual_slug, &ep_num, single_ep) {
+                    self.handle_ep_paused(actual_slug, &ep_num).await;
+                    return outcome;
+                }
+
+                let mut retry_m3u8 = m3u8_url.clone();
+                let mut retry_referer = stream_referer.clone();
+                if let Some(ref src) = chosen_source {
+                    let refreshed = tokio::select! {
+                        res = ctx.client.fetch(&src.url, Some("https://animepahe.pw/"), &current_cfg) => res,
+                        _ = self.wait_ep_cancelled_for(actual_slug, &ep_num, single_ep) => Err("Cancelled".to_string()),
+                    };
+                    let mut got_fresh = false;
+                    if let Ok(ref html) = refreshed {
+                        if let Some(fresh_m3u8) = kwik::extract_m3u8_from_kwik(html) {
+                            retry_m3u8 = fresh_m3u8;
+                            retry_referer = kwik::referer_for_embed(&src.url);
+                            got_fresh = true;
+                        }
+                    }
+                    if !got_fresh
+                        && !self.stop.load(Ordering::Relaxed)
+                        && !self.is_this_ep_cancelled(actual_slug, &ep_num, single_ep)
+                        && !self.job_pause.load(Ordering::Relaxed)
+                    {
+                        for alt in candidate_sources.iter().skip(1) {
+                            if !ctx.resolution.trim().is_empty()
+                                && alt.resolution != ctx.resolution.trim()
+                            {
+                                continue;
+                            }
+                            let alt_res = tokio::select! {
+                                res = ctx.client.fetch(&alt.url, Some("https://animepahe.pw/"), &current_cfg) => res,
+                                _ = self.wait_ep_cancelled_for(actual_slug, &ep_num, single_ep) => Err("Cancelled".to_string()),
+                            };
+                            if let Ok(ref html) = alt_res {
+                                if let Some(fresh_m3u8) = kwik::extract_m3u8_from_kwik(html) {
+                                    retry_m3u8 = fresh_m3u8;
+                                    retry_referer = kwik::referer_for_embed(&alt.url);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if self.stop.load(Ordering::Relaxed) {
+                    self.take_this_ep_cancelled(actual_slug, &ep_num, single_ep);
+                    outcome.break_job = true;
+                    return outcome;
+                }
+                if self.job_pause.load(Ordering::Relaxed) {
+                    self.handle_ep_paused(actual_slug, &ep_num).await;
+                    self.take_this_ep_cancelled(actual_slug, &ep_num, single_ep);
+                    outcome.break_job = true;
+                    return outcome;
+                }
+                if self.take_this_ep_cancelled(actual_slug, &ep_num, single_ep) {
+                    self.handle_ep_paused(actual_slug, &ep_num).await;
+                    return outcome;
+                }
+
+                let retry_concurrency = (ctx.fragments / 2).max(1);
+                let retry_watcher = self.spawn_ep_stop_watcher_for(
+                    this_ep_stop.clone(),
+                    actual_slug.clone(),
+                    ep_num.clone(),
+                    single_ep,
+                );
+                let retry_manifest_res = tokio::select! {
+                    res = fetch_manifest_via_client(
+                        &ctx.client,
+                        &retry_m3u8,
+                        &retry_referer,
+                        &current_cfg,
+                    ) => res,
+                    _ = self.wait_ep_cancelled_for(actual_slug, &ep_num, single_ep) => Err("Cancelled".to_string()),
+                };
+                if self.stop.load(Ordering::Relaxed) {
+                    retry_watcher.abort();
+                    self.take_this_ep_cancelled(actual_slug, &ep_num, single_ep);
+                    outcome.break_job = true;
+                    return outcome;
+                }
+                if self.job_pause.load(Ordering::Relaxed) {
+                    retry_watcher.abort();
+                    self.handle_ep_paused(actual_slug, &ep_num).await;
+                    self.take_this_ep_cancelled(actual_slug, &ep_num, single_ep);
+                    outcome.break_job = true;
+                    return outcome;
+                }
+                if self.take_this_ep_cancelled(actual_slug, &ep_num, single_ep) {
+                    retry_watcher.abort();
+                    self.handle_ep_paused(actual_slug, &ep_num).await;
+                    return outcome;
+                }
+                let (retry_url, manifest_for_attempt) = match retry_manifest_res {
+                    Ok((body, url)) => (url, Some(body)),
+                    Err(_) => (retry_m3u8.clone(), None),
+                };
+                let retry_browser_ctx = BrowserFetchContext {
+                    client: ctx.client.clone(),
+                    cfg: current_cfg.clone(),
+                };
+                let (retry_progress_task, retry_progress_cb) =
+                    self.spawn_progress_relay(actual_slug.clone(), ep_num.clone());
+                dl_res = ctx
+                    .downloader
+                    .download_stream_with_context(
+                        DownloadConfig {
+                            m3u8_url: retry_url,
+                            referer: Some(retry_referer),
+                            dest_path: final_file.clone(),
+                            cache_key: Some(cache_key.clone()),
+                            replace_existing: false, // Resume cached fragments!
+                            concurrency: retry_concurrency,
+                            stop_signal: this_ep_stop.clone(),
+                            pause_signal: self.pause.clone(),
+                            pause_notify: self.pause_notify.clone(),
+                            progress_cb: retry_progress_cb,
+                        },
+                        manifest_for_attempt,
+                        Some(retry_browser_ctx),
+                    )
+                    .await;
+                retry_watcher.abort();
+                retry_progress_task.abort();
+            }
+        }
+
+        if self.stop.load(Ordering::Relaxed) {
+            self.take_this_ep_cancelled(actual_slug, &ep_num, single_ep);
+            outcome.break_job = true;
+            return outcome;
+        }
+        if dl_res.is_err() && self.job_pause.load(Ordering::Relaxed) {
+            self.handle_ep_paused(actual_slug, &ep_num).await;
+            self.take_this_ep_cancelled(actual_slug, &ep_num, single_ep);
+            outcome.break_job = true;
+            return outcome;
+        }
+        if dl_res.is_err() && self.take_this_ep_cancelled(actual_slug, &ep_num, single_ep) {
+            self.handle_ep_paused(actual_slug, &ep_num).await;
+            self.log(
+                "info",
+                &format!("Episode {} paused — continuing remaining queue.", ep_num),
+            )
+            .await;
+            return outcome;
+        }
+
+        match dl_res {
+            Ok(_) => {
+                self.log(
+                    "info",
+                    &format!("Episode {} successfully downloaded.", ep_num),
+                )
+                .await;
+                self.finish_ep_in_state_and_queue(actual_slug, &ep_num, true, None, None)
+                    .await;
+                outcome.succeeded = true;
+            }
+            Err(e) => {
+                self.log(
+                    "error",
+                    &format!("Episode {} download failed: {}", ep_num, e),
+                )
+                .await;
+                outcome.failures += 1;
+                self.finish_ep_in_state_and_queue(actual_slug, &ep_num, false, Some(&e), None)
+                    .await;
+            }
+        }
+
+        outcome
     }
 
     async fn run_job(&self, spec: JobSpec) {
         let _run_guard = RunGuard {
             state: self.state.clone(),
             pump_notify: self.pump_notify.clone(),
+            state_rev: self.state_rev.clone(),
         };
         let JobSpec {
             client,
@@ -2463,7 +4061,8 @@ impl RunnerHelper {
             replace,
             list_only,
             fragments,
-            mut anime_dir,
+            concurrent_episodes,
+            anime_dir,
             app_ext_dir,
             storage_warning,
             cfg,
@@ -2563,6 +4162,18 @@ impl RunnerHelper {
             }
         };
 
+        let title_lower = anime_title.to_lowercase();
+        let anime_is_dub = title_lower.contains("(dub)")
+            || title_lower.contains("[dub]")
+            || title_lower.ends_with(" dub")
+            || title_lower.contains(" dub ");
+
+        let job_audio = if audio.trim().is_empty() && anime_is_dub {
+            "eng".to_string()
+        } else {
+            audio.clone()
+        };
+
         let is_wildcard = requested_episodes.iter().any(|s| s == "*");
         let mut episode_numbers = Vec::new();
         if !fetch_failed
@@ -2570,13 +4181,13 @@ impl RunnerHelper {
             && !self.job_pause.load(Ordering::Relaxed)
         {
             if is_wildcard {
-                let has_audio_match = !audio.trim().is_empty()
+                let has_audio_match = !job_audio.trim().is_empty()
                     && releases
                         .iter()
-                        .any(|e| audio_matches_pref(&e.audio, &audio));
+                        .any(|e| audio_matches_pref(&e.audio, &job_audio));
                 let mut seen = std::collections::HashSet::new();
                 for item in &releases {
-                    if has_audio_match && !audio_matches_pref(&item.audio, &audio) {
+                    if has_audio_match && !audio_matches_pref(&item.audio, &job_audio) {
                         continue;
                     }
                     let ep_str = match &item.episode {
@@ -2589,6 +4200,7 @@ impl RunnerHelper {
                     }
                 }
             } else {
+                let mut seen = std::collections::HashSet::new();
                 for req in &requested_episodes {
                     if let Some((start_str, end_str)) = req.split_once('-') {
                         match (
@@ -2607,7 +4219,10 @@ impl RunnerHelper {
                                     .await;
                                 } else {
                                     for n in start..=end {
-                                        episode_numbers.push(n.to_string());
+                                        let ep_str = n.to_string();
+                                        if seen.insert(ep_str.clone()) {
+                                            episode_numbers.push(ep_str);
+                                        }
                                     }
                                 }
                             }
@@ -2618,9 +4233,13 @@ impl RunnerHelper {
                                 )
                                 .await;
                             }
-                            _ => episode_numbers.push(req.clone()),
+                            _ => {
+                                if seen.insert(req.clone()) {
+                                    episode_numbers.push(req.clone());
+                                }
+                            }
                         }
-                    } else {
+                    } else if seen.insert(req.clone()) {
                         episode_numbers.push(req.clone());
                     }
                 }
@@ -2683,797 +4302,237 @@ impl RunnerHelper {
             self.queue_persist().await;
         }
 
-        let downloader = HlsDownloader::new(Some(&cfg.ua));
+        let effective_concurrency = if list_only {
+            1
+        } else {
+            concurrent_episodes.clamp(1, crate::config::MAX_CONCURRENT_EPISODES)
+        };
+        let worker_ctx = EpisodeWorkerCtx {
+            client: client.clone(),
+            downloader: Arc::new(HlsDownloader::new(Some(&cfg.ua))),
+            releases: Arc::new(releases),
+            actual_slug: actual_slug.clone(),
+            anime_title: anime_title.clone(),
+            resolution: resolution.clone(),
+            job_audio,
+            anime_is_dub,
+            replace,
+            list_only,
+            fragments,
+            anime_dir,
+            app_ext_dir,
+            use_app_ext_dir: Arc::new(AtomicBool::new(false)),
+            single_ep_mode: effective_concurrency == 1,
+            fast_skip_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
         let mut failures = 0;
+        let mut consecutive_ep_failures: u32 = 0;
+        const MAX_CONSECUTIVE_EP_FAILURES: u32 = 5;
+        let mut prefetched_next: Option<(String, EpPrefetchHandle)> = None;
 
         if !fetch_failed {
-            loop {
-                while self.pause.load(Ordering::Relaxed)
-                    && !self.stop.load(Ordering::Relaxed)
-                    && !self.job_pause.load(Ordering::Relaxed)
-                {
-                    tokio::select! {
-                        _ = self.pause_notify.notified() => {}
-                        _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+            if effective_concurrency <= 1 {
+                loop {
+                    while self.pause.load(Ordering::Relaxed)
+                        && !self.stop.load(Ordering::Relaxed)
+                        && !self.job_pause.load(Ordering::Relaxed)
+                    {
+                        tokio::select! {
+                            _ = self.pause_notify.notified() => {}
+                            _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                        }
                     }
-                }
 
-                if self.stop.load(Ordering::Relaxed) {
-                    self.log("warn", "Download job cancelled by user.").await;
-                    break;
-                }
-                if self.job_pause.load(Ordering::Relaxed) {
-                    break;
-                }
+                    if self.stop.load(Ordering::Relaxed) {
+                        self.log("warn", "Download job cancelled by user.").await;
+                        break;
+                    }
+                    if self.job_pause.load(Ordering::Relaxed) {
+                        break;
+                    }
 
-                // Atomically pick the next queued episode and mark it downloading.
-                let next_ep = {
-                    let mut q = self.queue.lock().await;
-                    if let Some(entry) = q.iter_mut().find(|e| e.slug == actual_slug) {
-                        if let Some(item) = entry
-                            .episode_items
-                            .iter_mut()
-                            .find(|i| i.status == "queued")
-                        {
-                            self.ep_cancel.store(false, Ordering::Relaxed);
-                            item.status = "downloading".to_string();
-                            item.error.clear();
-                            Some((item.ep_id.clone(), item.percent, item.size.clone()))
+                    let next_ep = {
+                        let mut q = self.queue.lock().await;
+                        if let Some(entry) = q.iter_mut().find(|e| e.slug == actual_slug) {
+                            if let Some(item) = entry
+                                .episode_items
+                                .iter_mut()
+                                .find(|i| i.status == "queued")
+                            {
+                                self.ep_cancel.store(false, Ordering::Relaxed);
+                                item.status = "downloading".to_string();
+                                item.error.clear();
+                                Some((item.ep_id.clone(), item.percent, item.size.clone()))
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         }
-                    } else {
-                        None
-                    }
-                };
-
-                let (ep_num, prev_pct, prev_size) = match next_ep {
-                    Some(ep) => ep,
-                    None => {
-                        break;
-                    }
-                };
-
-                {
-                    let mut st = self.state.lock().await;
-                    st.episodes.current = Some(ep_num.clone());
-                    st.progress = ProgressState {
-                        percent: if prev_pct > 0.0 { Some(prev_pct) } else { None },
-                        size: if prev_size.is_empty() {
-                            None
-                        } else {
-                            Some(prev_size)
-                        },
-                        ..ProgressState::default()
                     };
-                }
 
-                self.log("info", &format!("Processing Episode {}...", ep_num))
-                    .await;
+                    let (ep_num, prev_pct, prev_size) = match next_ep {
+                        Some(ep) => ep,
+                        None => break,
+                    };
 
-                let target_ep = releases
-                    .iter()
-                    .find(|e| {
-                        let ep_str = match &e.episode {
-                            serde_json::Value::Number(n) => n.to_string(),
-                            serde_json::Value::String(s) => s.clone(),
-                            _ => String::new(),
-                        };
-                        ep_matches(&ep_str, &ep_num) && audio_matches_pref(&e.audio, &audio)
-                    })
-                    .or_else(|| {
-                        releases.iter().find(|e| {
-                            let ep_str = match &e.episode {
-                                serde_json::Value::Number(n) => n.to_string(),
-                                serde_json::Value::String(s) => s.clone(),
-                                _ => String::new(),
-                            };
-                            ep_matches(&ep_str, &ep_num)
-                        })
-                    });
-
-                let ep_session = match target_ep {
-                    Some(e) => &e.session,
-                    None => {
-                        self.log(
-                            "warn",
-                            &format!("Episode {} not found in release list.", ep_num),
+                    let outcome = self
+                        .process_single_episode(
+                            worker_ctx.clone(),
+                            ep_num,
+                            prev_pct,
+                            prev_size,
+                            prefetched_next.take(),
                         )
                         .await;
-                        failures += 1;
-                        {
-                            let mut st = self.state.lock().await;
-                            st.episodes.failed.push(ep_num.clone());
-                            st.episodes.current = None;
-                        }
-                        {
-                            let mut q = self.queue.lock().await;
-                            if let Some(entry) = q.iter_mut().find(|e| e.slug == actual_slug) {
-                                if let Some(item) =
-                                    entry.episode_items.iter_mut().find(|i| i.ep_id == ep_num)
-                                {
-                                    item.status = "failed".to_string();
-                                    item.error = "Not found in release list".to_string();
-                                }
-                            }
-                        }
-                        self.queue_persist().await;
-                        continue;
+                    failures += outcome.failures;
+                    if outcome.succeeded {
+                        consecutive_ep_failures = 0;
+                    } else if outcome.failures > 0 {
+                        consecutive_ep_failures += 1;
                     }
-                };
-
-                // Fetch play sources (cancellable on pause/stop)
-                let mut current_cfg = read_config();
-                let mut sources_res = tokio::select! {
-                    res = api::play_sources(&client, &actual_slug, ep_session, &current_cfg) => res,
-                    _ = self.wait_ep_cancelled() => Err("Cancelled".to_string()),
-                };
-
-                // If Cloudflare challenged, check if user solved Cloudflare in the background
-                if let Err(ref e) = sources_res {
-                    if crate::client::is_cloudflare_error(e) {
-                        let fresh_cfg = read_config();
-                        if fresh_cfg.cf != current_cfg.cf {
-                            current_cfg = fresh_cfg;
-                            sources_res = tokio::select! {
-                                res = api::play_sources(&client, &actual_slug, ep_session, &current_cfg) => res,
-                                _ = self.wait_ep_cancelled() => Err("Cancelled".to_string()),
-                            };
-                        }
-                    }
-                }
-                let sources = match sources_res {
-                    Ok(s) => s,
-                    Err(e) => {
-                        if self.stop.load(Ordering::Relaxed)
-                            || self.job_pause.load(Ordering::Relaxed)
-                        {
-                            if self.job_pause.load(Ordering::Relaxed) {
-                                self.handle_ep_paused(&actual_slug, &ep_num).await;
-                            }
-                            break;
-                        }
-                        if self.ep_cancel.swap(false, Ordering::Relaxed) {
-                            self.handle_ep_paused(&actual_slug, &ep_num).await;
-                            continue;
-                        }
-
-                        if crate::client::is_cloudflare_error(&e) {
-                            self.pause_for_cloudflare(
-                                &actual_slug,
-                                &anime_title,
-                                Some(&ep_num),
-                                &e,
-                            )
-                            .await;
-                            break;
-                        }
-
-                        self.log(
-                            "warn",
-                            &format!("Episode {}: could not load play page: {}", ep_num, e),
-                        )
-                        .await;
-                        failures += 1;
-                        {
-                            let mut st = self.state.lock().await;
-                            st.episodes.failed.push(ep_num.clone());
-                            st.episodes.current = None;
-                        }
-                        {
-                            let mut q = self.queue.lock().await;
-                            if let Some(entry) = q.iter_mut().find(|e| e.slug == actual_slug) {
-                                if let Some(item) =
-                                    entry.episode_items.iter_mut().find(|i| i.ep_id == ep_num)
-                                {
-                                    item.status = "failed".to_string();
-                                    item.error = e.clone();
-                                }
-                            }
-                        }
-                        self.queue_persist().await;
-                        continue;
-                    }
-                };
-
-                if self.stop.load(Ordering::Relaxed) || self.job_pause.load(Ordering::Relaxed) {
-                    if self.job_pause.load(Ordering::Relaxed) {
-                        self.handle_ep_paused(&actual_slug, &ep_num).await;
-                    }
-                    break;
-                }
-                if self.ep_cancel.swap(false, Ordering::Relaxed) {
-                    self.handle_ep_paused(&actual_slug, &ep_num).await;
-                    continue;
-                }
-
-                let candidate_sources = select_candidate_sources(&sources, &resolution, &audio);
-                if candidate_sources.is_empty() {
-                    self.log(
-                        "warn",
-                        &format!("Episode {}: no playable source found.", ep_num),
-                    )
-                    .await;
-                    failures += 1;
-                    {
-                        let mut st = self.state.lock().await;
-                        st.episodes.failed.push(ep_num.clone());
-                        st.episodes.current = None;
-                    }
-                    {
-                        let mut q = self.queue.lock().await;
-                        if let Some(entry) = q.iter_mut().find(|e| e.slug == actual_slug) {
-                            if let Some(item) =
-                                entry.episode_items.iter_mut().find(|i| i.ep_id == ep_num)
-                            {
-                                item.status = "failed".to_string();
-                                item.error = "No playable source found".to_string();
-                            }
-                        }
-                    }
-                    self.queue_persist().await;
-                    continue;
-                }
-
-                let mut resolved_stream: Option<(&PlaySource, String)> = None;
-                let mut stream_cf_error: Option<String> = None;
-                let mut cf_blocked_hosts: std::collections::HashSet<String> =
-                    std::collections::HashSet::new();
-                for (idx, src) in candidate_sources.iter().enumerate() {
-                    if self.stop.load(Ordering::Relaxed)
-                        || self.job_pause.load(Ordering::Relaxed)
-                        || self.ep_cancel.load(Ordering::Relaxed)
-                    {
+                    prefetched_next = outcome.prefetched_next;
+                    if outcome.break_job {
                         break;
                     }
-                    let src_host = url::Url::parse(&src.url)
-                        .ok()
-                        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
-                        .unwrap_or_default();
-                    if !src_host.is_empty() && cf_blocked_hosts.contains(&src_host) {
-                        continue;
-                    }
-                    let mut html_opt = None;
-                    for attempt in 1..=2 {
-                        if self.stop.load(Ordering::Relaxed)
-                            || self.job_pause.load(Ordering::Relaxed)
-                            || self.ep_cancel.load(Ordering::Relaxed)
-                        {
-                            break;
-                        }
-                        let fetch_res = tokio::select! {
-                            res = client.fetch(&src.url, Some("https://animepahe.pw/"), &cfg) => res,
-                            _ = self.wait_ep_cancelled() => Err("Cancelled".to_string()),
+                    if consecutive_ep_failures >= MAX_CONSECUTIVE_EP_FAILURES {
+                        let has_more = {
+                            let q = self.queue.lock().await;
+                            q.iter()
+                                .find(|e| e.slug == actual_slug)
+                                .map(|e| e.episode_items.iter().any(|i| i.status == "queued"))
+                                .unwrap_or(false)
                         };
-                        match fetch_res {
-                            Ok(h) => {
-                                html_opt = Some(h);
-                                break;
-                            }
-                            Err(e) => {
-                                if self.stop.load(Ordering::Relaxed)
-                                    || self.job_pause.load(Ordering::Relaxed)
-                                    || self.ep_cancel.load(Ordering::Relaxed)
-                                {
-                                    break;
-                                }
-                                if crate::client::is_cloudflare_error(&e) {
-                                    if stream_cf_error.is_none() {
-                                        stream_cf_error = Some(e.clone());
-                                    }
-                                    if !src_host.is_empty() {
-                                        cf_blocked_hosts.insert(src_host.clone());
-                                    }
-                                    break;
-                                }
-                                if attempt < 2 {
-                                    tokio::select! {
-                                        _ = tokio::time::sleep(Duration::from_millis(600)) => {}
-                                        _ = self.wait_ep_cancelled() => {}
-                                    }
-                                } else if idx == candidate_sources.len() - 1 {
-                                    self.log(
-                                        "warn",
-                                        &format!(
-                                            "Episode {}: could not load stream page: {}",
-                                            ep_num, e
-                                        ),
-                                    )
-                                    .await;
-                                }
-                            }
-                        }
-                    }
-
-                    if let Some(ref html) = html_opt {
-                        if let Some(m3u8) = kwik::extract_m3u8_from_kwik(html) {
-                            resolved_stream = Some((src, m3u8));
-                            break;
-                        }
-                    }
-                }
-
-                if self.stop.load(Ordering::Relaxed) || self.job_pause.load(Ordering::Relaxed) {
-                    if self.job_pause.load(Ordering::Relaxed) {
-                        self.handle_ep_paused(&actual_slug, &ep_num).await;
-                    }
-                    break;
-                }
-                if self.ep_cancel.swap(false, Ordering::Relaxed) {
-                    self.handle_ep_paused(&actual_slug, &ep_num).await;
-                    continue;
-                }
-
-                let (chosen_source, m3u8_url) = match resolved_stream {
-                    Some((s, u)) => (Some(s.clone()), u),
-                    None => {
-                        if let Some(cf_err) = stream_cf_error {
-                            self.pause_for_cloudflare(
+                        if has_more {
+                            self.pause_for_consecutive_failures(
                                 &actual_slug,
                                 &anime_title,
-                                Some(&ep_num),
-                                &cf_err,
+                                consecutive_ep_failures,
                             )
                             .await;
                             break;
                         }
-                        self.log(
-                            "warn",
-                            &format!("Episode {}: stream resolver did not find playlist.", ep_num),
-                        )
-                        .await;
-                        failures += 1;
-                        {
-                            let mut st = self.state.lock().await;
-                            st.episodes.failed.push(ep_num.clone());
-                            st.episodes.current = None;
-                        }
-                        {
-                            let mut q = self.queue.lock().await;
-                            if let Some(entry) = q.iter_mut().find(|e| e.slug == actual_slug) {
-                                if let Some(item) =
-                                    entry.episode_items.iter_mut().find(|i| i.ep_id == ep_num)
-                                {
-                                    item.status = "failed".to_string();
-                                    item.error =
-                                        "Stream resolver did not find playlist".to_string();
-                                }
-                            }
-                        }
-                        self.queue_persist().await;
-                        continue;
                     }
-                };
-
-                if list_only {
-                    self.log("info", &format!("Playlist: {}", m3u8_url)).await;
-                    {
-                        let mut st = self.state.lock().await;
-                        st.playlists.push(m3u8_url);
-                        st.episodes.completed.push(ep_num.clone());
-                        st.episodes.current = None;
-                    }
-                    {
-                        let mut q = self.queue.lock().await;
-                        if let Some(entry) = q.iter_mut().find(|e| e.slug == actual_slug) {
-                            if let Some(item) =
-                                entry.episode_items.iter_mut().find(|i| i.ep_id == ep_num)
-                            {
-                                item.status = "done".to_string();
-                                item.percent = 100.0;
-                            }
-                        }
-                    }
-                    self.queue_persist().await;
-                    continue;
                 }
-
-                let is_dub = chosen_source
-                    .as_ref()
-                    .map(|s| {
-                        s.audio.eq_ignore_ascii_case("eng") || s.audio.eq_ignore_ascii_case("dub")
-                    })
-                    .unwrap_or_else(|| {
-                        audio.eq_ignore_ascii_case("eng") || audio.eq_ignore_ascii_case("dub")
-                    });
-
-                let filename = episode_filename(&ep_num, is_dub);
-                let final_file = anime_dir.join(&filename);
-                if final_file.exists() && !replace {
-                    self.log(
-                        "info",
-                        &format!(
-                            "Episode {} already exists ({}); skipping (enable Replace existing to replace).",
-                            ep_num, filename
-                        ),
-                    )
-                    .await;
-                    {
-                        let mut st = self.state.lock().await;
-                        st.episodes.completed.push(ep_num.clone());
-                        st.episodes.current = None;
-                    }
-                    {
-                        let mut q = self.queue.lock().await;
-                        if let Some(entry) = q.iter_mut().find(|e| e.slug == actual_slug) {
-                            if let Some(item) =
-                                entry.episode_items.iter_mut().find(|i| i.ep_id == ep_num)
-                            {
-                                item.status = "done".to_string();
-                                item.percent = 100.0;
-                            }
-                        }
-                    }
-                    self.queue_persist().await;
-                    continue;
-                }
-
-                let size_info = chosen_source
-                    .as_ref()
-                    .and_then(|s| s.filesize.as_ref())
-                    .map(|sz| format!(" ({})", sz))
-                    .unwrap_or_default();
-
+            } else {
                 self.log(
                     "info",
                     &format!(
-                        "Downloading Episode {}{} with {} fragments...",
-                        ep_num, size_info, fragments
+                        "Downloading up to {} episodes simultaneously.",
+                        effective_concurrency
                     ),
                 )
                 .await;
+                let mut in_flight: tokio::task::JoinSet<EpisodeWorkerOutcome> =
+                    tokio::task::JoinSet::new();
 
-                let cache_key = format!("{}:{}:{}", actual_slug, ep_num, is_dub);
-                let this_ep_stop = Arc::new(AtomicBool::new(false));
-                let watcher = self.spawn_ep_stop_watcher(this_ep_stop.clone());
-
-                let state_for_cb = self.state.clone();
-                let ep_id_cb = ep_num.clone();
-                let pause_for_dl = self.pause.clone();
-                let pause_notify_for_dl = self.pause_notify.clone();
-                let max_pct_bits = Arc::new(AtomicU64::new(0));
-
-                let mut dl_res = downloader
-                    .download_stream(DownloadConfig {
-                        m3u8_url: m3u8_url.clone(),
-                        referer: Some("https://kwik.cx/".to_string()),
-                        dest_path: final_file.clone(),
-                        cache_key: Some(cache_key.clone()),
-                        replace_existing: replace,
-                        concurrency: fragments,
-                        stop_signal: this_ep_stop.clone(),
-                        pause_signal: pause_for_dl,
-                        pause_notify: pause_notify_for_dl,
-                        progress_cb: move |update: ProgressUpdate| {
-                            let st_clone = state_for_cb.clone();
-                            let ep_id_inner = ep_id_cb.clone();
-                            let max_bits = max_pct_bits.clone();
-                            let new_pct = update.percent;
-                            let mut prev_bits = max_bits.load(Ordering::Relaxed);
-                            while new_pct > f64::from_bits(prev_bits) {
-                                match max_bits.compare_exchange_weak(
-                                    prev_bits,
-                                    new_pct.to_bits(),
-                                    Ordering::Relaxed,
-                                    Ordering::Relaxed,
-                                ) {
-                                    Ok(_) => break,
-                                    Err(b) => prev_bits = b,
-                                }
-                            }
-                            let monotonic_pct = f64::from_bits(max_bits.load(Ordering::Relaxed));
-                            tokio::spawn(async move {
-                                let mut st = st_clone.lock().await;
-                                if st.running
-                                    && st.episodes.current.as_deref() == Some(ep_id_inner.as_str())
-                                {
-                                    st.progress.percent = Some(monotonic_pct);
-                                    st.progress.size = Some(update.size_str);
-                                    st.progress.speed = Some(update.speed_str);
-                                    st.progress.eta = Some(update.eta_str);
-                                    st.progress.file = Some(update.file_name);
-                                }
-                            });
-                        },
-                    })
-                    .await;
-
-                watcher.abort();
-
-                if self.stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                if self.job_pause.load(Ordering::Relaxed) {
-                    self.handle_ep_paused(&actual_slug, &ep_num).await;
-                    break;
-                }
-                if self.ep_cancel.swap(false, Ordering::Relaxed) {
-                    self.handle_ep_paused(&actual_slug, &ep_num).await;
-                    self.log(
-                        "info",
-                        &format!("Episode {} paused — starting next queued episode.", ep_num),
-                    )
-                    .await;
-                    continue;
-                }
-
-                if let Err(ref e) = dl_res {
-                    let err_lower = e.to_lowercase();
-                    if (err_lower.contains("operation not permitted")
-                        || err_lower.contains("permission denied")
-                        || err_lower.contains("failed to create destination folder")
-                        || err_lower.contains("replacing output file failed"))
-                        && anime_dir != app_ext_dir
-                    {
-                        self.log(
-                            "warn",
-                            &format!(
-                                "Storage write to '{}' failed ({}). Retrying with app storage '{}'...",
-                                anime_dir.display(),
-                                e,
-                                app_ext_dir.display()
-                            ),
-                        )
-                        .await;
-                        let fallback_file = app_ext_dir.join(&filename);
-                        let state_for_retry = self.state.clone();
-                        let ep_id_cb = ep_num.clone();
-                        let max_pct_bits = Arc::new(AtomicU64::new(0));
-                        let retry_watcher = self.spawn_ep_stop_watcher(this_ep_stop.clone());
-                        dl_res = downloader
-                            .download_stream(DownloadConfig {
-                                m3u8_url: m3u8_url.clone(),
-                                referer: Some("https://kwik.cx/".to_string()),
-                                dest_path: fallback_file.clone(),
-                                cache_key: Some(cache_key.clone()),
-                                replace_existing: replace,
-                                concurrency: fragments,
-                                stop_signal: this_ep_stop.clone(),
-                                pause_signal: self.pause.clone(),
-                                pause_notify: self.pause_notify.clone(),
-                                progress_cb: move |update: ProgressUpdate| {
-                                    let st_clone = state_for_retry.clone();
-                                    let ep_id_inner = ep_id_cb.clone();
-                                    let max_bits = max_pct_bits.clone();
-                                    let new_pct = update.percent;
-                                    let mut prev_bits = max_bits.load(Ordering::Relaxed);
-                                    while new_pct > f64::from_bits(prev_bits) {
-                                        match max_bits.compare_exchange_weak(
-                                            prev_bits,
-                                            new_pct.to_bits(),
-                                            Ordering::Relaxed,
-                                            Ordering::Relaxed,
-                                        ) {
-                                            Ok(_) => break,
-                                            Err(b) => prev_bits = b,
-                                        }
-                                    }
-                                    let monotonic_pct =
-                                        f64::from_bits(max_bits.load(Ordering::Relaxed));
-                                    tokio::spawn(async move {
-                                        let mut st = st_clone.lock().await;
-                                        if st.running
-                                            && st.episodes.current.as_deref()
-                                                == Some(ep_id_inner.as_str())
-                                        {
-                                            st.progress.percent = Some(monotonic_pct);
-                                            st.progress.size = Some(update.size_str);
-                                            st.progress.speed = Some(update.speed_str);
-                                            st.progress.eta = Some(update.eta_str);
-                                            st.progress.file = Some(update.file_name);
-                                        }
-                                    });
-                                },
-                            })
-                            .await;
-                        retry_watcher.abort();
-                        if dl_res.is_ok() {
-                            anime_dir = app_ext_dir.clone();
-                        }
-                    } else if !self.stop.load(Ordering::Relaxed)
-                        && !self.ep_cancel.load(Ordering::Relaxed)
+                loop {
+                    while self.pause.load(Ordering::Relaxed)
+                        && !self.stop.load(Ordering::Relaxed)
                         && !self.job_pause.load(Ordering::Relaxed)
+                        && in_flight.is_empty()
                     {
-                        // Automatic retry: refresh stream URL (or try alternate compatible
-                        // mirror if needed) and resume cached fragments with halved concurrency.
-                        self.log(
-                            "warn",
-                            &format!(
-                                "Episode {} download encountered an interruption ({}). Resuming remaining fragments...",
-                                ep_num, e
-                            ),
-                        )
-                        .await;
                         tokio::select! {
-                            _ = tokio::time::sleep(Duration::from_millis(1500)) => {}
-                            _ = self.wait_ep_cancelled() => {}
+                            _ = self.pause_notify.notified() => {}
+                            _ = tokio::time::sleep(Duration::from_millis(200)) => {}
                         }
-                        if self.stop.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        if self.job_pause.load(Ordering::Relaxed) {
-                            self.handle_ep_paused(&actual_slug, &ep_num).await;
-                            break;
-                        }
-                        if self.ep_cancel.swap(false, Ordering::Relaxed) {
-                            self.handle_ep_paused(&actual_slug, &ep_num).await;
-                            continue;
-                        }
+                    }
 
-                        let mut retry_m3u8 = m3u8_url.clone();
-                        if let Some(ref src) = chosen_source {
-                            let refreshed = tokio::select! {
-                                res = client.fetch(&src.url, Some("https://animepahe.pw/"), &cfg) => res,
-                                _ = self.wait_ep_cancelled() => Err("Cancelled".to_string()),
+                    let stopping = self.stop.load(Ordering::Relaxed)
+                        || self.job_pause.load(Ordering::Relaxed)
+                        || self.pause.load(Ordering::Relaxed);
+
+                    while !stopping && in_flight.len() < effective_concurrency {
+                        let next_ep = {
+                            let mut q = self.queue.lock().await;
+                            if let Some(entry) = q.iter_mut().find(|e| e.slug == actual_slug) {
+                                if let Some(item) = entry
+                                    .episode_items
+                                    .iter_mut()
+                                    .find(|i| i.status == "queued")
+                                {
+                                    item.status = "downloading".to_string();
+                                    item.error.clear();
+                                    Some((item.ep_id.clone(), item.percent, item.size.clone()))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        };
+
+                        let Some((ep_num, prev_pct, prev_size)) = next_ep else {
+                            break;
+                        };
+                        let helper = self.clone();
+                        let ctx = worker_ctx.clone();
+                        in_flight.spawn(async move {
+                            helper
+                                .process_single_episode(ctx, ep_num, prev_pct, prev_size, None)
+                                .await
+                        });
+                    }
+
+                    if in_flight.is_empty() {
+                        if self.stop.load(Ordering::Relaxed) {
+                            self.log("warn", "Download job cancelled by user.").await;
+                        }
+                        break;
+                    }
+
+                    let next_res = if !stopping && in_flight.len() < effective_concurrency {
+                        tokio::select! {
+                            res = in_flight.join_next() => res,
+                            _ = tokio::time::sleep(Duration::from_millis(300)) => continue,
+                        }
+                    } else {
+                        in_flight.join_next().await
+                    };
+
+                    if let Some(Ok(outcome)) = next_res {
+                        failures += outcome.failures;
+                        if outcome.succeeded {
+                            consecutive_ep_failures = 0;
+                        } else if outcome.failures > 0 {
+                            consecutive_ep_failures += 1;
+                        }
+                        let breaker_tripped = !outcome.break_job
+                            && consecutive_ep_failures >= MAX_CONSECUTIVE_EP_FAILURES
+                            && {
+                                let q = self.queue.lock().await;
+                                q.iter()
+                                    .find(|e| e.slug == actual_slug)
+                                    .map(|e| e.episode_items.iter().any(|i| i.status == "queued"))
+                                    .unwrap_or(false)
                             };
-                            let mut got_fresh = false;
-                            if let Ok(ref html) = refreshed {
-                                if let Some(fresh_m3u8) = kwik::extract_m3u8_from_kwik(html) {
-                                    retry_m3u8 = fresh_m3u8;
-                                    got_fresh = true;
-                                }
-                            }
-                            if !got_fresh
-                                && !self.stop.load(Ordering::Relaxed)
-                                && !self.ep_cancel.load(Ordering::Relaxed)
-                                && !self.job_pause.load(Ordering::Relaxed)
-                            {
-                                for alt in candidate_sources.iter().skip(1) {
-                                    if !resolution.trim().is_empty()
-                                        && alt.resolution != resolution.trim()
-                                    {
-                                        continue;
-                                    }
-                                    let alt_res = tokio::select! {
-                                        res = client.fetch(&alt.url, Some("https://animepahe.pw/"), &cfg) => res,
-                                        _ = self.wait_ep_cancelled() => Err("Cancelled".to_string()),
-                                    };
-                                    if let Ok(ref html) = alt_res {
-                                        if let Some(fresh_m3u8) = kwik::extract_m3u8_from_kwik(html)
-                                        {
-                                            retry_m3u8 = fresh_m3u8;
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        if self.stop.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        if self.job_pause.load(Ordering::Relaxed) {
-                            self.handle_ep_paused(&actual_slug, &ep_num).await;
-                            break;
-                        }
-                        if self.ep_cancel.swap(false, Ordering::Relaxed) {
-                            self.handle_ep_paused(&actual_slug, &ep_num).await;
-                            continue;
-                        }
-
-                        let retry_concurrency = (fragments / 2).max(1);
-                        let state_for_retry = self.state.clone();
-                        let ep_id_cb = ep_num.clone();
-                        let max_pct_bits = Arc::new(AtomicU64::new(0));
-                        let retry_watcher = self.spawn_ep_stop_watcher(this_ep_stop.clone());
-                        dl_res = downloader
-                            .download_stream(DownloadConfig {
-                                m3u8_url: retry_m3u8,
-                                referer: Some("https://kwik.cx/".to_string()),
-                                dest_path: final_file.clone(),
-                                cache_key: Some(cache_key.clone()),
-                                replace_existing: false, // Resume cached fragments!
-                                concurrency: retry_concurrency,
-                                stop_signal: this_ep_stop.clone(),
-                                pause_signal: self.pause.clone(),
-                                pause_notify: self.pause_notify.clone(),
-                                progress_cb: move |update: ProgressUpdate| {
-                                    let st_clone = state_for_retry.clone();
-                                    let ep_id_inner = ep_id_cb.clone();
-                                    let max_bits = max_pct_bits.clone();
-                                    let new_pct = update.percent;
-                                    let mut prev_bits = max_bits.load(Ordering::Relaxed);
-                                    while new_pct > f64::from_bits(prev_bits) {
-                                        match max_bits.compare_exchange_weak(
-                                            prev_bits,
-                                            new_pct.to_bits(),
-                                            Ordering::Relaxed,
-                                            Ordering::Relaxed,
-                                        ) {
-                                            Ok(_) => break,
-                                            Err(b) => prev_bits = b,
-                                        }
-                                    }
-                                    let monotonic_pct =
-                                        f64::from_bits(max_bits.load(Ordering::Relaxed));
-                                    tokio::spawn(async move {
-                                        let mut st = st_clone.lock().await;
-                                        if st.running
-                                            && st.episodes.current.as_deref()
-                                                == Some(ep_id_inner.as_str())
-                                        {
-                                            st.progress.percent = Some(monotonic_pct);
-                                            st.progress.size = Some(update.size_str);
-                                            st.progress.speed = Some(update.speed_str);
-                                            st.progress.eta = Some(update.eta_str);
-                                            st.progress.file = Some(update.file_name);
-                                        }
-                                    });
-                                },
-                            })
+                        if breaker_tripped {
+                            self.pause_for_consecutive_failures(
+                                &actual_slug,
+                                &anime_title,
+                                consecutive_ep_failures,
+                            )
                             .await;
-                        retry_watcher.abort();
-                    }
-                }
-
-                if self.stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                if self.job_pause.load(Ordering::Relaxed) {
-                    self.handle_ep_paused(&actual_slug, &ep_num).await;
-                    break;
-                }
-                if self.ep_cancel.swap(false, Ordering::Relaxed) {
-                    self.handle_ep_paused(&actual_slug, &ep_num).await;
-                    continue;
-                }
-
-                match dl_res {
-                    Ok(_) => {
-                        self.log(
-                            "info",
-                            &format!("Episode {} successfully downloaded.", ep_num),
-                        )
-                        .await;
-                        {
-                            let mut st = self.state.lock().await;
-                            st.episodes.completed.push(ep_num.clone());
-                            st.episodes.current = None;
                         }
-                        {
-                            let mut q = self.queue.lock().await;
-                            if let Some(entry) = q.iter_mut().find(|e| e.slug == actual_slug) {
-                                if let Some(item) =
-                                    entry.episode_items.iter_mut().find(|i| i.ep_id == ep_num)
-                                {
-                                    item.status = "done".to_string();
-                                    item.percent = 100.0;
-                                    item.speed.clear();
-                                    item.eta.clear();
+                        if outcome.break_job || breaker_tripped {
+                            while let Some(rem) = in_flight.join_next().await {
+                                if let Ok(rem_out) = rem {
+                                    failures += rem_out.failures;
                                 }
                             }
+                            break;
                         }
-                        self.queue_persist().await;
-                    }
-                    Err(e) => {
-                        self.log(
-                            "error",
-                            &format!("Episode {} download failed: {}", ep_num, e),
-                        )
-                        .await;
-                        failures += 1;
-                        {
-                            let mut st = self.state.lock().await;
-                            st.episodes.failed.push(ep_num.clone());
-                            st.episodes.current = None;
-                        }
-                        {
-                            let mut q = self.queue.lock().await;
-                            if let Some(entry) = q.iter_mut().find(|e| e.slug == actual_slug) {
-                                if let Some(item) =
-                                    entry.episode_items.iter_mut().find(|i| i.ep_id == ep_num)
-                                {
-                                    item.status = "failed".to_string();
-                                    item.error = e.clone();
-                                    item.speed.clear();
-                                    item.eta.clear();
-                                }
-                            }
-                        }
-                        self.queue_persist().await;
                     }
                 }
             }
+        }
+
+        if worker_ctx.fast_skip_count.load(Ordering::Relaxed) > 0 {
+            self.queue_persist().await;
+        }
+
+        if let Some((_, pf_handle)) = prefetched_next.take() {
+            pf_handle.abort();
         }
 
         let was_stopped = self.stop.load(Ordering::Relaxed);
@@ -3500,47 +4559,83 @@ impl RunnerHelper {
                         }
                     }
                 }
+                // A pause that raced with the final episode finishing must not leave a
+                // fully completed anime behind as a "paused" entry.
+                let before = q.len();
+                q.retain(|e| {
+                    !(e.slug == actual_slug
+                        && !e.episode_items.is_empty()
+                        && e.episode_items
+                            .iter()
+                            .all(|i| i.status == "done" || i.status == "skipped"))
+                });
+                if q.len() != before {
+                    changed = true;
+                }
             }
             if changed {
                 self.queue_persist().await;
             }
         }
 
-        let has_remaining_queued_or_paused = {
+        let (has_remaining_queued_or_paused, is_cf_pause, has_runnable_queued) = {
             let q = self.queue.lock().await;
-            q.iter()
+            let rem = q
+                .iter()
                 .find(|e| e.slug == actual_slug)
                 .map(|e| {
                     e.episode_items
                         .iter()
                         .any(|i| i.status == "queued" || i.status == "paused")
                 })
-                .unwrap_or(false)
+                .unwrap_or(false);
+            let cf_paused = q
+                .iter()
+                .find(|e| e.slug == actual_slug)
+                .map(|e| {
+                    e.status == "paused"
+                        && (crate::client::is_cloudflare_error(&e.error)
+                            || e.episode_items
+                                .iter()
+                                .any(|i| crate::client::is_cloudflare_error(&i.error)))
+                })
+                .unwrap_or(false);
+            let runnable = !self.queue_hold.load(Ordering::Relaxed)
+                && q.iter().any(|e| {
+                    e.status == "queued"
+                        && (e.episode_items.is_empty()
+                            || e.episode_items.iter().any(|i| i.status == "queued"))
+                });
+            (rem, cf_paused, runnable)
         };
 
         {
             let mut st = self.state.lock().await;
             st.running = false;
-            st.paused = false;
             st.episodes.current = None;
             st.progress = ProgressState::default();
             if was_stopped {
+                st.paused = false;
                 st.stopped = !suppress_hold;
                 st.exit_code = Some(if suppress_hold { 0 } else { 1 });
             } else if was_job_paused {
                 st.stopped = false;
-                st.exit_code = Some(0);
+                st.exit_code = None;
+                st.paused = !is_cf_pause && !has_runnable_queued;
             } else if fetch_failed
                 || (failures > 0
                     && st.episodes.completed.is_empty()
                     && !has_remaining_queued_or_paused)
             {
+                st.paused = false;
                 st.exit_code = Some(1);
             } else {
+                st.paused = false;
                 st.exit_code = Some(0);
             }
             st.finished_at = Some(chrono::Utc::now().timestamp_millis() as f64 / 1000.0);
         }
+        self.bump_state_rev();
 
         if !was_stopped && !was_job_paused && !fetch_failed {
             if failures > 0 {
@@ -3590,6 +4685,21 @@ fn send_desktop_notification(summary: &str, body: &str, is_error: bool) {
     }
 }
 
+pub(crate) fn audio_track_matches(track: &str, target: &str) -> bool {
+    let t = target.trim().to_lowercase();
+    if t.is_empty() || t == "all" || t == "default" {
+        return true;
+    }
+    let s = track.trim().to_lowercase();
+    if t == "eng" || t == "dub" || t == "english" {
+        s == "eng" || s == "dub" || s == "english"
+    } else if t == "jpn" || t == "sub" || t == "japanese" {
+        s == "jpn" || s == "sub" || s == "japanese"
+    } else {
+        s == t
+    }
+}
+
 pub(crate) fn select_candidate_sources<'a>(
     sources: &'a [PlaySource],
     resolution: &str,
@@ -3608,7 +4718,7 @@ pub(crate) fn select_candidate_sources<'a>(
         let audio_matches: Vec<&PlaySource> = candidates
             .iter()
             .cloned()
-            .filter(|s| s.audio.eq_ignore_ascii_case(norm_audio))
+            .filter(|s| audio_track_matches(&s.audio, norm_audio))
             .collect();
         if !audio_matches.is_empty() {
             candidates = audio_matches;
@@ -3617,6 +4727,12 @@ pub(crate) fn select_candidate_sources<'a>(
 
     let target_res = resolution.trim();
     candidates.sort_by(|a, b| {
+        let a_audio_match = !norm_audio.is_empty() && audio_track_matches(&a.audio, norm_audio);
+        let b_audio_match = !norm_audio.is_empty() && audio_track_matches(&b.audio, norm_audio);
+        if a_audio_match != b_audio_match {
+            return b_audio_match.cmp(&a_audio_match);
+        }
+
         let a_res_match = !target_res.is_empty() && a.resolution == target_res;
         let b_res_match = !target_res.is_empty() && b.resolution == target_res;
         if a_res_match != b_res_match {
@@ -3725,6 +4841,12 @@ mod tests {
             "Fate stay night Heaven's Feel"
         );
         assert_eq!(sanitize_folder_name("src", "fallback"), "fallback (anime)");
+        assert_eq!(sanitize_folder_name("CON", "fallback"), "fallback (anime)");
+        assert_eq!(
+            sanitize_folder_name("nul.txt", "fallback"),
+            "fallback (anime)"
+        );
+        assert_eq!(sanitize_folder_name("COM1", "aux"), "anime (anime)");
         assert_eq!(sanitize_folder_name("..", "fallback"), "fallback");
         assert_eq!(sanitize_folder_name("   ", "fallback"), "fallback");
     }
@@ -3793,6 +4915,46 @@ mod tests {
 
         let dub_chosen = select_best_source(&sources, "720", "eng").unwrap();
         assert_eq!(dub_chosen.url, "https://kwik.cx/e3");
+    }
+
+    #[test]
+    fn test_select_candidate_sources_picks_dub_when_same_resolution() {
+        let s_sub = PlaySource {
+            url: "https://kwik.cx/sub720".to_string(),
+            resolution: "720".to_string(),
+            audio: "jpn".to_string(),
+            av1: "0".to_string(),
+            kwik: true,
+            filesize: None,
+        };
+        let s_dub = PlaySource {
+            url: "https://kwik.cx/dub720".to_string(),
+            resolution: "720".to_string(),
+            audio: "eng".to_string(),
+            av1: "0".to_string(),
+            kwik: true,
+            filesize: None,
+        };
+        // Even if sub is first in the list, selecting "dub" or "eng" must pick s_dub
+        let sources = vec![s_sub, s_dub];
+        let chosen_eng = select_best_source(&sources, "720", "eng").unwrap();
+        assert_eq!(chosen_eng.url, "https://kwik.cx/dub720");
+
+        let chosen_dub = select_best_source(&sources, "720", "dub").unwrap();
+        assert_eq!(chosen_dub.url, "https://kwik.cx/dub720");
+    }
+
+    #[test]
+    fn test_audio_track_matches() {
+        assert!(audio_track_matches("eng", "dub"));
+        assert!(audio_track_matches("dub", "eng"));
+        assert!(audio_track_matches("English", "dub"));
+        assert!(audio_track_matches("jpn", "sub"));
+        assert!(audio_track_matches("sub", "jpn"));
+        assert!(audio_track_matches("Japanese", "sub"));
+        assert!(audio_track_matches("any", ""));
+        assert!(!audio_track_matches("jpn", "eng"));
+        assert!(!audio_track_matches("eng", "jpn"));
     }
 
     #[test]
@@ -4321,6 +5483,160 @@ mod tests {
         release_data_dir(&dir);
     }
 
+    /// Queue one anime with the given episodes and mark episode 1 as the active download.
+    async fn runner_with_active_ep1(slug: &str, episodes: &str) -> (Runner, u64) {
+        let runner = Runner::new();
+        runner
+            .queue_add(&serde_json::json!({
+                "slug": slug,
+                "title": slug,
+                "episodes": episodes
+            }))
+            .await
+            .unwrap();
+        let qid = runner.snapshot(false).await.queue[0].id;
+        {
+            let mut q = runner.queue.lock().await;
+            q[0].status = "downloading".to_string();
+            q[0].episode_items[0].status = "downloading".to_string();
+            let mut st = runner.state.lock().await;
+            st.running = true;
+            st.anime.slug = slug.to_string();
+            st.episodes.current = Some("1".to_string());
+        }
+        (runner, qid)
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // env-var guard intentionally spans the test
+    async fn test_pausing_waiting_episode_keeps_active_anime_downloading() {
+        let (_env_guard, dir) = with_data_dir("pause_waiting_ep");
+        let (runner, qid) = runner_with_active_ep1("anime-w", "1,2").await;
+
+        // EP1 is downloading, EP2 is waiting: pausing EP2 must NOT pause the anime
+        // (EP1 is still being downloaded).
+        runner
+            .queue_ep_set_status(qid, "2", "paused")
+            .await
+            .unwrap();
+        let snap = runner.snapshot(false).await;
+        assert_eq!(snap.queue[0].status, "downloading");
+        assert_eq!(snap.queue[0].episode_items[1].status, "paused");
+        assert!(!runner.job_pause_signal.load(Ordering::Relaxed));
+        assert!(!runner.ep_cancel_signal.load(Ordering::Relaxed));
+
+        release_data_dir(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // env-var guard intentionally spans the test
+    async fn test_finished_episode_cannot_be_paused() {
+        let (_env_guard, dir) = with_data_dir("pause_done_ep");
+        let runner = Runner::new();
+        runner
+            .queue_add(&serde_json::json!({
+                "slug": "anime-d",
+                "title": "Anime D",
+                "episodes": "1,2"
+            }))
+            .await
+            .unwrap();
+        let qid = runner.snapshot(false).await.queue[0].id;
+        runner.queue.lock().await[0].episode_items[0].status = "done".to_string();
+
+        let err = runner
+            .queue_ep_set_status(qid, "1", "paused")
+            .await
+            .unwrap_err();
+        assert!(err.contains("already completed"));
+        let snap = runner.snapshot(false).await;
+        assert_eq!(snap.queue[0].episode_items[0].status, "done");
+
+        release_data_dir(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // env-var guard intentionally spans the test
+    async fn test_removing_last_active_episode_lets_job_end_naturally() {
+        let (_env_guard, dir) = with_data_dir("remove_last_active");
+        let (runner, qid) = runner_with_active_ep1("anime-r", "1").await;
+
+        runner.queue_ep_remove(qid, "1").await.unwrap();
+
+        // The active download is cancelled, but the job is not force-paused: it ends on its
+        // own so the pump can drop the now-empty entry instead of leaving a paused shell.
+        assert!(runner.ep_cancel_signal.load(Ordering::Relaxed));
+        assert!(!runner.job_pause_signal.load(Ordering::Relaxed));
+        let snap = runner.snapshot(false).await;
+        assert_eq!(snap.queue[0].status, "downloading");
+        assert!(snap.queue[0].episode_items.is_empty());
+
+        release_data_dir(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // env-var guard intentionally spans the test
+    async fn test_removing_active_episode_with_paused_siblings_pauses_anime() {
+        let (_env_guard, dir) = with_data_dir("remove_active_paused_sibling");
+        let (runner, qid) = runner_with_active_ep1("anime-s", "1,2").await;
+        runner.queue.lock().await[0].episode_items[1].status = "paused".to_string();
+
+        runner.queue_ep_remove(qid, "1").await.unwrap();
+
+        assert!(runner.job_pause_signal.load(Ordering::Relaxed));
+        let snap = runner.snapshot(false).await;
+        assert_eq!(snap.queue[0].status, "paused");
+
+        release_data_dir(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // env-var guard intentionally spans the test
+    async fn test_group_resume_does_not_demote_active_anime() {
+        let (_env_guard, dir) = with_data_dir("group_resume_active");
+        let (runner, qid) = runner_with_active_ep1("anime-g", "1,2,3").await;
+        runner.queue.lock().await[0].episode_items[2].status = "paused".to_string();
+
+        runner.queue_group_set_status(qid, "queued").await.unwrap();
+
+        let snap = runner.snapshot(false).await;
+        assert_eq!(snap.queue[0].status, "downloading");
+        assert_eq!(snap.queue[0].episode_items[2].status, "queued");
+
+        release_data_dir(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // env-var guard intentionally spans the test
+    async fn test_resume_retries_failed_entry() {
+        let (_env_guard, dir) = with_data_dir("resume_failed");
+        let runner = Runner::new();
+        runner
+            .queue_add(&serde_json::json!({
+                "slug": "anime-f",
+                "title": "Anime F",
+                "episodes": "1,2"
+            }))
+            .await
+            .unwrap();
+        {
+            let mut q = runner.queue.lock().await;
+            q[0].status = "failed".to_string();
+            q[0].episode_items[0].status = "done".to_string();
+            q[0].episode_items[1].status = "failed".to_string();
+            q[0].episode_items[1].error = "boom".to_string();
+        }
+
+        assert!(runner.resume().await);
+        let snap = runner.snapshot(false).await;
+        assert_eq!(snap.queue[0].status, "queued");
+        assert_eq!(snap.queue[0].episode_items[0].status, "done");
+        assert_eq!(snap.queue[0].episode_items[1].status, "queued");
+        assert!(snap.queue[0].episode_items[1].error.is_empty());
+
+        release_data_dir(&dir);
+    }
+
     #[tokio::test]
     #[allow(clippy::await_holding_lock)] // env-var guard intentionally spans the test
     async fn test_runner_pause_preserves_progress_and_allows_next_queued_anime() {
@@ -4684,13 +6000,16 @@ mod tests {
             stop: runner.stop_signal.clone(),
             pause: runner.pause_signal.clone(),
             ep_cancel: runner.ep_cancel_signal.clone(),
+            cancelled_eps: runner.cancelled_eps.clone(),
             job_pause: runner.job_pause_signal.clone(),
             suppress_hold_on_stop: runner.suppress_hold_on_stop.clone(),
             pause_notify: runner.pause_notify.clone(),
             pump_notify: runner.pump_notify.clone(),
             seq: runner.seq.clone(),
+            state_rev: runner.state_rev.clone(),
             event_tx: runner.event_tx.clone(),
             logs: runner.logs.clone(),
+            persist_lock: runner.persist_lock.clone(),
         };
 
         helper.handle_ep_paused("race-show", "1").await;
@@ -4752,13 +6071,16 @@ mod tests {
             stop: runner.stop_signal.clone(),
             pause: runner.pause_signal.clone(),
             ep_cancel: runner.ep_cancel_signal.clone(),
+            cancelled_eps: runner.cancelled_eps.clone(),
             job_pause: runner.job_pause_signal.clone(),
             suppress_hold_on_stop: runner.suppress_hold_on_stop.clone(),
             pause_notify: runner.pause_notify.clone(),
             pump_notify: runner.pump_notify.clone(),
             seq: runner.seq.clone(),
+            state_rev: runner.state_rev.clone(),
             event_tx: runner.event_tx.clone(),
             logs: runner.logs.clone(),
+            persist_lock: runner.persist_lock.clone(),
         };
 
         helper
@@ -4882,5 +6204,233 @@ mod tests {
         let loaded = load_queue_file(&path);
         assert_eq!(loaded.entries[0].status, "paused");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // env-var guard intentionally spans the test
+    async fn test_pause_single_anime_sets_paused_and_resume_restores_queued() {
+        let (_env_guard, dir) = with_data_dir("pause_single");
+        let runner = Runner::new();
+
+        runner
+            .queue_add(&serde_json::json!({
+                "slug": "solo-show",
+                "title": "Solo Show",
+                "episodes": "1,2"
+            }))
+            .await
+            .unwrap();
+
+        {
+            let mut q = runner.queue.lock().await;
+            q[0].status = "downloading".to_string();
+            q[0].episode_items[0].status = "downloading".to_string();
+        }
+        {
+            let mut st = runner.state.lock().await;
+            st.running = true;
+            st.anime.slug = "solo-show".to_string();
+            st.episodes.current = Some("1".to_string());
+            st.progress.percent = Some(38.0);
+        }
+
+        // With no other anime queued, pause() must set st.paused = true immediately.
+        assert!(runner.pause().await);
+        let snap = runner.snapshot(false).await;
+        assert!(snap.paused);
+        assert_eq!(snap.queue[0].status, "paused");
+        assert_eq!(snap.queue[0].episode_items[0].status, "paused");
+        assert_eq!(snap.queue[0].episode_items[1].status, "paused");
+
+        // Simulate run_job winding down after pause (no queued items remain).
+        {
+            let mut st = runner.state.lock().await;
+            st.running = false;
+            st.stopped = false;
+            st.exit_code = None;
+            st.paused = true;
+        }
+        runner.job_pause_signal.store(false, Ordering::Relaxed);
+        runner.ep_cancel_signal.store(false, Ordering::Relaxed);
+
+        // resume() restores queued state and clears st.paused.
+        assert!(runner.resume().await);
+        let snap2 = runner.snapshot(false).await;
+        assert!(!snap2.paused);
+        assert!(!snap2.queue_hold);
+        assert_eq!(snap2.queue[0].status, "queued");
+        assert_eq!(snap2.queue[0].episode_items[0].status, "queued");
+        assert_eq!(snap2.queue[0].episode_items[1].status, "queued");
+        assert_eq!(
+            pump_decision(false, false, None, "solo-show", false, &snap2.queue),
+            PumpDecision::Start {
+                id: snap2.queue[0].id
+            }
+        );
+
+        release_data_dir(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // env-var guard intentionally spans the test
+    async fn test_queue_resume_all_unpauses_when_nothing_runnable() {
+        let (_env_guard, dir) = with_data_dir("resume_all");
+        let runner = Runner::new();
+
+        runner
+            .queue_add(&serde_json::json!({
+                "slug": "p-show-1",
+                "title": "P Show 1",
+                "episodes": "1"
+            }))
+            .await
+            .unwrap();
+        runner
+            .queue_add(&serde_json::json!({
+                "slug": "p-show-2",
+                "title": "P Show 2",
+                "episodes": "1"
+            }))
+            .await
+            .unwrap();
+
+        let qid1 = runner.snapshot(false).await.queue[0].id;
+        let qid2 = runner.snapshot(false).await.queue[1].id;
+        runner.queue_group_set_status(qid1, "paused").await.unwrap();
+        runner.queue_group_set_status(qid2, "paused").await.unwrap();
+        runner.queue_set_hold(true).await;
+
+        assert!(runner.queue_resume_all().await);
+        let snap = runner.snapshot(false).await;
+        assert!(!snap.queue_hold);
+        assert!(!snap.paused);
+        assert_eq!(snap.queue[0].status, "queued");
+        assert_eq!(snap.queue[1].status, "queued");
+
+        release_data_dir(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // env-var guard intentionally spans the test
+    async fn test_pausing_one_concurrent_episode_targets_only_that_episode() {
+        let (_env_guard, dir) = with_data_dir("concurrent_ep_pause");
+        let (runner, qid) = runner_with_active_ep1("multi-ep", "1,2,3").await;
+        {
+            let mut q = runner.queue.lock().await;
+            q[0].episode_items[1].status = "downloading".to_string();
+        }
+
+        // Pausing EP 2 while EP 1 is also concurrently downloading must target only ("multi-ep", "2")
+        // without pausing the whole anime or flagging EP 1 as cancelled.
+        runner
+            .queue_ep_set_status(qid, "2", "paused")
+            .await
+            .unwrap();
+        let snap = runner.snapshot(false).await;
+        assert_eq!(snap.queue[0].status, "downloading");
+        assert_eq!(snap.queue[0].episode_items[0].status, "downloading");
+        assert_eq!(snap.queue[0].episode_items[1].status, "paused");
+        assert_eq!(snap.queue[0].episode_items[2].status, "queued");
+        assert!(!runner.job_pause_signal.load(Ordering::Relaxed));
+
+        let cancelled = runner
+            .cancelled_eps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(cancelled.contains(&("multi-ep".to_string(), "2".to_string())));
+        assert!(!cancelled.contains(&("multi-ep".to_string(), "1".to_string())));
+        drop(cancelled);
+
+        release_data_dir(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // env-var guard intentionally spans the test
+    async fn test_large_episode_spec_not_truncated_and_deduplicated() {
+        let (_env_guard, dir) = with_data_dir("large_spec");
+        let runner = Runner::new();
+
+        // Build a >2000 character non-contiguous episode list (e.g. 600 individual numbers)
+        // plus an overlapping duplicate range.
+        let mut parts: Vec<String> = (1..=600).map(|n| (n * 2).to_string()).collect();
+        parts.push("2,4,6".to_string());
+        let spec = parts.join(",");
+        assert!(spec.len() > 2000);
+
+        runner
+            .queue_add(&serde_json::json!({
+                "slug": "long-show",
+                "title": "Long Show",
+                "episodes": spec
+            }))
+            .await
+            .unwrap();
+
+        let snap = runner.snapshot(false).await;
+        assert_eq!(snap.queue[0].episodes.len(), spec.len());
+        assert_eq!(snap.queue[0].episode_items.len(), 600);
+        assert_eq!(snap.queue[0].episode_items.last().unwrap().ep_id, "1200");
+
+        release_data_dir(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // env-var guard intentionally spans the test
+    async fn test_pause_for_consecutive_failures_holds_and_resumes() {
+        let (_env_guard, dir) = with_data_dir("consec_fail_pause");
+        let runner = Runner::new();
+
+        runner
+            .queue_add(&serde_json::json!({
+                "slug": "big-batch",
+                "title": "Big Batch",
+                "episodes": "1-10"
+            }))
+            .await
+            .unwrap();
+        {
+            let mut q = runner.queue.lock().await;
+            q[0].status = "downloading".to_string();
+        }
+
+        let helper = RunnerHelper {
+            state: runner.state.clone(),
+            queue: runner.queue.clone(),
+            queue_hold: runner.queue_hold.clone(),
+            queue_next_id: runner.queue_next_id.clone(),
+            stop: runner.stop_signal.clone(),
+            pause: runner.pause_signal.clone(),
+            ep_cancel: runner.ep_cancel_signal.clone(),
+            cancelled_eps: runner.cancelled_eps.clone(),
+            job_pause: runner.job_pause_signal.clone(),
+            suppress_hold_on_stop: runner.suppress_hold_on_stop.clone(),
+            pause_notify: runner.pause_notify.clone(),
+            pump_notify: runner.pump_notify.clone(),
+            seq: runner.seq.clone(),
+            state_rev: runner.state_rev.clone(),
+            event_tx: runner.event_tx.clone(),
+            logs: runner.logs.clone(),
+            persist_lock: runner.persist_lock.clone(),
+        };
+
+        helper
+            .pause_for_consecutive_failures("big-batch", "Big Batch", 5)
+            .await;
+
+        assert!(runner.queue_hold.load(Ordering::Relaxed));
+        assert!(runner.job_pause_signal.load(Ordering::Relaxed));
+        let snap = runner.snapshot(false).await;
+        assert_eq!(snap.queue[0].status, "paused");
+        assert!(snap.queue[0].error.contains("5 consecutive"));
+
+        // Clear job_pause_signal as run_job epilogue does, then resume()
+        runner.job_pause_signal.store(false, Ordering::Relaxed);
+        assert!(runner.resume().await);
+        let snap2 = runner.snapshot(false).await;
+        assert!(!snap2.queue_hold);
+        assert_eq!(snap2.queue[0].status, "queued");
+        assert!(snap2.queue[0].error.is_empty());
+
+        release_data_dir(&dir);
     }
 }

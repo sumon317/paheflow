@@ -1,6 +1,8 @@
 package com.animepahe.app
 
 import android.annotation.SuppressLint
+import android.graphics.Bitmap
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -14,7 +16,9 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import org.json.JSONObject
+import java.io.File
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
@@ -36,13 +40,15 @@ object AndroidHttpBridge {
     private const val FETCH_TIMEOUT_SECS = 28L
     private const val NAV_TIMEOUT_MS = 22_000L
     private const val CF_WAIT_MAX_MS = 6_500L
-    private const val MAX_WEBVIEWS = 4
+    private const val MAX_WEBVIEWS = 6
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val fetchLock = ReentrantLock()
 
-    private val webViewsByOrigin = LinkedHashMap<String, WebView>(4, 0.75f, true)
-    private val loadedOrigins = HashSet<String>()
+    private val webViewsByOrigin = LinkedHashMap<String, WebView>(6, 0.75f, true)
+    private val readyWebViews = ConcurrentHashMap<String, WebView>()
+    private val loadedOrigins: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val pendingFetches = ConcurrentHashMap<String, PendingFetch>()
 
     @Volatile
     private var pendingChallengeOrigin: String? = null
@@ -91,14 +97,12 @@ object AndroidHttpBridge {
     }
 
     @Volatile
-    private var activeFetch: PendingFetch? = null
-
-    @Volatile
     private var activeNav: PendingNav? = null
 
     @JvmStatic
     fun onCredentialsUpdated() {
         loadedOrigins.clear()
+        readyWebViews.clear()
     }
 
     @JvmStatic
@@ -145,6 +149,162 @@ object AndroidHttpBridge {
         }
     }
 
+    /**
+     * Fetches a binary resource (such as an AES-128 `mon.key` or an HLS media
+     * segment) through Chromium's JS `fetch()` + `FileReader.readAsDataURL()`
+     * and returns the Base64-encoded bytes in the JSON `body` field.
+     *
+     * Unlike [fetch], the global [fetchLock] is released once the host origin's
+     * WebView is ready so multiple binary fetches can execute concurrently in
+     * Chromium's native HTTP/2/HTTP/3 network stack.
+     */
+    @JvmStatic
+    fun fetchBytes(url: String, referer: String, cfCookie: String, userAgent: String): String {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return encodeResponse(
+                ok = false,
+                status = 0,
+                body = "",
+                error = "AndroidHttpBridge.fetchBytes must not be called on the main thread",
+                cfChallenge = false
+            )
+        }
+
+        val origin = extractOrigin(url)
+            ?: return encodeResponse(
+                ok = false,
+                status = 0,
+                body = "",
+                error = "Invalid URL for WebView bridge: $url",
+                cfChallenge = false
+            )
+        val refOrigin = if (referer.isNotBlank()) extractOrigin(referer) else null
+        val hostOrigin = refOrigin ?: origin
+        val crossOriginAsset = hostOrigin != origin
+
+        // Lock-free fast path: when the host origin's WebView is already warmed
+        // and no manual cookie sync is required, execute JS fetch directly on
+        // Chromium's network stack without contending on fetchLock or posting
+        // a blocking round-trip to the Android main UI thread.
+        val hostWv: WebView = (if (crossOriginAsset || cfCookie.isBlank()) {
+            val cached = readyWebViews[hostOrigin]
+            if (cached != null && hostOrigin in loadedOrigins) cached else null
+        } else {
+            null
+        }) ?: run {
+            fetchLock.lock()
+            try {
+                if (!crossOriginAsset && cfCookie.isNotBlank()) {
+                    syncManualCookieIfNeeded(hostOrigin, cfCookie)
+                }
+                val wv = ensureWebViewOnMain(hostOrigin, userAgent)
+                    ?: return encodeResponse(
+                        ok = false,
+                        status = 0,
+                        body = "",
+                        error = "Failed to initialize Android WebView",
+                        cfChallenge = false
+                    )
+                if (hostOrigin !in loadedOrigins) {
+                    readyWebViews.remove(hostOrigin)
+                    val originNav = navigateAndRead(wv, "$hostOrigin/", null)
+                    if (!originNav.ok && (originNav.status == 0 || originNav.status == 403 || originNav.cfChallenge)) {
+                        loadedOrigins.remove(hostOrigin)
+                        if (originNav.cfChallenge || originNav.status == 403) {
+                            pendingChallengeOrigin = hostOrigin
+                        }
+                        return encodeResponse(
+                            ok = originNav.ok,
+                            status = originNav.status,
+                            body = originNav.body,
+                            error = originNav.error,
+                            cfChallenge = originNav.cfChallenge
+                        )
+                    }
+                    loadedOrigins.add(hostOrigin)
+                }
+                readyWebViews[hostOrigin] = wv
+                wv
+            } catch (t: Throwable) {
+                Log.e(TAG, "Unexpected WebView bridge init error for $url", t)
+                return encodeResponse(
+                    ok = false,
+                    status = 0,
+                    body = "",
+                    error = "WebView bridge error: ${t.message ?: t.javaClass.simpleName}",
+                    cfChallenge = false
+                )
+            } finally {
+                fetchLock.unlock()
+            }
+        }
+
+        return try {
+            val result = runJsFetch(
+                wv = hostWv,
+                url = url,
+                referer = referer,
+                origin = hostOrigin,
+                crossOriginAsset = crossOriginAsset,
+                binary = true
+            )
+            if (result.cfChallenge || result.status == 403) {
+                loadedOrigins.remove(hostOrigin)
+                readyWebViews.remove(hostOrigin)
+            }
+            encodeResponse(
+                ok = result.ok,
+                status = result.status,
+                body = result.body,
+                error = result.error,
+                cfChallenge = result.cfChallenge
+            )
+        } catch (t: Throwable) {
+            readyWebViews.remove(hostOrigin)
+            Log.e(TAG, "Unexpected WebView binary fetch error for $url", t)
+            encodeResponse(
+                ok = false,
+                status = 0,
+                body = "",
+                error = "WebView bridge error: ${t.message ?: t.javaClass.simpleName}",
+                cfChallenge = false
+            )
+        }
+    }
+
+    /**
+     * Called from the Rust engine after a download finishes. Triggers MediaStore
+     * to index the finished MP4 video so the system gallery and file managers
+     * automatically generate and display the video's thumbnail natively, without
+     * creating loose .jpg image files in the download folder.
+     */
+    @JvmStatic
+    fun postDownload(path: String): String {
+        try {
+            val video = File(path)
+            if (video.exists()) {
+                // If a loose thumbnail .jpg was previously generated alongside the video, clean it up
+                // so the video exists as a single standalone file without cluttering the photo gallery.
+                try {
+                    val legacyThumb = File(video.parentFile, "${video.nameWithoutExtension}.jpg")
+                    if (legacyThumb.exists()) {
+                        legacyThumb.delete()
+                    }
+                } catch (_: Throwable) {}
+
+                MediaScannerConnection.scanFile(
+                    AnimePaheApp.instance,
+                    arrayOf(video.absolutePath),
+                    arrayOf("video/mp4"),
+                    null
+                )
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "postDownload scan failed for $path: ${t.message}")
+        }
+        return "{\"ok\":true}"
+    }
+
     private fun executeLocked(
         url: String,
         referer: String,
@@ -154,6 +314,32 @@ object AndroidHttpBridge {
         val origin = extractOrigin(url)
             ?: return FetchResult(false, 0, "", "Invalid URL for WebView bridge: $url", false)
 
+        val isApiCall = url.contains("/api")
+        val isManifestCall = isM3u8Url(url)
+        val refOrigin = if (referer.isNotBlank()) extractOrigin(referer) else null
+
+        // Cross-origin HLS manifests (e.g. owocdn.top/.../uwu.m3u8 with Referer: https://kwik.si/)
+        // MUST be fetched via CORS JS fetch() from the referer origin's WebView, never via
+        // wv.loadUrl() (which WebView treats as a file download and hangs until timeout).
+        // Handle this before creating a WebView for the CDN origin so we do not evict cached
+        // animepahe/kwik WebViews from the LRU pool or write cookies to the CDN origin.
+        if (isManifestCall && refOrigin != null && refOrigin != origin) {
+            val hostWv = ensureWebViewOnMain(refOrigin, userAgent)
+                ?: return FetchResult(false, 0, "", "Failed to initialize Android WebView", false)
+            if (refOrigin !in loadedOrigins) {
+                val originNav = navigateAndRead(hostWv, "$refOrigin/", null)
+                if (!originNav.ok && (originNav.status == 0 || originNav.status == 403 || originNav.cfChallenge)) {
+                    loadedOrigins.remove(refOrigin)
+                    if (originNav.cfChallenge || originNav.status == 403) {
+                        pendingChallengeOrigin = refOrigin
+                    }
+                    return originNav
+                }
+                loadedOrigins.add(refOrigin)
+            }
+            return runJsFetch(hostWv, url, referer, refOrigin, crossOriginAsset = true)
+        }
+
         if (cfCookie.isNotBlank()) {
             syncManualCookieIfNeeded(origin, cfCookie)
         }
@@ -161,9 +347,7 @@ object AndroidHttpBridge {
         val wv = ensureWebViewOnMain(origin, userAgent)
             ?: return FetchResult(false, 0, "", "Failed to initialize Android WebView", false)
 
-        val isApiCall = url.contains("/api")
-        val refOrigin = if (referer.isNotBlank()) extractOrigin(referer) else null
-        val isCrossOriginDoc = !isApiCall && refOrigin != null && refOrigin != origin
+        val isCrossOriginDoc = !isApiCall && !isManifestCall && refOrigin != null && refOrigin != origin
 
         // Cross-origin document fetches (e.g., https://kwik.cx/e/... with Referer: https://animepahe.pw/)
         // need a direct top-level navigation so Chromium sends the exact cross-origin Referer and
@@ -230,7 +414,8 @@ object AndroidHttpBridge {
 
         // Non-API pages (e.g., /play/{slug}/{session}) can require top-level
         // navigation headers (`sec-fetch-mode: navigate`, `sec-fetch-dest: document`).
-        if (!isApiCall && (apiResult.status == 403 || apiResult.cfChallenge || apiResult.status == 0)) {
+        // Never navigate directly to `.m3u8` URLs because Chromium treats them as downloads.
+        if (!isApiCall && !isManifestCall && (apiResult.status == 403 || apiResult.cfChallenge || apiResult.status == 0)) {
             Log.d(TAG, "JS fetch got ${apiResult.status} for $url; trying document navigation")
             val navResult = navigateAndRead(wv, url, referer.ifBlank { "$origin/" })
             if (navResult.ok) {
@@ -258,13 +443,15 @@ object AndroidHttpBridge {
         wv: WebView,
         url: String,
         referer: String,
-        origin: String
+        origin: String,
+        crossOriginAsset: Boolean = false,
+        binary: Boolean = false
     ): FetchResult {
         val reqId = UUID.randomUUID().toString()
         val pending = PendingFetch(reqId)
-        activeFetch = pending
+        pendingFetches[reqId] = pending
 
-        val isApi = url.contains("/api")
+        val isApi = !crossOriginAsset && !binary && url.contains("/api")
         val quotedReqId = JSONObject.quote(reqId)
         val quotedUrl = JSONObject.quote(url)
         val sameOriginRef = if (referer.isNotBlank() && extractOrigin(referer) == origin) {
@@ -272,12 +459,53 @@ object AndroidHttpBridge {
         } else {
             "null"
         }
-        val acceptHeader = if (isApi) {
-            "application/json, text/javascript, */*; q=0.01"
-        } else {
-            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        val acceptHeader = when {
+            crossOriginAsset || binary -> "*/*"
+            isApi -> "application/json, text/javascript, */*; q=0.01"
+            else -> "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
         }
         val xrwLine = if (isApi) """"X-Requested-With": "XMLHttpRequest",""" else ""
+        // Cross-origin CDNs return Access-Control-Allow-Origin: *, which forbids credentials: "include".
+        val credentialsMode = if (crossOriginAsset) "omit" else "include"
+        val fetchModeLine = if (crossOriginAsset) """mode: "cors",""" else ""
+
+        val readResponseJs = if (binary) {
+            """
+                if (!resp.ok) {
+                    return resp.text().then(function(txt) {
+                        clearTimeout(timer);
+                        window.__paheBridge.onFetchResult(reqId, resp.status, txt || "", "");
+                    });
+                }
+                return resp.blob().then(function(blob) {
+                    return new Promise(function(resolve, reject) {
+                        var reader = new FileReader();
+                        reader.onload = function() {
+                            var dataUrl = reader.result ? String(reader.result) : "";
+                            var comma = dataUrl.indexOf(",");
+                            resolve(comma >= 0 ? dataUrl.slice(comma + 1) : "");
+                        };
+                        reader.onerror = function() {
+                            reject(reader.error || new Error("FileReader failed"));
+                        };
+                        reader.onabort = function() {
+                            reject(new Error("FileReader aborted"));
+                        };
+                        reader.readAsDataURL(blob);
+                    });
+                }).then(function(b64) {
+                    clearTimeout(timer);
+                    window.__paheBridge.onFetchResult(reqId, resp.status, b64 || "", "");
+                });
+            """.trimIndent()
+        } else {
+            """
+                return resp.text().then(function(txt) {
+                    clearTimeout(timer);
+                    window.__paheBridge.onFetchResult(reqId, resp.status, txt || "", "");
+                });
+            """.trimIndent()
+        }
 
         val script = """
             (function() {
@@ -288,7 +516,8 @@ object AndroidHttpBridge {
                 var timer = setTimeout(function() { ctrl.abort(); }, 23000);
                 var opts = {
                     method: "GET",
-                    credentials: "include",
+                    $fetchModeLine
+                    credentials: "$credentialsMode",
                     signal: ctrl.signal,
                     headers: {
                         $xrwLine
@@ -299,10 +528,7 @@ object AndroidHttpBridge {
                     opts.referrer = ref;
                 }
                 fetch(targetUrl, opts).then(function(resp) {
-                    return resp.text().then(function(txt) {
-                        clearTimeout(timer);
-                        window.__paheBridge.onFetchResult(reqId, resp.status, txt || "", "");
-                    });
+                    $readResponseJs
                 }).catch(function(err) {
                     clearTimeout(timer);
                     var msg = (err && err.message) ? String(err.message) : String(err || "fetch failed");
@@ -312,13 +538,19 @@ object AndroidHttpBridge {
         """.trimIndent()
 
         mainHandler.post {
-            wv.evaluateJavascript(script, null)
+            try {
+                wv.evaluateJavascript(script, null)
+            } catch (t: Throwable) {
+                val p = pendingFetches.remove(reqId)
+                if (p != null) {
+                    p.error = t.message ?: t.javaClass.simpleName
+                    p.latch.countDown()
+                }
+            }
         }
 
         val completed = pending.latch.await(FETCH_TIMEOUT_SECS, TimeUnit.SECONDS)
-        if (activeFetch === pending) {
-            activeFetch = null
-        }
+        pendingFetches.remove(reqId)
 
         if (!completed) {
             return FetchResult(false, 0, "", "WebView fetch timed out for $url", false)
@@ -326,6 +558,10 @@ object AndroidHttpBridge {
 
         if (pending.error.isNotEmpty() && pending.status == 0) {
             return FetchResult(false, 0, "", "WebView fetch failed: ${pending.error}", false)
+        }
+
+        if (binary && pending.status in 200..299) {
+            return FetchResult(true, pending.status, pending.body, "", false)
         }
 
         return classifyHttpResult(pending.status, pending.body)
@@ -432,8 +668,9 @@ object AndroidHttpBridge {
                     if (webViewsByOrigin.size >= MAX_WEBVIEWS) {
                         val oldestKey = webViewsByOrigin.keys.firstOrNull()
                         if (oldestKey != null) {
-                            webViewsByOrigin.remove(oldestKey)?.destroy()
+                            readyWebViews.remove(oldestKey)
                             loadedOrigins.remove(oldestKey)
+                            webViewsByOrigin.remove(oldestKey)?.destroy()
                         }
                     }
 
@@ -594,8 +831,7 @@ object AndroidHttpBridge {
     private class BridgeJsInterface {
         @JavascriptInterface
         fun onFetchResult(reqId: String, status: Int, body: String?, error: String?) {
-            val pending = activeFetch ?: return
-            if (pending.reqId != reqId) return
+            val pending = pendingFetches.remove(reqId) ?: return
             pending.status = status
             pending.body = body ?: ""
             pending.error = error ?: ""
@@ -622,6 +858,7 @@ object AndroidHttpBridge {
         }
         cm.flush()
         loadedOrigins.remove(origin)
+        readyWebViews.remove(origin)
     }
 
     private fun extractClearance(cookieStr: String?): String {
@@ -633,6 +870,15 @@ object AndroidHttpBridge {
             }
         }
         return ""
+    }
+
+    private fun isM3u8Url(rawUrl: String): Boolean {
+        return try {
+            val path = Uri.parse(rawUrl).path?.lowercase() ?: ""
+            path.endsWith(".m3u8")
+        } catch (_: Throwable) {
+            rawUrl.lowercase().substringBefore('?').endsWith(".m3u8")
+        }
     }
 
     private fun extractOrigin(rawUrl: String): String? {
@@ -647,10 +893,13 @@ object AndroidHttpBridge {
     }
 
     private fun isChallengeBody(lowerBody: String): Boolean {
+        // Normal HTTP 200 OK pages include passive `/cdn-cgi/challenge-platform/scripts/precursor/main.js`
+        // or `.../scripts/jsd/main.js` beacons; only match active interstitial challenge markers.
         return lowerBody.contains("<title>just a moment") ||
+            lowerBody.contains("<title>attention required! | cloudflare") ||
             lowerBody.contains("cf-browser-verification") ||
             lowerBody.contains("_cf_chl_opt") ||
-            lowerBody.contains("/cdn-cgi/challenge-platform")
+            lowerBody.contains("/cdn-cgi/challenge-platform/h/")
     }
 
     private fun unquoteEvalJson(raw: String?): String {

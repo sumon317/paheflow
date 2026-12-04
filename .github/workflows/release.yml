@@ -1,4 +1,4 @@
-name: Build & Publish Release APK
+name: Build & Publish Multi-Platform Release
 
 on:
   push:
@@ -23,6 +23,23 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - name: Verify Tag Matches Cargo & Gradle Versions
+        run: |
+          TAG="${{ github.event.inputs.tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="${{ github.ref_name }}"
+          fi
+          if [[ "$TAG" == v* ]]; then
+            EXPECTED="${TAG#v}"
+            CARGO_VER=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+            GRADLE_VER=$(grep -m1 'versionName = ' android/app/build.gradle.kts | cut -d'"' -f2)
+            echo "Tag: $TAG | Cargo.toml: $CARGO_VER | build.gradle.kts: $GRADLE_VER"
+            if [ "$CARGO_VER" != "$EXPECTED" ] || [ "$GRADLE_VER" != "$EXPECTED" ]; then
+              echo "Version mismatch against tag $TAG"
+              exit 1
+            fi
+          fi
 
       - name: Set up Java 17
         uses: actions/setup-java@v4
@@ -72,6 +89,22 @@ jobs:
             -o android/app/src/main/jniLibs \
             build --release
 
+      - name: Verify 16 KB ELF Page-Size Alignment (64-bit ABIs)
+        run: |
+          READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          python3 -c '
+          import glob, subprocess, sys
+          readelf = sys.argv[1]
+          for so in sorted(glob.glob("android/app/src/main/jniLibs/arm64-v8a/*.so") + glob.glob("android/app/src/main/jniLibs/x86_64/*.so")):
+              out = subprocess.check_output([readelf, "-l", so], text=True)
+              for line in out.splitlines():
+                  parts = line.split()
+                  if parts and parts[0] == "LOAD":
+                      align = int(parts[-1], 16)
+                      assert align >= 16384, f"{so}: LOAD alignment {hex(align)} < 0x4000"
+              print(f"OK 16KB align: {so}")
+          ' "$READELF"
+
       - name: Setup Keystore & Signing Properties
         env:
           STORE_PASS: ${{ secrets.RELEASE_STORE_PASSWORD }}
@@ -87,6 +120,16 @@ jobs:
         run: |
           chmod +x gradlew
           ./gradlew assembleRelease
+
+      - name: Verify APK Signature with apksigner
+        run: |
+          APKSIGNER=$(find "$ANDROID_SDK_ROOT/build-tools" -maxdepth 2 -name apksigner | sort -V | tail -n 1)
+          echo "Using apksigner: $APKSIGNER"
+          VERIFY_OUT=$("$APKSIGNER" verify --verbose --print-certs android/app/build/outputs/apk/release/app-release.apk)
+          echo "$VERIFY_OUT"
+          echo "$VERIFY_OUT" | grep -q "Verified using v2 scheme (APK Signature Scheme v2): true"
+          echo "$VERIFY_OUT" | grep -q "Verified using v3 scheme (APK Signature Scheme v3): true"
+          echo "$VERIFY_OUT" | grep -qi "Signer #1 certificate SHA-256 digest: d0e7e779b8c4afd0c3ff3d6eac5ae4584276897c932bdee1ae78ce726b6d8bf3"
 
       - name: Package Release Assets
         id: package_assets
@@ -108,7 +151,196 @@ jobs:
           TAG="${{ steps.package_assets.outputs.tag }}"
           APK_NAME="${{ steps.package_assets.outputs.apk_name }}"
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" "${APK_NAME}" "${APK_NAME}.sha256" --clobber
+            gh release upload "${TAG}" "${APK_NAME}" "${APK_NAME}.sha256"
           else
             gh release create "${TAG}" "${APK_NAME}" "${APK_NAME}.sha256" --title "${TAG}" --generate-notes
           fi
+
+  build-release-windows:
+    name: Build & Release Windows (.exe, .msi, .zip)
+    needs: [build-release-apk]
+    runs-on: windows-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Install Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up .NET 8 for WiX
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Install WiX Toolset v5
+        shell: pwsh
+        run: dotnet tool install --global wix --version 5.0.2
+
+      - name: Cache Cargo Dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-release-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-release-
+
+      - name: Build Windows Release Binary
+        run: cargo build --release --bin paheflow
+
+      - name: Package Windows Zip, Standalone Exe & MSI
+        id: package_win
+        shell: pwsh
+        run: |
+          $tag = "${{ github.event.inputs.tag }}"
+          if (-not $tag) { $tag = "${{ github.ref_name }}" }
+          $msiVer = (($tag -replace '^v', '') -replace '-.*$', '')
+
+          # 1. Standalone .exe (embedded UI + anime.list)
+          $exeName = "paheflow-$tag-windows-x64.exe"
+          Copy-Item "target\release\paheflow.exe" $exeName
+          $exeHash = (Get-FileHash $exeName -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$exeHash  $exeName" | Out-File -Encoding ascii "$exeName.sha256"
+
+          # 2. WiX .msi installer
+          $msiName = "paheflow-$tag-windows-x64.msi"
+          wix build "installer\windows\paheflow.wxs" `
+            -arch x64 `
+            -d "Version=$msiVer" `
+            -d "BinPath=target\release\paheflow.exe" `
+            -d "IconPath=src-tauri\icons\icon.ico" `
+            -o $msiName
+          $msiHash = (Get-FileHash $msiName -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$msiHash  $msiName" | Out-File -Encoding ascii "$msiName.sha256"
+
+          # 3. Portable .zip bundle
+          $stage = Join-Path $PWD "dist\paheflow-$tag-windows-x64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target\release\paheflow.exe" $stage
+          Copy-Item "paheflow.cmd", "paheflow.ps1", "requirements.cmd", "requirements.ps1", "anime.list", "config.example.json", "README.md", "LICENSE" $stage
+          Copy-Item -Recurse "static" (Join-Path $stage "static")
+          New-Item -ItemType Directory -Force -Path (Join-Path $stage "tools") | Out-Null
+          Copy-Item -Recurse "tools\animepahe_curl" (Join-Path $stage "tools\animepahe_curl")
+          $zipName = "paheflow-$tag-windows-x64.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipName -Force
+          $zipHash = (Get-FileHash $zipName -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$zipHash  $zipName" | Out-File -Encoding ascii "$zipName.sha256"
+
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "zip_name=$zipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "exe_name=$exeName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "msi_name=$msiName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Upload Windows Packages to GitHub Release
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.package_win.outputs.tag }}"
+          $zip = "${{ steps.package_win.outputs.zip_name }}"
+          $exe = "${{ steps.package_win.outputs.exe_name }}"
+          $msi = "${{ steps.package_win.outputs.msi_name }}"
+          gh release upload $tag `
+            $zip "$zip.sha256" `
+            $exe "$exe.sha256" `
+            $msi "$msi.sha256"
+
+  build-release-linux:
+    name: Build & Release Linux (.AppImage, .tar.gz)
+    needs: [build-release-apk]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Install Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo Dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-linux-release-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-linux-release-
+
+      - name: Build Linux Release Binary
+        run: cargo build --release --bin paheflow
+
+      - name: Package Linux Tarball & AppImage
+        id: package_linux
+        run: |
+          TAG="${{ github.event.inputs.tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="${{ github.ref_name }}"
+          fi
+
+          # 1. Standalone tarball
+          STAGE="dist/paheflow-${TAG}-linux-x86_64"
+          mkdir -p "${STAGE}/tools"
+          cp target/release/paheflow "${STAGE}/paheflow"
+          cp anime.list config.example.json README.md LICENSE requirements.sh "${STAGE}/"
+          cp -r static "${STAGE}/static"
+          cp -r tools/animepahe_curl "${STAGE}/tools/animepahe_curl"
+          TAR_NAME="paheflow-${TAG}-linux-x86_64.tar.gz"
+          tar -czf "${TAR_NAME}" -C dist "paheflow-${TAG}-linux-x86_64"
+          sha256sum "${TAR_NAME}" > "${TAR_NAME}.sha256"
+
+          # 2. AppImage
+          APPDIR="dist/PaheFlow.AppDir"
+          mkdir -p "${APPDIR}/usr/bin" "${APPDIR}/usr/share/icons/hicolor/256x256/apps" "${APPDIR}/usr/share/icons/hicolor/scalable/apps"
+          cp target/release/paheflow "${APPDIR}/usr/bin/paheflow"
+          chmod +x "${APPDIR}/usr/bin/paheflow"
+          printf '%s\n' '#!/bin/sh' 'HERE="$(dirname "$(readlink -f "$0")")"' 'exec "$HERE/usr/bin/paheflow" "$@"' > "${APPDIR}/AppRun"
+          chmod +x "${APPDIR}/AppRun"
+          printf '%s\n' \
+            '[Desktop Entry]' \
+            'Name=PaheFlow' \
+            'GenericName=Anime Downloader' \
+            'Comment=Fast, lightweight native AnimePahe stream extractor and downloader' \
+            'Exec=paheflow' \
+            'Icon=paheflow' \
+            'Terminal=false' \
+            'Type=Application' \
+            'Categories=AudioVideo;Video;Network;' \
+            'StartupNotify=true' > "${APPDIR}/paheflow.desktop"
+          cp static/icon.png "${APPDIR}/paheflow.png"
+          ln -sf paheflow.png "${APPDIR}/.DirIcon"
+          cp static/icon.png "${APPDIR}/usr/share/icons/hicolor/256x256/apps/paheflow.png"
+          cp static/icon.svg "${APPDIR}/usr/share/icons/hicolor/scalable/apps/paheflow.svg"
+
+          curl -sSLo /tmp/appimagetool.AppImage "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+          chmod +x /tmp/appimagetool.AppImage
+          APPIMAGE_NAME="paheflow-${TAG}-linux-x86_64.AppImage"
+          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 /tmp/appimagetool.AppImage "${APPDIR}" "${APPIMAGE_NAME}"
+          sha256sum "${APPIMAGE_NAME}" > "${APPIMAGE_NAME}.sha256"
+
+          echo "tag=${TAG}" >> $GITHUB_OUTPUT
+          echo "tar_name=${TAR_NAME}" >> $GITHUB_OUTPUT
+          echo "appimage_name=${APPIMAGE_NAME}" >> $GITHUB_OUTPUT
+
+      - name: Upload Linux Packages to GitHub Release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.package_linux.outputs.tag }}"
+          TAR_NAME="${{ steps.package_linux.outputs.tar_name }}"
+          APPIMAGE_NAME="${{ steps.package_linux.outputs.appimage_name }}"
+          gh release upload "${TAG}" \
+            "${TAR_NAME}" "${TAR_NAME}.sha256" \
+            "${APPIMAGE_NAME}" "${APPIMAGE_NAME}.sha256"

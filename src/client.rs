@@ -40,6 +40,19 @@ pub fn is_animepahe_url(raw_url: &str) -> bool {
         .any(|d| lower == *d || lower.ends_with(&format!(".{}", d)))
 }
 
+fn is_m3u8_url(raw_url: &str) -> bool {
+    url::Url::parse(raw_url)
+        .map(|u| u.path().to_ascii_lowercase().ends_with(".m3u8"))
+        .unwrap_or_else(|_| {
+            raw_url
+                .split('?')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .ends_with(".m3u8")
+        })
+}
+
 pub fn format_cf_cookie(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -91,15 +104,54 @@ fn is_rate_limit_text(lower_text: &str) -> bool {
         || lower_text.contains("status code 429")
 }
 
+#[cfg(any(not(target_os = "android"), test))]
+fn is_transient_server_error_html(lower_body: &str) -> bool {
+    lower_body.contains("<title>502 ")
+        || lower_body.contains("<title>503 ")
+        || lower_body.contains("<title>504 ")
+        || lower_body.contains("<title>520 ")
+        || lower_body.contains("<title>521 ")
+        || lower_body.contains("<title>522 ")
+        || lower_body.contains("<title>523 ")
+        || lower_body.contains("<title>524 ")
+        || lower_body.contains("502 bad gateway")
+        || lower_body.contains("503 service temporarily unavailable")
+        || lower_body.contains("503 service unavailable")
+        || lower_body.contains("504 gateway time-out")
+        || lower_body.contains("504 gateway timeout")
+}
+
+#[cfg(any(not(target_os = "android"), test))]
+const STATUS_MARKER: &str = "\n__PAHE_STATUS__:";
+
+#[cfg(any(not(target_os = "android"), test))]
+fn split_curl_status_marker(raw: &str) -> (&str, Option<u16>) {
+    if let Some(idx) = raw.rfind(STATUS_MARKER) {
+        let body = &raw[..idx];
+        let code_str = raw[idx + STATUS_MARKER.len()..].trim();
+        if let Ok(code) = code_str.parse::<u16>() {
+            return (body, Some(code));
+        }
+    }
+    (raw, None)
+}
+
 fn is_cloudflare_challenge_body(is_success_status: Option<bool>, lower_body: &str) -> bool {
+    // Note: normal HTTP 200 OK AnimePahe HTML pages include Cloudflare's passive
+    // background telemetry scripts (`/cdn-cgi/challenge-platform/scripts/precursor/main.js`
+    // and `.../scripts/jsd/main.js`). Only match active interstitial markers or
+    // `/cdn-cgi/challenge-platform` when paired with a non-2xx status.
     let explicit_marker = lower_body.contains("<title>just a moment")
+        || lower_body.contains("<title>attention required! | cloudflare")
         || lower_body.contains("cf-browser-verification")
         || lower_body.contains("_cf_chl_opt")
-        || lower_body.contains("/cdn-cgi/challenge-platform");
+        || lower_body.contains("/cdn-cgi/challenge-platform/h/");
     if explicit_marker {
         return true;
     }
-    is_success_status == Some(false) && lower_body.contains("just a moment...")
+    is_success_status == Some(false)
+        && (lower_body.contains("just a moment...")
+            || lower_body.contains("/cdn-cgi/challenge-platform"))
 }
 
 fn extract_chrome_major(ua: &str) -> Option<&str> {
@@ -147,7 +199,7 @@ impl HttpClient {
 
     /// Locate a Cloudflare-capable HTTP client. Native curl-impersonate is
     /// preferred; the bundled `animepahe-curl` helper (curl_cffi) is a
-    /// supported fallback for installations created by `requirements.sh`.
+    /// supported fallback for installations created by `requirements.sh` or `requirements.ps1`.
     pub fn find_cf_client() -> Option<PathBuf> {
         let project = resource_dir();
 
@@ -157,13 +209,60 @@ impl HttpClient {
                 candidates.push(path);
             }
         }
-        if let Some(home) = std::env::var_os("HOME") {
-            let home = PathBuf::from(home);
-            candidates.push(home.join(".local/bin/curl-impersonate"));
-            candidates.push(home.join(".local/bin/animepahe-curl"));
+
+        let bin_names: &[&str] = if cfg!(target_os = "windows") {
+            &[
+                "curl-impersonate.exe",
+                "animepahe-curl.exe",
+                "animepahe-curl.cmd",
+            ]
+        } else {
+            &["curl-impersonate", "animepahe-curl"]
+        };
+
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(exe_dir) = exe.parent() {
+                for bin in bin_names {
+                    candidates.push(exe_dir.join(bin));
+                    candidates.push(exe_dir.join("bin").join(bin));
+                }
+            }
         }
-        candidates.push(project.join(".uv/bin/curl-impersonate"));
-        candidates.push(project.join(".uv/bin/animepahe-curl"));
+
+        for dir in [
+            project.join(".uv").join("win").join("bin"),
+            project.join(".uv").join("win").join("Scripts"),
+            project.join(".uv").join("bin"),
+            project.join(".uv").join("Scripts"),
+            project.join("bin"),
+        ] {
+            for bin in bin_names {
+                candidates.push(dir.join(bin));
+            }
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+                let local_bin = PathBuf::from(local).join("PaheFlow").join("bin");
+                for bin in bin_names {
+                    candidates.push(local_bin.join(bin));
+                }
+            }
+            if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+                let local_bin = PathBuf::from(profile).join(".local").join("bin");
+                for bin in bin_names {
+                    candidates.push(local_bin.join(bin));
+                }
+            }
+        }
+
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            let local_bin = PathBuf::from(home).join(".local").join("bin");
+            for bin in bin_names {
+                candidates.push(local_bin.join(bin));
+            }
+        }
 
         candidates.into_iter().find(|path| path.is_file())
     }
@@ -196,7 +295,7 @@ impl HttpClient {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
-        self.last_request.store(stored, Ordering::Relaxed);
+        self.last_request.fetch_max(stored, Ordering::Relaxed);
     }
 
     pub fn enforce_backoff(&self, backoff_ms: u64) {
@@ -205,7 +304,7 @@ impl HttpClient {
             .unwrap_or_default()
             .as_millis() as u64
             + backoff_ms;
-        self.last_request.store(future_ms, Ordering::Relaxed);
+        self.last_request.fetch_max(future_ms, Ordering::Relaxed);
     }
 
     pub async fn fetch(
@@ -225,19 +324,47 @@ impl HttpClient {
             };
 
             if prefer_flag.load(Ordering::Relaxed) {
-                self.throttle().await;
-                match crate::android::android_webview_fetch(url, referer, cf_cookie, &cfg.ua).await
-                {
-                    Ok(body) => return Ok(body),
-                    Err(err) => {
-                        if err.contains("429") || err.to_ascii_lowercase().contains("rate-limit") {
-                            self.enforce_backoff(4000);
-                        } else if !is_cloudflare_error(&err) && !err.contains("403") {
-                            prefer_flag.store(false, Ordering::Relaxed);
+                let mut last_err = String::from("WebView request failed");
+                for attempt in 1..=4 {
+                    self.throttle().await;
+                    match crate::android::android_webview_fetch(url, referer, cf_cookie, &cfg.ua)
+                        .await
+                    {
+                        Ok(body) => return Ok(body),
+                        Err(err) => {
+                            let lower = err.to_ascii_lowercase();
+                            let is_429 = err.contains("429")
+                                || lower.contains("rate-limit")
+                                || lower.contains("rate limit")
+                                || lower.contains("too many requests");
+                            if is_429 {
+                                let backoff_ms = (2000 * (1u64 << attempt)).min(16_000);
+                                self.enforce_backoff(backoff_ms);
+                                last_err = err;
+                                if attempt < 4 {
+                                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                                    continue;
+                                }
+                                return Err(last_err);
+                            }
+                            if !is_cloudflare_error(&err) && !err.contains("403") {
+                                if lower.contains("timed out") || lower.contains("network error") {
+                                    last_err = err;
+                                    if attempt < 3 {
+                                        tokio::time::sleep(Duration::from_millis(
+                                            600 * attempt as u64,
+                                        ))
+                                        .await;
+                                        continue;
+                                    }
+                                }
+                                prefer_flag.store(false, Ordering::Relaxed);
+                            }
+                            return Err(err);
                         }
-                        return Err(err);
                     }
                 }
+                return Err(last_err);
             }
 
             match self.fetch_reqwest(url, referer, cfg).await {
@@ -270,6 +397,7 @@ impl HttpClient {
         {
             let bin = Self::find_impersonate_binary();
             let bin_str = bin.to_string_lossy().to_string();
+            let is_animepahe_curl = bin_str.to_ascii_lowercase().contains("animepahe-curl");
             let is_animepahe = is_animepahe_url(url);
 
             let mut last_error = String::from("Request to animepahe failed.");
@@ -278,13 +406,22 @@ impl HttpClient {
                 self.throttle().await;
 
                 let mut cmd = Command::new(&bin);
-                cmd.arg("-sS")
+                #[cfg(target_os = "windows")]
+                {
+                    cmd.creation_flags(0x08000000);
+                }
+                cmd.kill_on_drop(true)
+                    .arg("-sS")
                     .arg("-L")
                     .arg("--compressed")
                     .arg("--max-time")
                     .arg(TIMEOUT_SECS.to_string())
                     .arg("--connect-timeout")
                     .arg("10");
+
+                if !is_animepahe_curl {
+                    cmd.arg("-w").arg(format!("{}%{{http_code}}", STATUS_MARKER));
+                }
 
                 if bin_str.contains("impersonate") {
                     cmd.arg("--impersonate").arg("firefox147");
@@ -305,6 +442,11 @@ impl HttpClient {
 
                 if let Some(ref_url) = referer {
                     cmd.arg("-H").arg(format!("Referer: {}", ref_url));
+                    if is_m3u8_url(url) {
+                        if let Some(origin) = crate::kwik::origin_of(ref_url) {
+                            cmd.arg("-H").arg(format!("Origin: {}", origin));
+                        }
+                    }
                 }
 
                 cmd.arg(url);
@@ -312,12 +454,18 @@ impl HttpClient {
                 let output_res = cmd.output().await;
                 match output_res {
                     Ok(output) => {
-                        let stdout_str = String::from_utf8_lossy(&output.stdout).to_string();
+                        let raw_stdout = String::from_utf8_lossy(&output.stdout).to_string();
+                        let (body_slice, http_code) = if is_animepahe_curl {
+                            (raw_stdout.as_str(), None)
+                        } else {
+                            split_curl_status_marker(&raw_stdout)
+                        };
+                        let stdout_str = body_slice.to_string();
                         let stderr_str = String::from_utf8_lossy(&output.stderr).to_string();
                         let combined = format!("{}\n{}", stdout_str, stderr_str);
                         let lower_combined = combined.to_lowercase();
 
-                        let is_rate_limit = is_rate_limit_text(&lower_combined);
+                        let is_rate_limit = http_code == Some(429) || is_rate_limit_text(&lower_combined);
 
                         if is_rate_limit {
                             let backoff_ms = (1200 * (1 << attempt)).min(16000) + (attempt * 150);
@@ -334,10 +482,11 @@ impl HttpClient {
                             continue;
                         }
 
-                        if is_cloudflare_challenge_body(
-                            Some(output.status.success()),
-                            &lower_combined,
-                        ) {
+                        let http_ok = http_code
+                            .map(|c| (200..400).contains(&c))
+                            .unwrap_or_else(|| output.status.success());
+
+                        if is_cloudflare_challenge_body(Some(http_ok), &lower_combined) {
                             return Err(String::from(
                                 "Cloudflare is challenging this request (HTTP 403 challenge). Tap 'Solve Cloudflare' or update cf_clearance in Settings.",
                             ));
@@ -349,13 +498,36 @@ impl HttpClient {
                                 "Cloudflare refused this request (IP or cookie blocked). Tap 'Solve Cloudflare' or copy a fresh cf_clearance into Settings.",
                             ));
                         }
+                        if http_code == Some(403) {
+                            return Err(String::from(
+                                "Cloudflare is challenging this request (HTTP 403 challenge). Tap 'Solve Cloudflare' or update cf_clearance in Settings.",
+                            ));
+                        }
+                        if http_code == Some(404) || http_code == Some(410) {
+                            return Err(format!(
+                                "HTTP request failed with status code {}",
+                                http_code.unwrap()
+                            ));
+                        }
+                        if matches!(http_code, Some(c) if c >= 500)
+                            || is_transient_server_error_html(&lower_combined)
+                        {
+                            let code_label = http_code
+                                .map(|c| c.to_string())
+                                .unwrap_or_else(|| "5xx".to_string());
+                            last_error = format!("HTTP server error ({})", code_label);
+                            tokio::time::sleep(Duration::from_millis(800 * attempt)).await;
+                            continue;
+                        }
 
-                        if output.status.success() {
+                        if output.status.success() && http_ok {
                             return Ok(stdout_str);
                         } else {
                             let stderr_str = String::from_utf8_lossy(&output.stderr).to_string();
                             last_error = if !stderr_str.trim().is_empty() {
                                 stderr_str
+                            } else if let Some(code) = http_code {
+                                format!("HTTP request failed with status code {}", code)
                             } else {
                                 format!(
                                     "HTTP request failed with status code {:?}",
@@ -375,6 +547,153 @@ impl HttpClient {
 
             Err(last_error)
         }
+    }
+
+    /// Fetches raw binary bytes (such as HLS AES-128 `mon.key` files, fMP4 init
+    /// maps, or 403-fallback segments) through the browser-like client so
+    /// Cloudflare TLS-fingerprint checks pass without corrupting non-UTF-8 bytes.
+    pub async fn fetch_binary(
+        &self,
+        url: &str,
+        referer: Option<&str>,
+        cfg: &AppConfig,
+    ) -> Result<Vec<u8>, String> {
+        #[cfg(target_os = "android")]
+        {
+            let is_animepahe = is_animepahe_url(url);
+            if is_animepahe {
+                self.throttle().await;
+            }
+            let cf_cookie = if is_animepahe { cfg.cf.as_str() } else { "" };
+            crate::android::android_webview_fetch_bytes(url, referer, cf_cookie, &cfg.ua).await
+        }
+
+        #[cfg(not(target_os = "android"))]
+        {
+            let bin = Self::find_impersonate_binary();
+            let bin_str = bin.to_string_lossy().to_string();
+            let is_animepahe = is_animepahe_url(url);
+            let mut last_error = String::from("Binary HTTP request failed.");
+
+            for attempt in 1..=3 {
+                if is_animepahe {
+                    self.throttle().await;
+                }
+
+                let mut cmd = Command::new(&bin);
+                #[cfg(target_os = "windows")]
+                {
+                    cmd.creation_flags(0x08000000);
+                }
+                cmd.kill_on_drop(true)
+                    .arg("-sS")
+                    .arg("--fail")
+                    .arg("-L")
+                    .arg("--compressed")
+                    .arg("--max-time")
+                    .arg(TIMEOUT_SECS.to_string())
+                    .arg("--connect-timeout")
+                    .arg("10")
+                    .arg("-H")
+                    .arg("Accept: */*");
+
+                if bin_str.contains("impersonate") {
+                    cmd.arg("--impersonate").arg("firefox147");
+                }
+
+                if is_animepahe {
+                    let cookie_hdr = format_cf_cookie(&cfg.cf);
+                    if !cookie_hdr.is_empty() {
+                        cmd.arg("-b").arg(cookie_hdr);
+                    }
+                }
+
+                if !cfg.ua.trim().is_empty() {
+                    cmd.arg("-A").arg(cfg.ua.trim());
+                }
+
+                if let Some(ref_url) = referer.filter(|r| !r.is_empty()) {
+                    cmd.arg("-H").arg(format!("Referer: {}", ref_url));
+                    if let Some(origin) = crate::kwik::origin_of(ref_url) {
+                        cmd.arg("-H").arg(format!("Origin: {}", origin));
+                    }
+                }
+
+                cmd.arg(url);
+
+                match cmd.output().await {
+                    Ok(output) if output.status.success() => {
+                        return Ok(output.stdout);
+                    }
+                    Ok(output) => {
+                        let stderr_str = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                        if stderr_str.contains("403") {
+                            last_error = format!("HTTP 403 Forbidden ({})", stderr_str);
+                            if attempt >= 2 {
+                                return Err(last_error);
+                            }
+                        } else if stderr_str.contains("404") || stderr_str.contains("410") {
+                            return Err(format!("HTTP error ({})", stderr_str));
+                        } else {
+                            last_error = if !stderr_str.is_empty() {
+                                stderr_str
+                            } else {
+                                format!(
+                                    "Binary HTTP request failed with status {:?}",
+                                    output.status.code()
+                                )
+                            };
+                        }
+                    }
+                    Err(_) => {
+                        return self.fetch_bytes_reqwest(url, referer, cfg).await;
+                    }
+                }
+
+                if attempt < 3 {
+                    tokio::time::sleep(Duration::from_millis(400 * attempt)).await;
+                }
+            }
+
+            Err(last_error)
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    async fn fetch_bytes_reqwest(
+        &self,
+        url: &str,
+        referer: Option<&str>,
+        cfg: &AppConfig,
+    ) -> Result<Vec<u8>, String> {
+        let mut req = self
+            .http
+            .get(url)
+            .header(reqwest::header::ACCEPT, "*/*")
+            .header("sec-fetch-dest", "empty")
+            .header("sec-fetch-mode", "cors")
+            .header("sec-fetch-site", "cross-site");
+        if !cfg.ua.trim().is_empty() {
+            req = req.header(reqwest::header::USER_AGENT, cfg.ua.trim());
+        }
+        if let Some(ref_url) = referer.filter(|r| !r.is_empty()) {
+            req = req.header(reqwest::header::REFERER, ref_url);
+            if let Some(origin) = crate::kwik::origin_of(ref_url) {
+                req = req.header(reqwest::header::ORIGIN, origin);
+            }
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("Binary request failed: {}", e))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!("HTTP {}", status));
+        }
+        resp.bytes()
+            .await
+            .map(|b| b.to_vec())
+            .map_err(|e| format!("Failed reading binary response: {}", e))
     }
 
     pub async fn fetch_reqwest(
@@ -421,7 +740,13 @@ impl HttpClient {
             } else {
                 "cross-site"
             };
-            if url.contains("/api") {
+            let is_manifest = is_m3u8_url(url);
+            if is_manifest {
+                req = req.header(reqwest::header::ACCEPT, "*/*");
+                req = req.header("sec-fetch-dest", "empty");
+                req = req.header("sec-fetch-mode", "cors");
+                req = req.header("sec-fetch-site", fetch_site);
+            } else if url.contains("/api") {
                 req = req.header(
                     reqwest::header::ACCEPT,
                     "application/json, text/javascript, */*; q=0.01",
@@ -457,6 +782,11 @@ impl HttpClient {
             });
             if let Some(ref_url) = effective_ref {
                 req = req.header(reqwest::header::REFERER, ref_url);
+                if is_manifest {
+                    if let Some(origin) = crate::kwik::origin_of(ref_url) {
+                        req = req.header(reqwest::header::ORIGIN, origin);
+                    }
+                }
             }
 
             match req.send().await {
@@ -638,6 +968,12 @@ impl HttpClient {
                         }
                     } else {
                         last_error = format!("HTTP request failed with status code {}", status);
+                        if status == reqwest::StatusCode::FORBIDDEN
+                            || status == reqwest::StatusCode::NOT_FOUND
+                            || status == reqwest::StatusCode::GONE
+                        {
+                            return Err(last_error);
+                        }
                     }
                 }
                 Err(err) => {
@@ -682,13 +1018,21 @@ mod tests {
             Some(true),
             r#"{"title":"just a moment... in time"}"#
         ));
+        assert!(!is_cloudflare_challenge_body(
+            Some(true),
+            r#"<html><head><title>Episode 4 :: animepahe</title></head><body><script>var u='/cdn-cgi/challenge-platform/scripts/precursor/main.js?ray=abc';</script></body></html>"#
+        ));
         assert!(is_cloudflare_challenge_body(
             Some(false),
             "just a moment... please wait"
         ));
         assert!(is_cloudflare_challenge_body(
             Some(true),
-            "<html><head><title>Just a moment...</title></head><body>_cf_chl_opt</body></html>"
+            "<html><head><title>just a moment...</title></head><body>_cf_chl_opt</body></html>"
+        ));
+        assert!(is_cloudflare_challenge_body(
+            Some(true),
+            "<html><head><title>attention required! | cloudflare</title></head></html>"
         ));
     }
 
@@ -738,5 +1082,43 @@ mod tests {
         assert!(is_cloudflare_error("just a moment... please wait"));
         assert!(!is_cloudflare_error("connection reset by peer"));
         assert!(!is_cloudflare_error("file not found (404)"));
+    }
+
+    #[test]
+    fn curl_status_marker_splits_body_and_code() {
+        let (body, code) = split_curl_status_marker("{\"ok\":true}\n__PAHE_STATUS__:200\n");
+        assert_eq!(body, "{\"ok\":true}");
+        assert_eq!(code, Some(200));
+
+        let (body2, code2) = split_curl_status_marker("<html>502</html>\n__PAHE_STATUS__:502");
+        assert_eq!(body2, "<html>502</html>");
+        assert_eq!(code2, Some(502));
+
+        let (body3, code3) = split_curl_status_marker("plain body without marker");
+        assert_eq!(body3, "plain body without marker");
+        assert_eq!(code3, None);
+    }
+
+    #[test]
+    fn transient_server_error_html_detected() {
+        assert!(is_transient_server_error_html(
+            "<html><head><title>502 bad gateway</title></head></html>"
+        ));
+        assert!(is_transient_server_error_html(
+            "<html><body><h1>503 service temporarily unavailable</h1></body></html>"
+        ));
+        assert!(!is_transient_server_error_html(
+            "<html><head><title>animepahe</title></head></html>"
+        ));
+    }
+
+    #[test]
+    fn enforce_backoff_never_shrinks_existing_window() {
+        let client = HttpClient::new();
+        client.enforce_backoff(10_000);
+        let first = client.last_request.load(Ordering::Relaxed);
+        client.enforce_backoff(500);
+        let second = client.last_request.load(Ordering::Relaxed);
+        assert!(second >= first);
     }
 }

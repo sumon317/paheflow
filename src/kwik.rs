@@ -93,6 +93,31 @@ fn parse_base(s: &str, radix: u32) -> Option<usize> {
     Some(val)
 }
 
+/// Returns the origin (`scheme://host`) of a URL, if it is an HTTP(S) URL.
+pub fn origin_of(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url).ok()?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    parsed.host_str().map(|host| match parsed.port() {
+        Some(port) => format!("{}://{}:{}", scheme, host, port),
+        None => format!("{}://{}", scheme, host),
+    })
+}
+
+/// Builds the `Referer` value for the HLS CDN from the embed that produced the
+/// playlist. Kwik rotates its front domain (`kwik.cx` -> `kwik.si` ->
+/// `kwik.to`, ...), and the CDN checks the referer against the domain that
+/// actually served the embed. Hard-coding one domain makes every playlist,
+/// key and segment request fail with HTTP 403 as soon as that rotation
+/// happens.
+pub fn referer_for_embed(embed_url: &str) -> String {
+    origin_of(embed_url)
+        .map(|origin| format!("{}/", origin))
+        .unwrap_or_else(|| "https://kwik.cx/".to_string())
+}
+
 /// Extracts the direct .m3u8 playlist URL from Kwik HTML page content
 pub fn extract_m3u8_from_kwik(html: &str) -> Option<String> {
     // Locate each `eval(function(...)` start boundary individually so an earlier
@@ -123,6 +148,28 @@ fn find_m3u8(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn referer_for_embed_follows_the_actual_kwik_domain() {
+        assert_eq!(
+            referer_for_embed("https://kwik.si/e/abc123"),
+            "https://kwik.si/"
+        );
+        assert_eq!(
+            referer_for_embed("https://kwik.cx/e/abc123"),
+            "https://kwik.cx/"
+        );
+        assert_eq!(
+            referer_for_embed("https://kwik.si:8443/e/abc123"),
+            "https://kwik.si:8443/"
+        );
+        assert_eq!(referer_for_embed("not a url"), "https://kwik.cx/");
+        assert_eq!(
+            origin_of("https://kwik.si/e/abc123").as_deref(),
+            Some("https://kwik.si")
+        );
+        assert_eq!(origin_of("ftp://kwik.si/e/abc123"), None);
+    }
 
     #[test]
     fn test_dean_edwards() {

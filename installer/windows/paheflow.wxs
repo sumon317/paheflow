@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="PaheFlow"
+    Manufacturer="PaheFlow"
+    Version="$(var.Version)"
+    UpgradeCode="8E9F4E2D-5A3B-4C7A-9B2D-6E1F8A4C3D90"
+    Scope="perUser"
+    Compressed="yes">
+
+    <SummaryInformation Description="PaheFlow native AnimePahe stream extractor and downloader" />
+    <MajorUpgrade
+      DowngradeErrorMessage="A newer version of PaheFlow is already installed."
+      AllowSameVersionUpgrades="yes" />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="PaheFlowIcon.ico" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="PaheFlowIcon.ico" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="UserProgramsDir" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="PaheFlow" />
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="PaheFlow" />
+    </StandardDirectory>
+
+    <Feature Id="MainFeature" Title="PaheFlow" Level="1">
+      <ComponentGroupRef Id="ProductComponents" />
+      <ComponentRef Id="ApplicationShortcut" />
+    </Feature>
+
+    <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
+      <Component Id="MainExecutable" Guid="*">
+        <RegistryValue Root="HKCU" Key="Software\PaheFlow" Name="MainExe" Type="integer" Value="1" KeyPath="yes" />
+        <File Id="PaheFlowExe" Source="$(var.BinPath)" Name="paheflow.exe" />
+        <RemoveFolder Id="RemoveUserProgramsDir" Directory="UserProgramsDir" On="uninstall" />
+        <RemoveFolder Id="RemoveInstallDir" Directory="INSTALLFOLDER" On="uninstall" />
+      </Component>
+      <Component Id="DocsAndConfig" Guid="*">
+        <RegistryValue Root="HKCU" Key="Software\PaheFlow" Name="Docs" Type="integer" Value="1" KeyPath="yes" />
+        <File Id="ReadmeMd" Source="README.md" />
+        <File Id="LicenseFile" Source="LICENSE" />
+        <File Id="ConfigExample" Source="config.example.json" />
+      </Component>
+    </ComponentGroup>
+
+    <DirectoryRef Id="ApplicationProgramsFolder">
+      <Component Id="ApplicationShortcut" Guid="*">
+        <Shortcut
+          Id="StartMenuShortcut"
+          Name="PaheFlow"
+          Description="Native AnimePahe stream extractor and downloader"
+          Target="[INSTALLFOLDER]paheflow.exe"
+          WorkingDirectory="INSTALLFOLDER"
+          Icon="PaheFlowIcon.ico" />
+        <RemoveFolder Id="CleanUpStartMenuFolder" On="uninstall" />
+        <RegistryValue Root="HKCU" Key="Software\PaheFlow" Name="installed" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+  </Package>
+</Wix>
