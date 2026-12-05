@@ -92,13 +92,21 @@ jobs:
           set -euo pipefail
           mkdir -p release-assets
           BUILD_TOOLS=$(dirname "$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -name zipalign | sort -V | tail -n 1)")
-          UNSIGNED=$(find src-tauri/gen/android -type f -name '*-unsigned.apk' | head -n 1)
+          APK_ROOT="src-tauri/gen/android/app/build/outputs/apk"
+          echo "Discovered APK outputs:"
+          find "$APK_ROOT" -type f -name '*.apk' || true
+          UNSIGNED=$(find "$APK_ROOT" -type f -path '*/universal/release/*-unsigned.apk' | head -n 1 || true)
           if [ -z "$UNSIGNED" ]; then
-            UNSIGNED=$(find src-tauri/gen/android -type f -name '*.apk' | head -n 1)
+            UNSIGNED=$(find "$APK_ROOT" -type f -path '*/universal/release/*.apk' | head -n 1 || true)
           fi
           if [ -z "$UNSIGNED" ]; then
-            echo "No APK found in src-tauri/gen/android" >&2
-            find src-tauri/gen/android -type f -name '*.apk' 2>/dev/null || true
+            UNSIGNED=$(find "$APK_ROOT" -type f -name '*-unsigned.apk' | head -n 1 || true)
+          fi
+          if [ -z "$UNSIGNED" ]; then
+            UNSIGNED=$(find "$APK_ROOT" -type f -name '*.apk' | head -n 1 || true)
+          fi
+          if [ -z "$UNSIGNED" ] || [ ! -f "$UNSIGNED" ]; then
+            echo "No built APK found under $APK_ROOT" >&2
             exit 1
           fi
           echo "Unsigned APK: $UNSIGNED"
