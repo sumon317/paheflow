@@ -858,8 +858,31 @@ function patchBuildGradle() {
     );
   }
 
-  // Disable R8 minification in release so Tauri & GeckoView Kotlin/JNI bridge classes are preserved
+  // Disable R8 minification in release so Tauri & GeckoView Kotlin/JNI bridge classes are preserved.
+  //
+  // Tauri v2.13's template does NOT use `isMinifyEnabled` in the release block — it
+  // enables shrinking through the newer `optimization { enable = true }` DSL plus a
+  // fileTree-based `proguardFiles(...)` include. Patching only `isMinifyEnabled`
+  // therefore never matched, so `minifyUniversalReleaseWithR8` still ran and failed
+  // on GeckoView's transitive SnakeYAML dependency, which references JDK-only
+  // `java.beans.*` classes that do not exist on Android:
+  //   R8: Missing class java.beans.BeanInfo (referenced from org.yaml.snakeyaml...)
+  //
+  // Strip every opt-in spelling and set the AGP flags directly inside the release
+  // block. Both replacements are deliberately brace-free so they cannot mis-nest
+  // on the `fileTree(".")` brackets that follow.
+  gradle = gradle.replace(
+    /optimization\s*\{\s*enable\s*=\s*true\s*\}/g,
+    'isMinifyEnabled = false\n            isShrinkResources = false',
+  );
   gradle = gradle.replace(/isMinifyEnabled\s*=\s*true/g, 'isMinifyEnabled = false');
+  gradle = gradle.replace(/isShrinkResources\s*=\s*true/g, 'isShrinkResources = false');
+  if (!/getByName\("release"\)\s*\{\s*isMinifyEnabled = false/.test(gradle)) {
+    gradle = gradle.replace(
+      /getByName\("release"\)\s*\{/,
+      'getByName("release") {\n            isMinifyEnabled = false\n            isShrinkResources = false',
+    );
+  }
 
   // Ensure Java 17 / Kotlin 17 compatibility required by Mozilla GeckoView.
   //
@@ -921,10 +944,39 @@ function patchBuildGradle() {
   console.log(`[android-config] Patched ${path.relative(ROOT, APP_GRADLE_PATH)} with ${GECKOVIEW_ARTIFACT}`);
 }
 
+// Tauri's app template pulls in every `**/*.pro` file under the app directory via
+// `proguardFiles(*fileTree(".") { include("**/*.pro") })`, so simply dropping this
+// file next to `build.gradle.kts` is enough for Gradle to pick it up. GeckoView and
+// SnakeYAML reference JDK-only `java.beans.*` classes that do not exist on Android,
+// which R8 (in full mode) reports as "Missing classes detected while running R8".
+function writeProguardRules() {
+  const rulesPath = path.join(APP_DIR, 'proguard-paheflow.pro');
+  const rules = `# PaheFlow / GeckoView R8 keep rules.
+#
+# GeckoView 137 pulls SnakeYAML in transitively, and SnakeYAML's introspection code
+# references java.beans.* classes that are absent from the Android runtime. R8 in
+# full mode treats those as hard errors ("Missing classes detected"), not warnings.
+# They are never reached on Android, so silence them instead of failing the build.
+
+-dontwarn java.beans.**
+-dontwarn org.yaml.snakeyaml.**
+
+# Tauri's JNI bridge and plugin reflection rely on runtime annotation processing.
+-keep class app.tauri.** { *; }
+-keep class com.animepahe.paheflow.** { *; }
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}
+`;
+  fs.writeFileSync(rulesPath, rules, 'utf8');
+  console.log(`[android-config] Wrote ${path.relative(ROOT, rulesPath)}`);
+}
+
 configureAndroidIcons();
 writeNetworkSecurityConfig();
 writeGeckoWebExtension();
 writeKotlinSources();
+writeProguardRules();
 patchAndroidManifest();
 patchBuildGradle();
 console.log('[android-config] Android project configuration complete (with inbuilt GeckoView solver).');
