@@ -167,6 +167,16 @@ fn extract_chrome_major(ua: &str) -> Option<&str> {
     }
 }
 
+#[cfg(not(target_os = "android"))]
+fn impersonate_profile_for_ua(ua: &str) -> &'static str {
+    let lower = ua.to_ascii_lowercase();
+    if (lower.contains("chrome/") || lower.contains("edg/")) && !lower.contains("firefox/") {
+        "chrome145"
+    } else {
+        "firefox147"
+    }
+}
+
 #[derive(Clone)]
 pub struct HttpClient {
     last_request: Arc<AtomicU64>,
@@ -225,6 +235,7 @@ impl HttpClient {
                 for bin in bin_names {
                     candidates.push(exe_dir.join(bin));
                     candidates.push(exe_dir.join("bin").join(bin));
+                    candidates.push(exe_dir.join("app-bundle").join("bin").join(bin));
                 }
             }
         }
@@ -424,7 +435,8 @@ impl HttpClient {
                 }
 
                 if bin_str.contains("impersonate") {
-                    cmd.arg("--impersonate").arg("firefox147");
+                    cmd.arg("--impersonate")
+                        .arg(impersonate_profile_for_ua(&cfg.ua));
                 }
 
                 // Only attach AnimePahe's cf_clearance to animepahe domains.
@@ -598,7 +610,8 @@ impl HttpClient {
                     .arg("Accept: */*");
 
                 if bin_str.contains("impersonate") {
-                    cmd.arg("--impersonate").arg("firefox147");
+                    cmd.arg("--impersonate")
+                        .arg(impersonate_profile_for_ua(&cfg.ua));
                 }
 
                 if is_animepahe {

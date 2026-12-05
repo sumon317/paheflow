@@ -2441,6 +2441,18 @@ async fn post_auto_detect_cookie(
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
 
+    if since > 0 && state.last_credential_sync_at.load(Ordering::SeqCst) > since {
+        let cfg = read_config();
+        if !cfg.cf.trim().is_empty() {
+            return Ok(Json(serde_json::json!({
+                "ok": true,
+                "config": public_config(&cfg),
+                "source": "In-App Verification",
+                "length": cfg.cf.trim().len()
+            })));
+        }
+    }
+
     let detected = tokio::task::spawn_blocking(crate::autocookie::detect_from_firefox)
         .await
         .ok()
@@ -2448,33 +2460,24 @@ async fn post_auto_detect_cookie(
 
     if let Some(detected) = detected {
         let mut current = read_config();
-        current.cf = detected.cf.clone();
-        current.ua = detected.ua.clone();
-        if let Ok(saved) = write_config(current) {
-            state.mark_credential_sync();
-            println!(
-                "[Auto-Config] Manual auto-detect imported Cloudflare credentials from {}",
-                detected.source
-            );
-            return Ok(Json(serde_json::json!({
-                "ok": true,
-                "config": public_config(&saved),
-                "source": detected.source,
-                "length": detected.cf.len(),
-                "fingerprint": detected.fingerprint()
-            })));
-        }
-    }
-
-    if since > 0 && state.last_credential_sync_at.load(Ordering::SeqCst) > since {
-        let cfg = read_config();
-        if !cfg.cf.trim().is_empty() {
-            return Ok(Json(serde_json::json!({
-                "ok": true,
-                "config": public_config(&cfg),
-                "source": "Browser Sync",
-                "length": cfg.cf.trim().len()
-            })));
+        let is_unchanged = !current.cf.trim().is_empty() && current.cf.trim() == detected.cf.trim();
+        if since == 0 || !is_unchanged {
+            current.cf = detected.cf.clone();
+            current.ua = detected.ua.clone();
+            if let Ok(saved) = write_config(current) {
+                state.mark_credential_sync();
+                println!(
+                    "[Auto-Config] Manual auto-detect imported Cloudflare credentials from {}",
+                    detected.source
+                );
+                return Ok(Json(serde_json::json!({
+                    "ok": true,
+                    "config": public_config(&saved),
+                    "source": detected.source,
+                    "length": detected.cf.len(),
+                    "fingerprint": detected.fingerprint()
+                })));
+            }
         }
     }
 

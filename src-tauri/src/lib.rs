@@ -19,11 +19,7 @@ pub mod server;
 pub mod stream;
 pub mod updater;
 
-use crate::{
-    client::HttpClient,
-    runner::Runner,
-    server::AppState,
-};
+use crate::{client::HttpClient, runner::Runner, server::AppState};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
@@ -93,7 +89,9 @@ fn configure_runtime_paths(app: &AppHandle) -> PathBuf {
     if std::env::var_os("ANIMEPAHE_GUI_RESOURCES").is_none() {
         if let Ok(res_dir) = app.path().resource_dir() {
             let bundled = res_dir.join("app-bundle");
-            if bundled.join("dist").join("client").join("index.html").is_file() {
+            if bundled.join("dist").join("client").join("index.html").is_file()
+                || bundled.join("bin").join("curl-impersonate.exe").is_file()
+            {
                 std::env::set_var("ANIMEPAHE_GUI_RESOURCES", &bundled);
             }
         }
@@ -114,8 +112,37 @@ fn configure_runtime_paths(app: &AppHandle) -> PathBuf {
     solver_profile
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn extract_cf_clearance_from_window(
+    win: &tauri::WebviewWindow,
+    target_url: &Url,
+) -> Option<String> {
+    if let Ok(cookies) = win.cookies_for_url(target_url.clone()) {
+        if let Some(cf) = cookies
+            .into_iter()
+            .find(|c| c.name() == "cf_clearance" && c.value().trim().len() >= 10)
+        {
+            return Some(cf.value().trim().to_string());
+        }
+    }
+    if let Ok(all_cookies) = win.cookies() {
+        if let Some(cf) = all_cookies.into_iter().find(|c| {
+            c.name() == "cf_clearance"
+                && c.value().trim().len() >= 10
+                && c.domain()
+                    .map(|d| d.to_ascii_lowercase().contains("animepahe"))
+                    .unwrap_or(true)
+        }) {
+            return Some(cf.value().trim().to_string());
+        }
+    }
+    None
+}
+
+// IMPORTANT: Must be `async fn` — creating a WebviewWindow from a synchronous
+// command on Windows deadlocks WebView2's COM STA message loop.
 #[tauri::command]
-fn open_verification_window(
+async fn open_verification_window(
     app: AppHandle,
     state: State<'_, DesktopState>,
     solver_ua: Option<String>,
@@ -129,36 +156,38 @@ fn open_verification_window(
             return Ok(OpenSolverResult { opened: true });
         }
 
+        let prev_cf = read_config().cf.trim().to_string();
         let target_url = Url::parse(TARGET_CF_URL).map_err(|e| e.to_string())?;
-        let _solver_window =
+        let solver_window =
             WebviewWindowBuilder::new(&app, "cf-solver", WebviewUrl::External(target_url.clone()))
                 .title("Cloudflare Verification — PaheFlow")
-                .inner_size(560.0, 700.0)
+                .inner_size(640.0, 740.0)
                 .min_inner_size(420.0, 520.0)
                 .data_directory(state.solver_profile_dir.clone())
                 .center()
                 .build()
                 .map_err(|e| e.to_string())?;
 
+        // Snapshot any stale cf_clearance already sitting in the persistent
+        // profile so we wait for a fresh clearance instead of immediately
+        // slamming the window shut with an expired cookie.
+        let initial_solver_cf =
+            extract_cf_clearance_from_window(&solver_window, &target_url).unwrap_or_default();
+
         let app_handle = app.clone();
         let backend = Arc::clone(&state.backend);
 
-        // Poll the solver WebView's persistent cookie jar for cf_clearance while open.
-        // Once the user finishes the human verification check, persist the cookie (and
-        // matching WebView2 User-Agent) directly into config.json, bump sync timestamp,
-        // notify the main UI, and close the window.
-        std::thread::spawn(move || {
-            for _ in 0..360 {
-                std::thread::sleep(Duration::from_millis(800));
+        tauri::async_runtime::spawn(async move {
+            // Brief initial grace period for WebView2 to finish navigating.
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            for _ in 0..300 {
                 let Some(win) = app_handle.get_webview_window("cf-solver") else {
                     break;
                 };
-                if let Ok(cookies) = win.cookies_for_url(target_url.clone()) {
-                    if let Some(cf) = cookies
-                        .into_iter()
-                        .find(|c| c.name() == "cf_clearance" && c.value().trim().len() >= 10)
-                    {
-                        let cf_val = cf.value().trim().to_string();
+                if let Some(cf_val) = extract_cf_clearance_from_window(&win, &target_url) {
+                    let is_new = cf_val != initial_solver_cf
+                        && (prev_cf.is_empty() || cf_val != prev_cf);
+                    if is_new {
                         let mut cfg = read_config();
                         cfg.cf = cf_val;
                         if let Some(ref ua) = solver_ua {
@@ -179,6 +208,7 @@ fn open_verification_window(
                         }
                     }
                 }
+                tokio::time::sleep(Duration::from_millis(1200)).await;
             }
         });
 
@@ -193,26 +223,33 @@ fn open_verification_window(
 }
 
 #[tauri::command]
-fn pick_folder(current_path: Option<String>) -> PickFolderResult {
+async fn pick_folder(current_path: Option<String>) -> PickFolderResult {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        let mut dialog = rfd::FileDialog::new().set_title("Choose PaheFlow Download Folder");
-        if let Some(cur) = current_path {
-            let p = PathBuf::from(cur);
-            if p.exists() {
-                dialog = dialog.set_directory(p);
+        tauri::async_runtime::spawn_blocking(move || {
+            let mut dialog = rfd::FileDialog::new().set_title("Choose PaheFlow Download Folder");
+            if let Some(cur) = current_path {
+                let p = PathBuf::from(cur);
+                if p.exists() {
+                    dialog = dialog.set_directory(p);
+                }
             }
-        }
-        match dialog.pick_folder() {
-            Some(folder) => PickFolderResult {
-                cancelled: false,
-                path: Some(folder.to_string_lossy().to_string()),
-            },
-            None => PickFolderResult {
-                cancelled: true,
-                path: None,
-            },
-        }
+            match dialog.pick_folder() {
+                Some(folder) => PickFolderResult {
+                    cancelled: false,
+                    path: Some(folder.to_string_lossy().to_string()),
+                },
+                None => PickFolderResult {
+                    cancelled: true,
+                    path: None,
+                },
+            }
+        })
+        .await
+        .unwrap_or(PickFolderResult {
+            cancelled: true,
+            path: None,
+        })
     }
 
     #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -307,7 +344,8 @@ pub fn run() {
                     let listener = match tokio::net::TcpListener::bind(("127.0.0.1", 0)).await {
                         Ok(l) => l,
                         Err(err) => {
-                            let _ = port_tx.send(Err(format!("Failed to bind loopback port: {err}")));
+                            let _ =
+                                port_tx.send(Err(format!("Failed to bind loopback port: {err}")));
                             return;
                         }
                     };
@@ -321,7 +359,9 @@ pub fn run() {
                     if port_tx.send(Ok(port)).is_err() {
                         return;
                     }
-                    if let Err(err) = server::serve_on_listener_with_state(listener, server_state).await {
+                    if let Err(err) =
+                        server::serve_on_listener_with_state(listener, server_state).await
+                    {
                         eprintln!("PaheFlow Rust backend error: {err}");
                     }
                 });
