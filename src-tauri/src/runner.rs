@@ -1039,7 +1039,7 @@ impl Runner {
                             }
                         }
                     } else {
-                        entry.episodes = episode_spec.clone();
+                        let had_existing = !entry.episode_items.is_empty();
                         for new_item in new_items {
                             if let Some(existing) = entry
                                 .episode_items
@@ -1053,6 +1053,16 @@ impl Runner {
                             } else {
                                 entry.episode_items.push(new_item);
                             }
+                        }
+                        if !had_existing {
+                            entry.episodes = episode_spec.clone();
+                        } else if entry.episodes != "*" {
+                            entry.episodes = entry
+                                .episode_items
+                                .iter()
+                                .map(|i| i.ep_id.as_str())
+                                .collect::<Vec<_>>()
+                                .join(",");
                         }
                     }
                 }
@@ -1338,6 +1348,14 @@ impl Runner {
                             touched += 1;
                         }
                     }
+                    if touched > 0 && q[index].episodes != "*" {
+                        q[index].episodes = q[index]
+                            .episode_items
+                            .iter()
+                            .map(|i| i.ep_id.as_str())
+                            .collect::<Vec<_>>()
+                            .join(",");
+                    }
                 }
                 drop(q);
                 if touched > 0 {
@@ -1353,11 +1371,6 @@ impl Runner {
                 return Ok((format!("'{}' is already downloading.", title), true));
             }
 
-            let has_progress = q[index]
-                .episode_items
-                .iter()
-                .any(|i| i.status == "done" || i.status == "paused" || i.percent > 0.0);
-
             q[index].title = resolved_title.clone();
             q[index].resolution = resolution;
             q[index].audio = audio.clone();
@@ -1367,11 +1380,7 @@ impl Runner {
             q[index].error.clear();
 
             let new_items = build_or_cached_episode_items(&episodes, &audio, &slug);
-            if !has_progress {
-                q[index].episodes = episodes;
-                q[index].episode_items = new_items;
-                q[index].expanded_from_releases = false;
-            } else if new_items.is_empty() {
+            if episodes == "*" || new_items.is_empty() {
                 q[index].episodes = "*".to_string();
                 q[index].expanded_from_releases = false;
                 for item in &mut q[index].episode_items {
@@ -1380,8 +1389,11 @@ impl Runner {
                         item.error.clear();
                     }
                 }
-            } else {
+            } else if q[index].episode_items.is_empty() {
                 q[index].episodes = episodes;
+                q[index].episode_items = new_items;
+                q[index].expanded_from_releases = false;
+            } else {
                 for new_item in new_items {
                     if let Some(existing) = q[index]
                         .episode_items
@@ -1395,6 +1407,14 @@ impl Runner {
                     } else {
                         q[index].episode_items.push(new_item);
                     }
+                }
+                if q[index].episodes != "*" {
+                    q[index].episodes = q[index]
+                        .episode_items
+                        .iter()
+                        .map(|i| i.ep_id.as_str())
+                        .collect::<Vec<_>>()
+                        .join(",");
                 }
             }
             drop(q);
@@ -1643,6 +1663,13 @@ impl Runner {
                         if let Some(e) = q.iter_mut().find(|e| e.id == id) {
                             e.status = "queued".to_string();
                             e.error.clear();
+                            for item in &mut e.episode_items {
+                                if item.status == "downloading" {
+                                    item.status = "queued".to_string();
+                                    item.speed.clear();
+                                    item.eta.clear();
+                                }
+                            }
                         }
                     }
                     self.queue_hold.store(true, Ordering::Relaxed);
@@ -1771,6 +1798,13 @@ impl Runner {
                 let mut q = self.queue.lock().await;
                 if let Some(e) = q.iter_mut().find(|e| e.id == id) {
                     e.status = "queued".to_string();
+                    for item in &mut e.episode_items {
+                        if item.status == "downloading" {
+                            item.status = "queued".to_string();
+                            item.speed.clear();
+                            item.eta.clear();
+                        }
+                    }
                 }
                 drop(q);
                 self.queue_persist().await;
@@ -2238,13 +2272,22 @@ impl Runner {
             }
             let mut target_pos = None;
             for i in (0..pos).rev() {
-                if entry.episode_items[i].status != "done" {
+                let st = entry.episode_items[i].status.as_str();
+                if st == "queued" || st == "paused" {
                     target_pos = Some(i);
                     break;
                 }
             }
             if let Some(prev) = target_pos {
                 entry.episode_items.swap(prev, pos);
+                if entry.episodes != "*" {
+                    entry.episodes = entry
+                        .episode_items
+                        .iter()
+                        .map(|i| i.ep_id.as_str())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                }
             } else {
                 return Err(format!(
                     "Episode {} is already at the highest active priority.",
@@ -4543,6 +4586,37 @@ impl RunnerHelper {
             if changed {
                 self.queue_persist().await;
             }
+        } else if was_stopped {
+            // Reset any in-flight episode back to "queued" so resuming later
+            // actually retries it instead of leaving it stranded as "downloading".
+            let mut changed = false;
+            {
+                let mut q = self.queue.lock().await;
+                if let Some(entry) = q.iter_mut().find(|e| e.slug == actual_slug) {
+                    for item in &mut entry.episode_items {
+                        if item.status == "downloading" {
+                            item.status = "queued".to_string();
+                            item.speed.clear();
+                            item.eta.clear();
+                            changed = true;
+                        }
+                    }
+                }
+                let before = q.len();
+                q.retain(|e| {
+                    !(e.slug == actual_slug
+                        && !e.episode_items.is_empty()
+                        && e.episode_items
+                            .iter()
+                            .all(|i| i.status == "done" || i.status == "skipped"))
+                });
+                if q.len() != before {
+                    changed = true;
+                }
+            }
+            if changed {
+                self.queue_persist().await;
+            }
         }
 
         let (has_remaining_queued_or_paused, is_cf_pause, has_runnable_queued) = {
@@ -6442,4 +6516,119 @@ mod tests {
 
         release_data_dir(&dir);
     }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // env-var guard intentionally spans the test
+    async fn test_queue_add_merges_queued_episodes_without_wiping_existing() {
+        let (_env_guard, dir) = with_data_dir("merge_queued");
+        let runner = Runner::new();
+
+        runner
+            .queue_add(&serde_json::json!({
+                "slug": "merge-show",
+                "title": "Merge Show",
+                "episodes": "1,2"
+            }))
+            .await
+            .unwrap();
+
+        runner
+            .queue_add(&serde_json::json!({
+                "slug": "merge-show",
+                "title": "Merge Show",
+                "episodes": "3,4"
+            }))
+            .await
+            .unwrap();
+
+        let snap = runner.snapshot(false).await;
+        assert_eq!(snap.queue.len(), 1);
+        let ids: Vec<&str> = snap.queue[0]
+            .episode_items
+            .iter()
+            .map(|i| i.ep_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["1", "2", "3", "4"]);
+        assert_eq!(snap.queue[0].episodes, "1,2,3,4");
+
+        release_data_dir(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // env-var guard intentionally spans the test
+    async fn test_queue_ep_move_up_skips_downloading_and_done() {
+        let (_env_guard, dir) = with_data_dir("move_up_guard");
+        let runner = Runner::new();
+        runner
+            .queue_add(&serde_json::json!({
+                "slug": "order-show",
+                "title": "Order Show",
+                "episodes": "1,2,3,4"
+            }))
+            .await
+            .unwrap();
+        let qid = runner.snapshot(false).await.queue[0].id;
+        {
+            let mut q = runner.queue.lock().await;
+            q[0].episode_items[0].status = "done".to_string();
+            q[0].episode_items[1].status = "downloading".to_string();
+        }
+
+        // EP 3 cannot move above downloading EP 2 or done EP 1
+        assert!(runner.queue_ep_move_up(qid, "3").await.is_err());
+        // EP 4 can move above queued EP 3
+        runner.queue_ep_move_up(qid, "4").await.unwrap();
+        let snap = runner.snapshot(false).await;
+        let ids: Vec<&str> = snap.queue[0]
+            .episode_items
+            .iter()
+            .map(|i| i.ep_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["1", "2", "4", "3"]);
+
+        release_data_dir(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // env-var guard intentionally spans the test
+    async fn test_queue_tick_requeue_resets_downloading_episodes_to_queued() {
+        let (_env_guard, dir) = with_data_dir("requeue_ep_reset");
+        let mut entry = queue_entry(1, "stopped-show", "downloading");
+        entry.episodes = "1,2".to_string();
+        entry.episode_items = vec![
+            QueueEpisodeItem {
+                ep_id: "1".to_string(),
+                label: "EP 01".to_string(),
+                status: "downloading".to_string(),
+                percent: 42.0,
+                speed: "2 MB/s".to_string(),
+                eta: "10s".to_string(),
+                size: "50 MB".to_string(),
+                error: String::new(),
+            },
+            QueueEpisodeItem {
+                ep_id: "2".to_string(),
+                label: "EP 02".to_string(),
+                status: "queued".to_string(),
+                percent: 0.0,
+                speed: String::new(),
+                eta: String::new(),
+                size: String::new(),
+                error: String::new(),
+            },
+        ];
+
+        let runner = runner_with(vec![entry], false, true, Some(1), "stopped-show", false).await;
+        runner.queue_tick(HttpClient::new()).await;
+
+        let snap = runner.snapshot(false).await;
+        assert!(snap.queue_hold);
+        assert_eq!(snap.queue[0].status, "queued");
+        assert_eq!(snap.queue[0].episode_items[0].status, "queued");
+        assert_eq!(snap.queue[0].episode_items[0].percent, 42.0);
+        assert!(snap.queue[0].episode_items[0].speed.is_empty());
+
+        release_data_dir(&dir);
+    }
 }
+

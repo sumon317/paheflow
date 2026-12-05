@@ -150,6 +150,8 @@ export class Runner extends EventEmitter {
   private nextQueueId = 1;
   private stopRequested = false;
   private pauseRequested = false;
+  private cancelledEpKey: string | null = null;
+  private pausedGroupSlug: string | null = null;
   private pumpActive = false;
 
   constructor() {
@@ -262,37 +264,65 @@ export class Runner extends EventEmitter {
     const slug = String(spec.slug || '').trim();
     if (!slug) throw new Error('Missing anime slug.');
     const title = String(spec.title || spec.name || '').trim() || titleForSlug(slug) || slug;
-    const episodesRaw = String(spec.episodes || '').trim();
+    const episodesRaw = String(spec.episodes || '').trim() || '*';
     const resolution = String(spec.resolution || '').trim();
     const audio = String(spec.audio || '').trim();
     const replace = Boolean(spec.replace);
     const listOnly = Boolean(spec.listOnly ?? spec.list_only);
 
-    const parsedEps = parseEpisodesSpec(episodesRaw);
+    const isWildcard = episodesRaw === '*';
+    const parsedEps = isWildcard ? [] : parseEpisodesSpec(episodesRaw);
     const existing = this.state.queue.find((e) => e.slug === slug && e.status !== 'done');
     if (existing) {
-      for (const ep of parsedEps) {
-        if (!existing.episodeItems.some((i) => i.epId === ep)) {
-          existing.episodeItems.push({
-            epId: ep,
-            label: formatEpLabel(ep),
-            status: 'queued',
-            percent: 0,
-            speed: '',
-            eta: '',
-            size: '',
-            error: '',
-          });
+      if (isWildcard || parsedEps.length === 0) {
+        existing.episodes = '*';
+        existing.expandedFromReleases = false;
+        for (const item of existing.episodeItems) {
+          if (item.status === 'paused' || item.status === 'failed') {
+            item.status = 'queued';
+            item.error = '';
+          }
+        }
+      } else {
+        const hadExisting = existing.episodeItems.length > 0;
+        for (const ep of parsedEps) {
+          const match = existing.episodeItems.find((i) => i.epId === ep);
+          if (match) {
+            if (
+              match.status === 'paused' ||
+              match.status === 'failed' ||
+              (replace && match.status === 'done')
+            ) {
+              match.status = 'queued';
+              match.error = '';
+            }
+          } else {
+            existing.episodeItems.push({
+              epId: ep,
+              label: formatEpLabel(ep),
+              status: 'queued',
+              percent: 0,
+              speed: '',
+              eta: '',
+              size: '',
+              error: '',
+            });
+          }
+        }
+        if (!hadExisting) {
+          existing.episodes = episodesRaw;
+        } else if (existing.episodes !== '*') {
+          existing.episodes = existing.episodeItems.map((i) => i.epId).join(',');
         }
       }
-      if (episodesRaw) {
-        existing.episodes = existing.episodeItems.map((i) => i.epId).join(',');
+      if (existing.status !== 'downloading') {
+        if (resolution) existing.resolution = resolution;
+        if (audio) existing.audio = audio;
+        existing.replace = replace;
+        existing.listOnly = listOnly;
+        existing.status = 'queued';
+        existing.error = '';
       }
-      if (resolution) existing.resolution = resolution;
-      if (audio) existing.audio = audio;
-      existing.replace = replace;
-      existing.listOnly = listOnly;
-      if (existing.status === 'failed') existing.status = 'queued';
       this.saveQueue();
       this.emitState();
       this.kickPump();
@@ -338,10 +368,11 @@ export class Runner extends EventEmitter {
     if (idx === -1) throw new Error('Queue entry not found.');
     const [removed] = this.state.queue.splice(idx, 1);
     if (this.state.running && this.state.anime.slug === removed.slug) {
-      this.stopRequested = true;
+      this.pausedGroupSlug = removed.slug;
     }
     this.saveQueue();
     this.emitState();
+    this.kickPump();
     return removed.title;
   }
 
@@ -358,6 +389,42 @@ export class Runner extends EventEmitter {
     this.state.queueHold = hold;
     this.pauseRequested = hold;
     this.state.paused = hold && this.state.running;
+    if (hold) {
+      for (const entry of this.state.queue) {
+        if (entry.status === 'downloading') {
+          entry.status = 'queued';
+          entry.error = '';
+          for (const item of entry.episodeItems) {
+            if (item.status === 'downloading') {
+              item.status = 'queued';
+              item.speed = '';
+              item.eta = '';
+            }
+          }
+        }
+      }
+    } else {
+      const alreadyRunnable = this.state.queue.some(
+        (e) =>
+          e.status === 'downloading' ||
+          (e.status === 'queued' &&
+            (e.episodeItems.length === 0 || e.episodeItems.some((i) => i.status === 'queued'))),
+      );
+      if (!alreadyRunnable) {
+        for (const entry of this.state.queue) {
+          for (const item of entry.episodeItems) {
+            if (item.status === 'paused') {
+              item.status = 'queued';
+              item.error = '';
+            }
+          }
+          if (entry.status === 'paused') {
+            entry.status = 'queued';
+            entry.error = '';
+          }
+        }
+      }
+    }
     this.saveQueue();
     this.emitState();
     if (!hold) this.kickPump();
@@ -368,13 +435,31 @@ export class Runner extends EventEmitter {
     if (!entry) throw new Error('Queue entry not found.');
     const item = entry.episodeItems.find((i) => i.epId === epId);
     if (!item) throw new Error('Episode not found in queue entry.');
+    if (status === 'paused' && (item.status === 'done' || item.status === 'skipped')) {
+      throw new Error('Finished episodes cannot be paused.');
+    }
+    const wasDownloading = item.status === 'downloading';
     item.status = status;
-    if (status === 'queued') {
+    if (status === 'paused') {
+      item.speed = '';
+      item.eta = '';
+      if (wasDownloading) {
+        this.cancelledEpKey = `${entry.slug}::${epId}`;
+      }
+      const hasRemaining = entry.episodeItems.some(
+        (i) => i.status === 'queued' || i.status === 'downloading',
+      );
+      if (!hasRemaining) {
+        entry.status = 'paused';
+      }
+    } else if (status === 'queued') {
       item.error = '';
       if (entry.status === 'paused' || entry.status === 'failed') {
         entry.status = 'queued';
+        entry.error = '';
       }
       this.state.queueHold = false;
+      this.pauseRequested = false;
     }
     this.saveQueue();
     this.emitState();
@@ -384,13 +469,30 @@ export class Runner extends EventEmitter {
   queueEpRemove(queueId: number, epId: string): void {
     const entry = this.state.queue.find((e) => e.id === queueId);
     if (!entry) throw new Error('Queue entry not found.');
-    const before = entry.episodeItems.length;
+    const target = entry.episodeItems.find((i) => i.epId === epId);
+    if (!target) throw new Error('Episode not found in queue entry.');
+    if (target.status === 'downloading') {
+      this.cancelledEpKey = `${entry.slug}::${epId}`;
+    }
     entry.episodeItems = entry.episodeItems.filter((i) => i.epId !== epId);
-    if (entry.episodeItems.length === before) throw new Error('Episode not found in queue entry.');
-    if (entry.episodeItems.length === 0) {
+    const allFinished =
+      entry.episodeItems.length > 0 &&
+      entry.episodeItems.every((i) => i.status === 'done' || i.status === 'skipped');
+    if (entry.episodeItems.length === 0 || allFinished) {
       this.state.queue = this.state.queue.filter((e) => e.id !== queueId);
+      if (this.state.running && this.state.anime.slug === entry.slug) {
+        this.pausedGroupSlug = entry.slug;
+      }
     } else {
-      entry.episodes = entry.episodeItems.map((i) => i.epId).join(',');
+      if (entry.episodes !== '*') {
+        entry.episodes = entry.episodeItems.map((i) => i.epId).join(',');
+      }
+      const hasRunnable = entry.episodeItems.some(
+        (i) => i.status === 'queued' || i.status === 'downloading',
+      );
+      if (!hasRunnable && entry.episodeItems.some((i) => i.status === 'paused')) {
+        entry.status = 'paused';
+      }
     }
     this.saveQueue();
     this.emitState();
@@ -400,10 +502,25 @@ export class Runner extends EventEmitter {
     const entry = this.state.queue.find((e) => e.id === queueId);
     if (!entry) throw new Error('Queue entry not found.');
     const idx = entry.episodeItems.findIndex((i) => i.epId === epId);
+    if (idx === -1) throw new Error('Episode not found in queue entry.');
     if (idx <= 0) throw new Error('Episode is already at the top.');
-    const [item] = entry.episodeItems.splice(idx, 1);
-    entry.episodeItems.splice(idx - 1, 0, item);
-    entry.episodes = entry.episodeItems.map((i) => i.epId).join(',');
+    let targetIdx = -1;
+    for (let i = idx - 1; i >= 0; i--) {
+      const st = entry.episodeItems[i].status;
+      if (st === 'queued' || st === 'paused') {
+        targetIdx = i;
+        break;
+      }
+    }
+    if (targetIdx === -1) {
+      throw new Error('Episode is already at the highest active priority.');
+    }
+    const tmp = entry.episodeItems[targetIdx];
+    entry.episodeItems[targetIdx] = entry.episodeItems[idx];
+    entry.episodeItems[idx] = tmp;
+    if (entry.episodes !== '*') {
+      entry.episodes = entry.episodeItems.map((i) => i.epId).join(',');
+    }
     this.saveQueue();
     this.emitState();
   }
@@ -411,16 +528,27 @@ export class Runner extends EventEmitter {
   queueGroupSetStatus(queueId: number, status: string): void {
     const entry = this.state.queue.find((e) => e.id === queueId);
     if (!entry) throw new Error('Queue entry not found.');
+    const wasDownloading = entry.status === 'downloading';
     for (const item of entry.episodeItems) {
       if (status === 'paused' && (item.status === 'queued' || item.status === 'downloading')) {
         item.status = 'paused';
+        item.speed = '';
+        item.eta = '';
       } else if (status === 'queued' && (item.status === 'paused' || item.status === 'failed')) {
         item.status = 'queued';
         item.error = '';
       }
     }
-    entry.status = status;
-    if (status === 'queued') {
+    if (status === 'paused') {
+      entry.status = 'paused';
+      if (wasDownloading) {
+        this.pausedGroupSlug = entry.slug;
+      }
+    } else if (status === 'queued') {
+      if (!wasDownloading) {
+        entry.status = 'queued';
+      }
+      entry.error = '';
       this.state.queueHold = false;
       this.pauseRequested = false;
     }
@@ -443,27 +571,12 @@ export class Runner extends EventEmitter {
   }
 
   pause(): boolean {
-    this.pauseRequested = true;
-    this.state.queueHold = true;
-    this.state.paused = true;
-    this.saveQueue();
-    this.emitState();
+    this.queueSetHold(true);
     return true;
   }
 
   resume(): boolean {
-    this.pauseRequested = false;
-    this.state.queueHold = false;
-    this.state.paused = false;
-    for (const entry of this.state.queue) {
-      if (entry.status === 'paused') entry.status = 'queued';
-      for (const item of entry.episodeItems) {
-        if (item.status === 'paused') item.status = 'queued';
-      }
-    }
-    this.saveQueue();
-    this.emitState();
-    this.kickPump();
+    this.queueSetHold(false);
     return true;
   }
 
@@ -472,6 +585,19 @@ export class Runner extends EventEmitter {
     this.stopRequested = true;
     this.state.stopped = true;
     this.state.queueHold = true;
+    for (const entry of this.state.queue) {
+      if (entry.status === 'downloading') {
+        entry.status = 'queued';
+        entry.error = '';
+        for (const item of entry.episodeItems) {
+          if (item.status === 'downloading') {
+            item.status = 'queued';
+            item.speed = '';
+            item.eta = '';
+          }
+        }
+      }
+    }
     this.saveQueue();
     this.emitState();
     return wasRunning;
@@ -560,9 +686,13 @@ export class Runner extends EventEmitter {
 
       const concurrency = clampFragments(cfg.concurrent_fragments);
 
-      for (const epItem of entry.episodeItems) {
-        if (this.stopRequested || this.pauseRequested) break;
-        if (epItem.status !== 'queued') continue;
+      while (!this.stopRequested && !this.pauseRequested && this.pausedGroupSlug !== entry.slug) {
+        const epItem = entry.episodeItems.find((i) => i.status === 'queued');
+        if (!epItem) break;
+        const epKey = `${entry.slug}::${epItem.epId}`;
+        if (this.cancelledEpKey === epKey) {
+          this.cancelledEpKey = null;
+        }
 
         epItem.status = 'downloading';
         epItem.percent = 0;
@@ -676,7 +806,13 @@ export class Runner extends EventEmitter {
           let cursor = 0;
 
           const worker = async (): Promise<void> => {
-            while (cursor < segUrls.length && !this.stopRequested && !this.pauseRequested) {
+            while (
+              cursor < segUrls.length &&
+              !this.stopRequested &&
+              !this.pauseRequested &&
+              this.cancelledEpKey !== epKey &&
+              this.pausedGroupSlug !== entry.slug
+            ) {
               const i = cursor++;
               const { bytes } = await fetchBytes(segUrls[i], cfg, 'https://kwik.cx/', 30000);
               let data = bytes;
@@ -713,8 +849,21 @@ export class Runner extends EventEmitter {
           const workers = Array.from({ length: Math.min(concurrency, segUrls.length) }, () => worker());
           await Promise.all(workers);
 
-          if (this.stopRequested || this.pauseRequested) {
-            epItem.status = this.pauseRequested ? 'paused' : 'queued';
+          if (this.cancelledEpKey === epKey) {
+            this.cancelledEpKey = null;
+            epItem.speed = '';
+            epItem.eta = '';
+            this.saveQueue();
+            this.emitState();
+            continue;
+          }
+
+          if (this.stopRequested || this.pauseRequested || this.pausedGroupSlug === entry.slug) {
+            epItem.speed = '';
+            epItem.eta = '';
+            if (epItem.status === 'downloading') {
+              epItem.status = this.pausedGroupSlug === entry.slug ? 'paused' : 'queued';
+            }
             break;
           }
 
@@ -737,9 +886,27 @@ export class Runner extends EventEmitter {
           this.saveQueue();
           this.emitState();
         } catch (err) {
+          if (this.cancelledEpKey === epKey) {
+            this.cancelledEpKey = null;
+            epItem.speed = '';
+            epItem.eta = '';
+            this.saveQueue();
+            this.emitState();
+            continue;
+          }
+          if (this.stopRequested || this.pauseRequested || this.pausedGroupSlug === entry.slug) {
+            epItem.speed = '';
+            epItem.eta = '';
+            if (epItem.status === 'downloading') {
+              epItem.status = this.pausedGroupSlug === entry.slug ? 'paused' : 'queued';
+            }
+            break;
+          }
           const msg = err instanceof Error ? err.message : String(err);
           epItem.status = 'failed';
           epItem.error = msg;
+          epItem.speed = '';
+          epItem.eta = '';
           this.state.episodes.failed.push(epItem.epId);
           this.log('error', `[EP ${epItem.epId}] ${msg}`);
           this.saveQueue();
@@ -747,19 +914,43 @@ export class Runner extends EventEmitter {
         }
       }
 
+      const wasGroupPaused = this.pausedGroupSlug === entry.slug;
+      if (wasGroupPaused) this.pausedGroupSlug = null;
+
+      for (const item of entry.episodeItems) {
+        if (item.status === 'downloading') {
+          item.status = wasGroupPaused ? 'paused' : 'queued';
+          item.speed = '';
+          item.eta = '';
+        }
+      }
+
+      const stillInQueue = this.state.queue.some((e) => e.id === entry.id);
       const anyFailed = entry.episodeItems.some((i) => i.status === 'failed');
       const anyQueued = entry.episodeItems.some((i) => i.status === 'queued');
       const anyPaused = entry.episodeItems.some((i) => i.status === 'paused');
+      const allDone =
+        entry.episodeItems.length > 0 &&
+        entry.episodeItems.every((i) => i.status === 'done' || i.status === 'skipped');
 
-      if (this.pauseRequested || anyPaused) {
-        entry.status = 'paused';
-      } else if (anyQueued && this.stopRequested) {
-        entry.status = 'queued';
-      } else if (anyFailed) {
-        entry.status = 'failed';
-        entry.error = entry.episodeItems.find((i) => i.error)?.error || 'Some episodes failed.';
-      } else {
-        entry.status = 'done';
+      if (stillInQueue) {
+        if (allDone) {
+          this.state.queue = this.state.queue.filter((e) => e.id !== entry.id);
+        } else if (this.stopRequested) {
+          entry.status = 'queued';
+          entry.error = '';
+        } else if (wasGroupPaused) {
+          entry.status = anyQueued ? 'queued' : 'paused';
+        } else if (this.pauseRequested) {
+          entry.status = anyQueued ? 'queued' : 'paused';
+        } else if (anyPaused) {
+          entry.status = 'paused';
+        } else if (anyFailed) {
+          entry.status = 'failed';
+          entry.error = entry.episodeItems.find((i) => i.error)?.error || 'Some episodes failed.';
+        } else {
+          entry.status = 'done';
+        }
       }
 
       this.state.exitCode = anyFailed ? 1 : 0;

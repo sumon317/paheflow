@@ -67,6 +67,17 @@ export function DownloadsView({
   const toggleFolder = (p: string) =>
     setExpandedFolders((prev) => ({ ...prev, [p]: !prev[p] }));
 
+  const hasRunnableQueued = job.queue.some(
+    (e) =>
+      e.status === 'downloading' ||
+      (e.status === 'queued' &&
+        (e.episodeItems.length === 0 || e.episodeItems.some((i) => i.status === 'queued'))),
+  );
+  const hasPausedEntries = job.queue.some(
+    (e) => e.status === 'paused' || e.episodeItems.some((i) => i.status === 'paused'),
+  );
+  const showResumeQueue = job.queueHold || (!hasRunnableQueued && hasPausedEntries);
+
   return (
     <div className="space-y-6 pb-10">
       {/* Header & Controls */}
@@ -95,10 +106,11 @@ export function DownloadsView({
             <>
               <button
                 type="button"
-                onClick={() => void (job.queueHold ? onResumeQueue() : onPauseQueue())}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-border-subtle bg-surface px-3 py-2 text-xs font-medium text-ink transition-colors hover:border-border-strong whitespace-nowrap"
+                disabled={job.queue.length === 0 && !job.queueHold}
+                onClick={() => void (showResumeQueue ? onResumeQueue() : onPauseQueue())}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-border-subtle bg-surface px-3 py-2 text-xs font-medium text-ink transition-colors hover:border-border-strong disabled:opacity-45 whitespace-nowrap"
               >
-                {job.queueHold ? (
+                {showResumeQueue ? (
                   <>
                     <Play className="h-3.5 w-3.5 fill-current" />
                     Resume Queue
@@ -112,8 +124,9 @@ export function DownloadsView({
               </button>
               <button
                 type="button"
+                disabled={job.queue.length === 0}
                 onClick={() => void onClearQueue()}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-border-subtle bg-surface px-3 py-2 text-xs font-medium text-ink-muted transition-colors hover:text-ink whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-border-subtle bg-surface px-3 py-2 text-xs font-medium text-ink-muted transition-colors hover:text-ink disabled:opacity-45 whitespace-nowrap"
               >
                 Clear List
               </button>
@@ -270,7 +283,8 @@ export function DownloadsView({
           ) : (
             job.queue.map((entry) => {
               const isOpen = expandedGroups[entry.id] ?? true;
-              const isPaused = entry.status === 'paused';
+              const canResumeGroup = entry.status === 'paused' || entry.status === 'failed';
+              const isDoneGroup = entry.status === 'done';
               const doneCount = entry.episodeItems.filter(
                 (i) => i.status === 'done' || i.status === 'skipped',
               ).length;
@@ -305,16 +319,28 @@ export function DownloadsView({
                     </button>
 
                     <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void (isPaused ? onResumeGroup(entry.id) : onPauseGroup(entry.id))
-                        }
-                        title={isPaused ? 'Resume series' : 'Pause series'}
-                        className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-border-subtle bg-surface-elevated text-ink-muted hover:text-ink"
-                      >
-                        {isPaused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
-                      </button>
+                      {!isDoneGroup && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void (canResumeGroup ? onResumeGroup(entry.id) : onPauseGroup(entry.id))
+                          }
+                          title={
+                            entry.status === 'failed'
+                              ? 'Retry series'
+                              : canResumeGroup
+                                ? 'Resume series'
+                                : 'Pause series'
+                          }
+                          className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-border-subtle bg-surface-elevated text-ink-muted hover:text-ink"
+                        >
+                          {canResumeGroup ? (
+                            <Play className="h-3.5 w-3.5" />
+                          ) : (
+                            <Pause className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => void onRemoveQueue(entry.id)}
@@ -334,83 +360,92 @@ export function DownloadsView({
 
                   {isOpen && entry.episodeItems.length > 0 && (
                     <div className="divide-y divide-border-subtle border-t border-border-subtle">
-                      {entry.episodeItems.map((ep, idx) => (
-                        <div
-                          key={ep.epId}
-                          className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-xs"
-                        >
-                          <div className="flex min-w-0 flex-1 items-center gap-3">
-                            <span className="w-14 shrink-0 font-mono font-medium text-ink tabular-nums">
-                              {ep.label}
-                            </span>
-                            <span
-                              className={`w-24 shrink-0 font-medium capitalize ${
-                                ep.status === 'done' || ep.status === 'skipped'
-                                  ? 'text-ok'
-                                  : ep.status === 'failed'
-                                    ? 'text-err'
-                                    : ep.status === 'downloading'
-                                      ? 'text-accent'
-                                      : 'text-ink-muted'
-                              }`}
-                            >
-                              {ep.status}
-                            </span>
-                            <div className="hidden flex-1 items-center gap-3 sm:flex">
-                              <div className="h-1.5 max-w-[180px] flex-1 overflow-hidden rounded-full bg-surface-elevated">
-                                <div
-                                  className="h-full bg-accent transition-[width] duration-200"
-                                  style={{ width: `${Math.min(100, Math.max(0, ep.percent))}%` }}
-                                />
+                      {entry.episodeItems.map((ep, idx) => {
+                        const canMoveUp =
+                          ep.status === 'queued' &&
+                          entry.episodeItems
+                            .slice(0, idx)
+                            .some((prev) => prev.status === 'queued' || prev.status === 'paused');
+                        return (
+                          <div key={ep.epId} className="px-4 py-2.5 text-xs">
+                            <div className="flex flex-wrap items-center justify-between gap-3">
+                              <div className="flex min-w-0 flex-1 items-center gap-3">
+                                <span className="w-14 shrink-0 font-mono font-medium text-ink tabular-nums">
+                                  {ep.label}
+                                </span>
+                                <span
+                                  className={`w-24 shrink-0 font-medium capitalize ${
+                                    ep.status === 'done' || ep.status === 'skipped'
+                                      ? 'text-ok'
+                                      : ep.status === 'failed'
+                                        ? 'text-err'
+                                        : ep.status === 'downloading'
+                                          ? 'text-accent'
+                                          : 'text-ink-muted'
+                                  }`}
+                                >
+                                  {ep.status}
+                                </span>
+                                <div className="hidden flex-1 items-center gap-3 sm:flex">
+                                  <div className="h-1.5 max-w-[180px] flex-1 overflow-hidden rounded-full bg-surface-elevated">
+                                    <div
+                                      className="h-full bg-accent transition-[width] duration-200"
+                                      style={{ width: `${Math.min(100, Math.max(0, ep.percent))}%` }}
+                                    />
+                                  </div>
+                                  <span className="font-mono text-[11px] text-ink-muted tabular-nums">
+                                    {ep.percent.toFixed(0)}%{ep.speed ? ` · ${ep.speed}` : ''}
+                                    {ep.size ? ` · ${ep.size}` : ''}
+                                  </span>
+                                </div>
                               </div>
-                              <span className="font-mono text-[11px] text-ink-muted tabular-nums">
-                                {ep.percent.toFixed(0)}%{ep.speed ? ` · ${ep.speed}` : ''}
-                                {ep.size ? ` · ${ep.size}` : ''}
-                              </span>
-                            </div>
-                          </div>
 
-                          <div className="flex items-center gap-1 shrink-0">
-                            {idx > 0 && ep.status === 'queued' && (
-                              <button
-                                type="button"
-                                onClick={() => void onMoveUpEp(entry.id, ep.epId)}
-                                title="Move up"
-                                className="inline-flex h-7 w-7 items-center justify-center rounded border border-border-subtle text-ink-muted hover:text-ink"
-                              >
-                                <ArrowUp className="h-3 w-3" />
-                              </button>
+                              <div className="flex items-center gap-1 shrink-0">
+                                {canMoveUp && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void onMoveUpEp(entry.id, ep.epId)}
+                                    title="Move up"
+                                    className="inline-flex h-7 w-7 items-center justify-center rounded border border-border-subtle text-ink-muted hover:text-ink"
+                                  >
+                                    <ArrowUp className="h-3 w-3" />
+                                  </button>
+                                )}
+                                {ep.status === 'paused' || ep.status === 'failed' ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => void onResumeEp(entry.id, ep.epId)}
+                                    title={ep.status === 'failed' ? 'Retry episode' : 'Resume episode'}
+                                    className="inline-flex h-7 w-7 items-center justify-center rounded border border-border-subtle text-ink-muted hover:text-ink"
+                                  >
+                                    <Play className="h-3 w-3" />
+                                  </button>
+                                ) : ep.status === 'queued' || ep.status === 'downloading' ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => void onPauseEp(entry.id, ep.epId)}
+                                    title="Pause episode"
+                                    className="inline-flex h-7 w-7 items-center justify-center rounded border border-border-subtle text-ink-muted hover:text-ink"
+                                  >
+                                    <Pause className="h-3 w-3" />
+                                  </button>
+                                ) : null}
+                                <button
+                                  type="button"
+                                  onClick={() => void onRemoveEp(entry.id, ep.epId)}
+                                  title="Remove episode"
+                                  className="inline-flex h-7 w-7 items-center justify-center rounded border border-border-subtle text-ink-muted hover:border-err/40 hover:text-err"
+                                >
+                                  <Trash2 className="h-3 w-3" />
+                                </button>
+                              </div>
+                            </div>
+                            {ep.error && (
+                              <p className="mt-1 pl-[68px] text-[11px] text-err">{ep.error}</p>
                             )}
-                            {ep.status === 'paused' || ep.status === 'failed' ? (
-                              <button
-                                type="button"
-                                onClick={() => void onResumeEp(entry.id, ep.epId)}
-                                title="Resume episode"
-                                className="inline-flex h-7 w-7 items-center justify-center rounded border border-border-subtle text-ink-muted hover:text-ink"
-                              >
-                                <Play className="h-3 w-3" />
-                              </button>
-                            ) : ep.status === 'queued' ? (
-                              <button
-                                type="button"
-                                onClick={() => void onPauseEp(entry.id, ep.epId)}
-                                title="Pause episode"
-                                className="inline-flex h-7 w-7 items-center justify-center rounded border border-border-subtle text-ink-muted hover:text-ink"
-                              >
-                                <Pause className="h-3 w-3" />
-                              </button>
-                            ) : null}
-                            <button
-                              type="button"
-                              onClick={() => void onRemoveEp(entry.id, ep.epId)}
-                              title="Remove episode"
-                              className="inline-flex h-7 w-7 items-center justify-center rounded border border-border-subtle text-ink-muted hover:border-err/40 hover:text-err"
-                            >
-                              <Trash2 className="h-3 w-3" />
-                            </button>
                           </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
                 </div>

@@ -316,7 +316,12 @@ pub fn run() {
 
             #[cfg(any(target_os = "android", target_os = "ios"))]
             {
-                WebviewWindowBuilder::new(app, "main", WebviewUrl::External(local_url)).build()?;
+                if let Some(existing) = app.get_webview_window("main") {
+                    let _ = existing.navigate(local_url);
+                } else {
+                    WebviewWindowBuilder::new(app, "main", WebviewUrl::External(local_url))
+                        .build()?;
+                }
             }
 
             Ok(())

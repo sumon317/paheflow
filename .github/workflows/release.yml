@@ -67,6 +67,9 @@ jobs:
       - name: Initialize Tauri Android project
         run: npm run tauri -- android init --ci --skip-targets-install
 
+      - name: Configure Android icons, cleartext loopback, and native library packaging
+        run: node scripts/configure-android-project.mjs
+
       - name: Prepare Android signing keystore
         env:
           KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
