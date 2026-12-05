@@ -172,17 +172,52 @@ export function CloudflareModal({
     }
   };
 
+  useEffect(() => {
+    if (!open) return;
+    const onSynced = () => {
+      stopPolling();
+      void finishVerification('In-App Verification');
+    };
+    window.addEventListener('animepahe-cookie-synced', onSynced);
+    return () => {
+      window.removeEventListener('animepahe-cookie-synced', onSynced);
+    };
+  }, [open, stopPolling, finishVerification]);
+
   const handleOpenDesktopWindow = async () => {
     const desktopBridge = getDesktopBridge();
     if (!desktopBridge || typeof desktopBridge.openVerificationWindow !== 'function') return;
     stopPolling();
     setPhase('solving');
     setLaunchedExternally(true);
+    pollStartedAtRef.current = Date.now();
+    pollAttemptsRef.current = 0;
     setStatusMessage(
-      'Opened built-in verification window inside PaheFlow. Complete the human check to auto-detect cf_clearance (if blocked by Chromium check, use Solve in Firefox instead).',
+      'Opened built-in verification window inside PaheFlow. Complete the human check to auto-detect cf_clearance (or use Solve in Firefox if preferred).',
     );
     try {
       await desktopBridge.openVerificationWindow();
+      pollTimerRef.current = window.setInterval(() => {
+        pollAttemptsRef.current += 1;
+        void (async () => {
+          try {
+            const res = await apiPost<AutoDetectResponse>('/api/auto-detect-cookie', {
+              since: pollStartedAtRef.current,
+            });
+            if (res.ok && res.config) {
+              stopPolling();
+              onConfigUpdated(res.config);
+              await finishVerification(res.source || 'In-App Verification');
+              return;
+            }
+          } catch {
+            // Keep polling until verification finishes
+          }
+          if (pollAttemptsRef.current >= 90) {
+            stopPolling();
+          }
+        })();
+      }, 1500);
     } catch (err) {
       setPhase('error');
       setStatusMessage(
