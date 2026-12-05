@@ -6596,7 +6596,7 @@ mod tests {
         let mut entry = queue_entry(1, "stopped-show", "downloading");
         entry.episodes = "1,2".to_string();
         entry.episode_items = vec![
-            QueueEpisodeItem {
+            EpisodeItem {
                 ep_id: "1".to_string(),
                 label: "EP 01".to_string(),
                 status: "downloading".to_string(),
@@ -6606,7 +6606,7 @@ mod tests {
                 size: "50 MB".to_string(),
                 error: String::new(),
             },
-            QueueEpisodeItem {
+            EpisodeItem {
                 ep_id: "2".to_string(),
                 label: "EP 02".to_string(),
                 status: "queued".to_string(),
@@ -6618,7 +6618,7 @@ mod tests {
             },
         ];
 
-        let runner = runner_with(vec![entry], false, true, Some(1), "stopped-show", false).await;
+        let runner = runner_with(vec![entry], false, true, Some(1), "stopped-show").await;
         runner.queue_tick(HttpClient::new()).await;
 
         let snap = runner.snapshot(false).await;
