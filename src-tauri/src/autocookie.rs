@@ -155,6 +155,11 @@ mod desktop {
         let mut seen = HashSet::new();
         let mut dbs = Vec::new();
 
+        let solver_db = crate::firefox_solver::solver_profile_dir().join("cookies.sqlite");
+        if solver_db.is_file() && seen.insert(solver_db.clone()) {
+            dbs.push(solver_db);
+        }
+
         for root in firefox_profile_roots() {
             let Ok(entries) = fs::read_dir(&root) else {
                 continue;
@@ -174,10 +179,43 @@ mod desktop {
         dbs
     }
 
+    const MAX_CF_COOKIE_AGE_SECS: f64 = 86_400.0;
+
+    /// Firefox's `moz_cookies` stores timestamps in microseconds (`~1.7e15`),
+    /// milliseconds (`~1.7e12`), or seconds (`~1.7e9`) depending on column and
+    /// Firefox version. Normalize all three to Unix seconds.
+    pub(super) fn firefox_ts_to_secs(ts: i64) -> f64 {
+        if ts <= 0 {
+            return 0.0;
+        }
+        if ts > 100_000_000_000_000 {
+            ts as f64 / 1_000_000.0
+        } else if ts > 100_000_000_000 {
+            ts as f64 / 1_000.0
+        } else {
+            ts as f64
+        }
+    }
+
+    pub(super) fn is_fresh_cf_cookie(expiry: i64, created: i64, now_sec: f64) -> bool {
+        if expiry > 0 {
+            let exp_sec = firefox_ts_to_secs(expiry);
+            if exp_sec <= now_sec {
+                return false;
+            }
+        }
+        if created > 0 {
+            let created_sec = firefox_ts_to_secs(created);
+            if now_sec - created_sec > MAX_CF_COOKIE_AGE_SECS {
+                return false;
+            }
+        }
+        true
+    }
+
     struct CandidateRow {
         cf: String,
         last_accessed: i64,
-        non_expired: bool,
         source: PathBuf,
         profile_dir: PathBuf,
     }
@@ -241,38 +279,44 @@ mod desktop {
                 })
                 .ok()?;
 
-            let mut fallback: Option<CandidateRow> = None;
             for item in rows.flatten() {
-                let (val, last_acc, expiry, _created) = item;
+                let (val, last_acc, expiry, created) = item;
                 let trimmed = val.trim();
                 if trimmed.len() < 10 {
                     continue;
                 }
-                let exp_sec = if expiry > 100_000_000_000 {
-                    expiry as f64 / 1000.0
-                } else {
-                    expiry as f64
-                };
-                let non_expired = expiry == 0 || exp_sec > now_sec;
-                let row_cand = CandidateRow {
+                if !is_fresh_cf_cookie(expiry, created, now_sec) {
+                    continue;
+                }
+                return Some(CandidateRow {
                     cf: trimmed.to_string(),
                     last_accessed: last_acc,
-                    non_expired,
                     source: db_path.to_path_buf(),
                     profile_dir: profile_dir.clone(),
-                };
-                if non_expired {
-                    return Some(row_cand);
-                }
-                if fallback.is_none() {
-                    fallback = Some(row_cand);
-                }
+                });
             }
-            fallback
+            None
         })();
 
         let _ = fs::remove_dir_all(&tmp_dir);
         result
+    }
+
+    pub fn detect_from_profile_dir(profile_dir: &Path) -> Option<DetectedCookie> {
+        let db = profile_dir.join("cookies.sqlite");
+        if !db.is_file() {
+            return None;
+        }
+        let winning = query_profile_db(&db)?;
+        let major = read_major_from_compat(&winning.profile_dir)
+            .unwrap_or_else(|| "155".to_string());
+        let ua = build_firefox_ua(&major);
+
+        Some(DetectedCookie {
+            cf: winning.cf,
+            ua,
+            source: winning.source.to_string_lossy().to_string(),
+        })
     }
 
     pub fn detect_from_firefox() -> Option<DetectedCookie> {
@@ -281,11 +325,7 @@ mod desktop {
             if let Some(cand) = query_profile_db(&db) {
                 let replace = match &best {
                     None => true,
-                    Some(cur) => {
-                        (cand.non_expired && !cur.non_expired)
-                            || (cand.non_expired == cur.non_expired
-                                && cand.last_accessed > cur.last_accessed)
-                    }
+                    Some(cur) => cand.last_accessed > cur.last_accessed,
                 };
                 if replace {
                     best = Some(cand);
@@ -295,7 +335,7 @@ mod desktop {
 
         let winning = best?;
         let major = read_major_from_compat(&winning.profile_dir)
-            .unwrap_or_else(|| "147".to_string());
+            .unwrap_or_else(|| "155".to_string());
         let ua = build_firefox_ua(&major);
 
         Some(DetectedCookie {
@@ -303,6 +343,18 @@ mod desktop {
             ua,
             source: winning.source.to_string_lossy().to_string(),
         })
+    }
+}
+
+pub fn detect_from_profile_dir(profile_dir: &std::path::Path) -> Option<DetectedCookie> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        desktop::detect_from_profile_dir(profile_dir)
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = profile_dir;
+        None
     }
 }
 
@@ -333,4 +385,33 @@ pub fn try_auto_import() -> Option<AppConfig> {
         }
     }
     None
+}
+
+#[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
+mod tests {
+    use super::desktop::{firefox_ts_to_secs, is_fresh_cf_cookie};
+
+    #[test]
+    fn normalizes_firefox_seconds_millis_and_micros() {
+        assert!((firefox_ts_to_secs(1_764_000_000) - 1_764_000_000.0).abs() < 0.01);
+        assert!((firefox_ts_to_secs(1_764_000_000_000) - 1_764_000_000.0).abs() < 0.01);
+        assert!((firefox_ts_to_secs(1_764_000_000_000_000) - 1_764_000_000.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn rejects_expired_microsecond_and_stale_cookies() {
+        let now = 1_764_900_000.0;
+        // Expired microsecond timestamp (12 days ago) must be rejected, not divided by 1000.
+        let expired_us = ((now - 12.0 * 86_400.0) as i64) * 1_000_000;
+        assert!(!is_fresh_cf_cookie(expired_us, expired_us, now));
+
+        // Even if browser expiry is in the future, a 12-day-old cf_clearance is stale.
+        let future_us = ((now + 365.0 * 86_400.0) as i64) * 1_000_000;
+        let old_created_us = ((now - 12.0 * 86_400.0) as i64) * 1_000_000;
+        assert!(!is_fresh_cf_cookie(future_us, old_created_us, now));
+
+        // Freshly created cookie with future microsecond expiry is accepted.
+        let fresh_created_us = ((now - 300.0) as i64) * 1_000_000;
+        assert!(is_fresh_cf_cookie(future_us, fresh_created_us, now));
+    }
 }

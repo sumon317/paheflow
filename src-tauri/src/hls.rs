@@ -263,10 +263,6 @@ pub fn find_ffmpeg() -> Option<PathBuf> {
         }
     }
 
-    if let Ok(path) = which::which("ffmpeg") {
-        return Some(path);
-    }
-
     let bin_name = if cfg!(target_os = "windows") {
         "ffmpeg.exe"
     } else {
@@ -276,12 +272,14 @@ pub fn find_ffmpeg() -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(exe_dir) = exe.parent() {
-            candidates.push(exe_dir.join(bin_name));
+            candidates.push(exe_dir.join("app-bundle").join("bin").join(bin_name));
             candidates.push(exe_dir.join("bin").join(bin_name));
+            candidates.push(exe_dir.join(bin_name));
         }
     }
     let project = crate::config::resource_dir();
     candidates.push(project.join("bin").join(bin_name));
+    candidates.push(project.join("app-bundle").join("bin").join(bin_name));
     candidates.push(project.join(".uv").join("bin").join(bin_name));
 
     #[cfg(target_os = "windows")]
@@ -296,7 +294,11 @@ pub fn find_ffmpeg() -> Option<PathBuf> {
         }
     }
 
-    candidates.into_iter().find(|p| p.is_file())
+    if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
+        return Some(found);
+    }
+
+    which::which("ffmpeg").ok()
 }
 
 /// Optional browser-like fetch context (Android WebView bridge / desktop

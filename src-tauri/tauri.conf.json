@@ -4,7 +4,7 @@
   "version": "2.0.8",
   "identifier": "com.animepahe.paheflow",
   "build": {
-    "beforeBuildCommand": "npm run build",
+    "beforeBuildCommand": "npm run build && node scripts/ensure-windows-deps.mjs",
     "frontendDist": "../dist/client"
   },
   "app": {
@@ -27,7 +27,7 @@
       "../static/icon.svg": "app-bundle/static/icon.svg",
       "../static/icon.png": "app-bundle/static/icon.png",
       "../anime.list": "app-bundle/anime.list",
-      "bin/**/*": "app-bundle/bin/"
+      "bin/*": "app-bundle/bin/"
     },
     "windows": {
       "webviewInstallMode": {

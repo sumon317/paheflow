@@ -480,10 +480,50 @@ fn deps_payload() -> serde_json::Value {
 }
 
 #[cfg(not(target_os = "android"))]
+fn find_mpv() -> Option<std::path::PathBuf> {
+    let bin_name = if cfg!(target_os = "windows") {
+        "mpv.exe"
+    } else {
+        "mpv"
+    };
+
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            candidates.push(exe_dir.join("app-bundle").join("bin").join(bin_name));
+            candidates.push(exe_dir.join("bin").join(bin_name));
+            candidates.push(exe_dir.join(bin_name));
+        }
+    }
+    let project = crate::config::resource_dir();
+    candidates.push(project.join("bin").join(bin_name));
+    candidates.push(project.join("app-bundle").join("bin").join(bin_name));
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            candidates.push(
+                std::path::PathBuf::from(local)
+                    .join("PaheFlow")
+                    .join("bin")
+                    .join(bin_name),
+            );
+        }
+    }
+
+    if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
+        return Some(found);
+    }
+
+    which::which("mpv").ok()
+}
+
+#[cfg(not(target_os = "android"))]
 fn deps_payload() -> serde_json::Value {
     let ffmpeg_path = crate::hls::find_ffmpeg();
-    let mpv_path = which::which("mpv").ok();
+    let mpv_path = find_mpv();
     let cf_client = HttpClient::find_cf_client();
+    let firefox_bin = crate::firefox_solver::find_firefox_binary();
 
     serde_json::json!([
         {
@@ -494,6 +534,16 @@ fn deps_payload() -> serde_json::Value {
             "path": cf_client
                 .as_ref()
                 .map(|path| path.to_string_lossy().to_string())
+                .unwrap_or_default()
+        },
+        {
+            "name": "Firefox Engine",
+            "purpose": "In-app Cloudflare verification (Gecko engine)",
+            "required": true,
+            "found": firefox_bin.is_some(),
+            "path": firefox_bin
+                .as_ref()
+                .map(|(path, _)| path.to_string_lossy().to_string())
                 .unwrap_or_default()
         },
         {
@@ -2160,16 +2210,44 @@ async fn post_test_connection(
     }
     let start = std::time::Instant::now();
     let cfg = read_config();
-    match api::search(&state.client, "one piece", &cfg).await {
+    let result = api::search(&state.client, "one piece", &cfg).await;
+
+    let client_bin = HttpClient::find_client_binary();
+    let client_name = client_bin
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| client_bin.to_string_lossy().to_string());
+    #[cfg(not(target_os = "android"))]
+    let impersonate = if client_name.to_ascii_lowercase().contains("impersonate") {
+        crate::client::impersonate_profile_for_ua(&cfg.ua)
+    } else {
+        "none"
+    };
+    #[cfg(target_os = "android")]
+    let impersonate = "android-webview";
+
+    let ip_family = match state.client.preferred_ip_family() {
+        4 => "ipv4",
+        6 => "ipv6",
+        _ => "auto",
+    };
+
+    match result {
         Ok(items) => Ok(Json(serde_json::json!({
             "ok": true,
             "message": format!("Connection OK — {} search result(s).", items.len()),
-            "elapsed": (start.elapsed().as_millis() as f64) / 1000.0
+            "elapsed": (start.elapsed().as_millis() as f64) / 1000.0,
+            "client": client_name,
+            "impersonate": impersonate,
+            "ipFamily": ip_family
         }))),
         Err(e) => Ok(Json(serde_json::json!({
             "ok": false,
             "message": e,
-            "elapsed": (start.elapsed().as_millis() as f64) / 1000.0
+            "elapsed": (start.elapsed().as_millis() as f64) / 1000.0,
+            "client": client_name,
+            "impersonate": impersonate,
+            "ipFamily": ip_family
         }))),
     }
 }
@@ -2502,104 +2580,14 @@ async fn post_open_cf_page(
     }
 
     let target_url = "https://animepahe.pw/";
-    let firefox_runners = [
-        "firefox",
-        "firefox-esr",
-        "librewolf",
-        "waterfox",
-        "floorp",
-        "zen-browser",
-        "zen",
-        "mullvad-browser",
-    ];
-
-    let mut launched = false;
-    for bin in firefox_runners {
-        if which::which(bin).is_ok()
-            && std::process::Command::new(bin)
-                .arg(target_url)
-                .spawn()
-                .is_ok()
-        {
-            launched = true;
-            break;
-        }
-    }
-
-    if !launched {
-        #[cfg(target_os = "windows")]
-        {
-            for env_key in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
-                if launched {
-                    break;
-                }
-                if let Some(base) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
-                    let base = std::path::PathBuf::from(base);
-                    for rel in [
-                        r"Mozilla Firefox\firefox.exe",
-                        r"LibreWolf\librewolf.exe",
-                        r"Waterfox\waterfox.exe",
-                        r"Ablaze Floorp\floorp.exe",
-                        r"Zen Browser\zen.exe",
-                    ] {
-                        let exe = base.join(rel);
-                        if exe.is_file()
-                            && std::process::Command::new(&exe)
-                                .arg(target_url)
-                                .spawn()
-                                .is_ok()
-                        {
-                            launched = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            if !launched
-                && std::process::Command::new("rundll32.exe")
-                    .args(["url.dll,FileProtocolHandler", target_url])
-                    .spawn()
-                    .is_ok()
-            {
-                launched = true;
-            } else if !launched
-                && std::process::Command::new("explorer.exe")
-                    .arg(target_url)
-                    .spawn()
-                    .is_ok()
-            {
-                launched = true;
-            }
-        }
-
-        #[cfg(target_os = "macos")]
-        {
-            if std::process::Command::new("open")
-                .arg(target_url)
-                .spawn()
-                .is_ok()
-            {
-                launched = true;
-            }
-        }
-
-        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-        {
-            if (std::env::var_os("DISPLAY").is_some()
-                || std::env::var_os("WAYLAND_DISPLAY").is_some())
-                && std::process::Command::new("xdg-open")
-                    .arg(target_url)
-                    .spawn()
-                    .is_ok()
-            {
-                launched = true;
-            }
-        }
-    }
+    let res = crate::firefox_solver::launch_firefox_verification(Arc::clone(&state), None);
 
     Ok(Json(serde_json::json!({
         "ok": true,
-        "launched": launched,
+        "launched": res.launched,
+        "browser": res.browser,
+        "engine": res.engine,
+        "error": res.error,
         "url": target_url
     })))
 }

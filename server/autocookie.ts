@@ -189,24 +189,33 @@ export async function autoDetectBrowserCookie(): Promise<AutoCookieResult> {
       try {
         const rows = db
           .prepare(
-            `SELECT value, host, expiry, lastAccessed
+            `SELECT value, host, expiry, lastAccessed, creationTime
              FROM moz_cookies
              WHERE name = 'cf_clearance'
                AND (host LIKE '%animepahe%')
-             ORDER BY lastAccessed DESC, expiry DESC
+             ORDER BY lastAccessed DESC, creationTime DESC
              LIMIT 10`,
           )
           .all();
+
+        const toSecs = (ts: number): number => {
+          if (ts <= 0) return 0;
+          if (ts > 1e14) return ts / 1_000_000;
+          if (ts > 1e11) return ts / 1_000;
+          return ts;
+        };
 
         for (const row of rows) {
           const value = typeof row.value === 'string' ? row.value.trim() : '';
           const host = typeof row.host === 'string' ? row.host : '';
           const expiry = Number(row.expiry || 0);
           const lastAccessed = Number(row.lastAccessed || 0);
+          const created = Number(row.creationTime || 0);
           if (!value || value.length < 10) continue;
-          if (expiry > 0 && expiry < nowSec) continue;
+          if (expiry > 0 && toSecs(expiry) <= nowSec) continue;
+          if (created > 0 && nowSec - toSecs(created) > 86_400) continue;
 
-          const score = lastAccessed > 0 ? lastAccessed : expiry * 1_000_000;
+          const score = lastAccessed > 0 ? lastAccessed : toSecs(expiry) * 1_000_000;
           if (!best || score > best.score) {
             best = { value, host, browser: profile.browser, score };
           }

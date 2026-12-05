@@ -45,28 +45,33 @@ jobs:
           npm install --no-package-lock
           npm run build
 
-      - name: Bundle curl-impersonate.exe for Windows TLS fingerprinting
+      - name: Bundle Windows runtime binaries (curl-impersonate, ffmpeg, mpv)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $version = 'v2.3.3'
-          $url = "https://github.com/lexiforest/curl-impersonate/releases/download/$version/curl-impersonate-$version.x86_64-win32.tar.gz"
-          $archive = Join-Path $env:RUNNER_TEMP "curl-impersonate-win64.tar.gz"
-          $extractDir = Join-Path $env:RUNNER_TEMP "curl-impersonate-extract"
-          New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
-          New-Item -ItemType Directory -Force -Path "src-tauri/bin" | Out-Null
-
-          Invoke-WebRequest -Uri $url -OutFile $archive
-          tar -xzf $archive -C $extractDir
-          $exe = Get-ChildItem -Path $extractDir -Filter "curl-impersonate.exe" -Recurse | Select-Object -First 1
-          if (-not $exe) {
-            throw "curl-impersonate.exe not found inside $url"
-          }
-          Copy-Item -Path $exe.FullName -Destination "src-tauri/bin/curl-impersonate.exe" -Force
-          Get-Item "src-tauri/bin/curl-impersonate.exe" | Format-Table Name, Length
+          node scripts/ensure-windows-deps.mjs
+          Get-ChildItem "src-tauri/bin" -File | Format-Table Name, Length
 
       - name: Build pure-Rust Tauri v2 Windows .exe (NSIS) and .msi (WiX) installers
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: npx --yes @tauri-apps/cli build --bundles nsis,msi
+
+      - name: Verify bundled dependencies were included in Windows installers
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($bin in @('curl-impersonate.exe', 'ffmpeg.exe', 'mpv.exe')) {
+            $pattern = [regex]::Escape($bin)
+            $nsisHit = Get-ChildItem "src-tauri/target/release/nsis" -Recurse -File -ErrorAction SilentlyContinue | Select-String -Pattern $pattern
+            $wixHit = Get-ChildItem "src-tauri/target/release/wix" -Recurse -File -ErrorAction SilentlyContinue | Select-String -Pattern $pattern
+            if (-not $nsisHit -and -not $wixHit) {
+              throw "$bin was NOT included in NSIS or WiX installer manifests!"
+            }
+            Write-Host "Confirmed $bin bundled into Windows installers."
+          }
 
       - name: Collect Windows installers & generate SHA256 checksums
         id: package
