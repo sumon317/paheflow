@@ -4,7 +4,6 @@ import {
   ChevronRight,
   Film,
   ListPlus,
-  Play,
   RefreshCw,
   Search,
   ShieldAlert,
@@ -31,12 +30,6 @@ interface BrowseViewProps {
   onSelectAnime: (slug: string, title: string) => void;
   onQueueSeries: (slug: string, title: string) => Promise<void>;
   onRemoveQueueSeries: (slug: string) => Promise<void>;
-  onWatchEpisode: (params: {
-    slug: string;
-    title: string;
-    episode: string;
-    session?: string;
-  }) => void;
   onCloudflareError: (msg: string) => void;
 }
 
@@ -75,7 +68,6 @@ export function BrowseView({
   onSelectAnime,
   onQueueSeries,
   onRemoveQueueSeries,
-  onWatchEpisode,
   onCloudflareError,
 }: BrowseViewProps) {
   const [mode, setMode] = useState<BrowseMode>('local');
@@ -684,21 +676,6 @@ export function BrowseView({
                           <span className="font-mono text-xs font-semibold text-white tabular-nums">
                             Episode {epStr}
                           </span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onWatchEpisode({
-                                slug: item.anime_session,
-                                title: item.anime_title,
-                                episode: epStr,
-                                session: item.session || undefined,
-                              })
-                            }
-                            className="inline-flex items-center gap-1.5 rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-on-accent transition-colors hover:bg-accent-hover whitespace-nowrap"
-                          >
-                            <Play className="h-3 w-3 fill-current" />
-                            Watch
-                          </button>
                         </div>
                       </div>
 

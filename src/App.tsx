@@ -17,7 +17,6 @@ import { DownloadsView } from './components/DownloadsView.tsx';
 import { EpisodesView } from './components/EpisodesView.tsx';
 import { LogDrawer } from './components/LogDrawer.tsx';
 import { SettingsView } from './components/SettingsView.tsx';
-import { StreamPlayerModal, type StreamTarget } from './components/StreamPlayerModal.tsx';
 import { apiGet, apiPost, formatEpisodesRange, getAppToken, isCloudflareMessage } from './lib/api.ts';
 import type {
   AudioFilter,
@@ -121,7 +120,6 @@ export default function App() {
   const [logsOpen, setLogsOpen] = useState(false);
   const [cfModalOpen, setCfModalOpen] = useState(false);
   const [cfBannerError, setCfBannerError] = useState('');
-  const [streamTarget, setStreamTarget] = useState<StreamTarget | null>(null);
 
   const loadLibrary = useCallback(async () => {
     setLibraryLoading(true);
@@ -652,7 +650,6 @@ export default function App() {
                     onSelectAnime={handleSelectAnime}
                     onQueueSeries={handleQueueSeries}
                     onRemoveQueueSeries={handleRemoveQueueSeries}
-                    onWatchEpisode={(params) => setStreamTarget(params)}
                     onCloudflareError={(msg) => setCfBannerError(msg)}
                   />
                 )}
@@ -700,21 +697,6 @@ export default function App() {
                       const res = await apiPost<{ job: JobState }>('/api/stop', {});
                       if (res.job) setJob(res.job);
                       toast.info('Download stopped');
-                    }}
-                    onWatchEpisode={(ep, session) => {
-                      if (!selectedAnime) return;
-                      setStreamTarget({
-                        slug: selectedAnime.slug,
-                        title: selectedAnime.title,
-                        episode: ep,
-                        session,
-                        resolution: resolution || undefined,
-                        audio: optAudio || undefined,
-                        allEpisodes: episodes.map((e) => ({
-                          episode: String(e.episode),
-                          session: e.session,
-                        })),
-                      });
                     }}
                     onGoToBrowse={() => setActiveTab('browse')}
                   />
@@ -859,15 +841,6 @@ export default function App() {
         }}
         onSaveConfig={handleSaveConfig}
         onVerified={() => setCfBannerError('')}
-      />
-
-      <StreamPlayerModal
-        target={streamTarget}
-        onClose={() => setStreamTarget(null)}
-        onNavigateEpisode={(episode, session) => {
-          setStreamTarget((prev) => (prev ? { ...prev, episode, session } : null));
-        }}
-        onOpenCfModal={() => setCfModalOpen(true)}
       />
     </div>
   );

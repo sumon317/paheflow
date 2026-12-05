@@ -33,14 +33,12 @@ import {
   scanLibrary,
 } from './server/library.ts';
 import { Runner, type JobState, type LogEntry } from './server/runner.ts';
-import { StreamError, StreamManager, type StreamResolveRequest } from './server/stream.ts';
 
 const PORT = Number(process.env.PORT || process.env.ANIMEPAHE_GUI_PORT || 3000);
 const HOST = process.env.ANIMEPAHE_GUI_HOST || '0.0.0.0';
 
 const TOKEN = process.env.ANIMEPAHE_APP_TOKEN?.trim() || crypto.randomBytes(18).toString('base64url');
 const runner = new Runner();
-const streamManager = new StreamManager();
 let lastCredentialSyncAt = 0;
 
 const app = express();
@@ -84,7 +82,7 @@ function depsPayload() {
   return [
     {
       name: 'Node.js Runtime',
-      purpose: 'Built-in HTTP client, catalog search & HLS stream proxy',
+      purpose: 'Built-in HTTP client, catalog search & episode downloader',
       required: true,
       found: true,
       path: process.execPath,
@@ -95,13 +93,6 @@ function depsPayload() {
       required: true,
       found: true,
       path: 'built-in-node',
-    },
-    {
-      name: 'Web Stream Player',
-      purpose: 'Built-in browser HLS video player',
-      required: false,
-      found: true,
-      path: 'browser-hls',
     },
   ];
 }
@@ -787,112 +778,6 @@ app.post('/api/open-cf-page', requireToken(), (_req: Request, res: Response) => 
     browser: result.browser || null,
     url: result.url,
   });
-});
-
-// ------------------------------------------------------------------ HLS Stream Proxy
-
-app.post('/api/stream/resolve', requireToken(), async (req: Request, res: Response) => {
-  try {
-    const resolved = await streamManager.resolveEpisode(
-      readConfig(),
-      (req.body || {}) as StreamResolveRequest,
-    );
-    res.json(resolved);
-  } catch (err) {
-    if (err instanceof StreamError) {
-      res.status(err.status).json({
-        error: err.message,
-        cfChallenge: err.cfChallenge,
-        notFound: err.notFound,
-      });
-      return;
-    }
-    res.status(502).json({ error: err instanceof Error ? err.message : String(err) });
-  }
-});
-
-app.post('/api/stream/close', requireToken(), (req: Request, res: Response) => {
-  const body = (req.body || {}) as Record<string, unknown>;
-  const id = String(body.streamId || body.id || '').trim();
-  const closed = id ? streamManager.closeSession(id) : false;
-  res.json({ ok: true, closed });
-});
-
-app.get('/api/stream/hls/:id/playlist.m3u8', requireToken(true), (req: Request, res: Response) => {
-  const id = String(req.params.id || '');
-  const body = streamManager.renderPlaylist(id, TOKEN);
-  if (!body) {
-    res.status(404).json({ error: 'Stream session not found or expired' });
-    return;
-  }
-  res
-    .status(200)
-    .setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8')
-    .setHeader('Cache-Control', 'no-store')
-    .send(body);
-});
-
-function parseStreamIdx(raw: string, suffix: string): number | null {
-  const cleaned = raw.endsWith(suffix) ? raw.slice(0, -suffix.length) : raw;
-  if (!/^\d+$/.test(cleaned)) return null;
-  return Number.parseInt(cleaned, 10);
-}
-
-app.get('/api/stream/hls/:id/key/:idx', requireToken(true), async (req: Request, res: Response) => {
-  const idx = parseStreamIdx(String(req.params.idx || ''), '.key');
-  if (idx === null) {
-    res.status(400).json({ error: 'Invalid key index' });
-    return;
-  }
-  try {
-    const bytes = await streamManager.fetchKey(String(req.params.id || ''), idx, readConfig());
-    res
-      .status(200)
-      .setHeader('Content-Type', 'application/octet-stream')
-      .setHeader('Cache-Control', 'private, max-age=3600')
-      .send(bytes);
-  } catch (err) {
-    const status = err instanceof StreamError ? err.status : 502;
-    res.status(status).json({ error: err instanceof Error ? err.message : String(err) });
-  }
-});
-
-app.get('/api/stream/hls/:id/map/:idx', requireToken(true), async (req: Request, res: Response) => {
-  const idx = parseStreamIdx(String(req.params.idx || ''), '.mp4');
-  if (idx === null) {
-    res.status(400).json({ error: 'Invalid map index' });
-    return;
-  }
-  try {
-    const bytes = await streamManager.fetchMap(String(req.params.id || ''), idx, readConfig());
-    res
-      .status(200)
-      .setHeader('Content-Type', 'video/mp4')
-      .setHeader('Cache-Control', 'private, max-age=600')
-      .send(bytes);
-  } catch (err) {
-    const status = err instanceof StreamError ? err.status : 502;
-    res.status(status).json({ error: err instanceof Error ? err.message : String(err) });
-  }
-});
-
-app.get('/api/stream/hls/:id/seg/:idx', requireToken(true), async (req: Request, res: Response) => {
-  const idx = parseStreamIdx(String(req.params.idx || ''), '.ts');
-  if (idx === null) {
-    res.status(400).json({ error: 'Invalid segment index' });
-    return;
-  }
-  try {
-    const bytes = await streamManager.fetchSegment(String(req.params.id || ''), idx, readConfig());
-    res
-      .status(200)
-      .setHeader('Content-Type', 'video/mp2t')
-      .setHeader('Cache-Control', 'private, max-age=600')
-      .send(bytes);
-  } catch (err) {
-    const status = err instanceof StreamError ? err.status : 502;
-    res.status(status).json({ error: err instanceof Error ? err.message : String(err) });
-  }
 });
 
 // ------------------------------------------------------------------ Frontend (Vite dev middleware or built dist/client)

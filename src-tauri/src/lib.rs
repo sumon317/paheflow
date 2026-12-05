@@ -17,7 +17,6 @@ pub mod library;
 pub mod muxer;
 pub mod runner;
 pub mod server;
-pub mod stream;
 pub mod updater;
 
 use crate::{client::HttpClient, runner::Runner, server::AppState};

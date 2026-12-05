@@ -4,7 +4,6 @@ import {
   Download,
   Film,
   ListPlus,
-  Play,
   RefreshCw,
   Search,
   ShieldAlert,
@@ -47,7 +46,6 @@ interface EpisodesViewProps {
   onStartDownload: () => Promise<void>;
   onQueueSelection: () => Promise<void>;
   onStopDownload: () => Promise<void>;
-  onWatchEpisode: (ep: string, session?: string) => void;
   onGoToBrowse: () => void;
 }
 
@@ -81,7 +79,6 @@ export function EpisodesView({
   onStartDownload,
   onQueueSelection,
   onStopDownload,
-  onWatchEpisode,
   onGoToBrowse,
 }: EpisodesViewProps) {
   const [filterText, setFilterText] = useState('');
@@ -176,7 +173,7 @@ export function EpisodesView({
             <h2 className="font-display text-xl font-semibold text-ink">No anime selected</h2>
             <p className="mx-auto max-w-md text-sm text-ink-muted">
               Choose a series from the offline catalog, live site search, or recent releases to
-              inspect episodes, stream via HLS, or queue batch downloads.
+              inspect episodes and queue batch downloads.
             </p>
             <button
               type="button"
@@ -193,7 +190,6 @@ export function EpisodesView({
   }
 
   const firstSelectedEp = selectedEpisodes[0] || (episodes[0] ? String(episodes[0].episode) : '');
-  const firstSelectedSession = episodes.find((e) => String(e.episode) === firstSelectedEp)?.session;
 
   return (
     <div className="space-y-6 pb-28">
@@ -427,15 +423,6 @@ export function EpisodesView({
                       EP {epStr}
                     </span>
                   </button>
-
-                  <button
-                    type="button"
-                    onClick={() => onWatchEpisode(epStr, ep.session)}
-                    title={`Watch Episode ${epStr}`}
-                    className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-border-subtle bg-surface-elevated text-ink-muted transition-colors hover:border-accent hover:bg-accent hover:text-on-accent"
-                  >
-                    <Play className="h-3 w-3 fill-current" />
-                  </button>
                 </div>
 
                 <button
@@ -452,7 +439,7 @@ export function EpisodesView({
         </div>
       )}
 
-      {/* Download & Stream Options */}
+      {/* Download Options */}
       <section className="space-y-5 rounded-xl border border-border-subtle bg-surface p-5">
         <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-2">
@@ -580,15 +567,6 @@ export function EpisodesView({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              disabled={!firstSelectedEp}
-              onClick={() => onWatchEpisode(firstSelectedEp, firstSelectedSession)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-border-subtle bg-surface-elevated px-3.5 py-2 text-xs font-medium text-ink transition-colors hover:border-border-strong disabled:opacity-40 whitespace-nowrap"
-            >
-              <Play className="h-3.5 w-3.5 fill-current" />
-              Watch
-            </button>
             <button
               type="button"
               disabled={!selectedEpisodes.length}
