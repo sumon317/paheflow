@@ -803,7 +803,22 @@ export class Runner extends EventEmitter {
           let completedSegs = 0;
           let totalBytes = 0;
           const startedMs = Date.now();
+          const speedWindow: Array<{ at: number; bytes: number }> = [{ at: startedMs, bytes: 0 }];
+          let rateLimitUntilMs = 0;
           let cursor = 0;
+
+          const sleepCancellable = async (ms: number): Promise<void> => {
+            const end = Date.now() + ms;
+            while (
+              Date.now() < end &&
+              !this.stopRequested &&
+              !this.pauseRequested &&
+              this.cancelledEpKey !== epKey &&
+              this.pausedGroupSlug !== entry.slug
+            ) {
+              await new Promise((r) => setTimeout(r, Math.min(200, Math.max(10, end - Date.now()))));
+            }
+          };
 
           const worker = async (): Promise<void> => {
             while (
@@ -814,7 +829,46 @@ export class Runner extends EventEmitter {
               this.pausedGroupSlug !== entry.slug
             ) {
               const i = cursor++;
-              const { bytes } = await fetchBytes(segUrls[i], cfg, 'https://kwik.cx/', 30000);
+              let bytes: Buffer | null = null;
+              let lastErr: unknown = null;
+              for (let attempt = 1; attempt <= 4; attempt++) {
+                const nowMs = Date.now();
+                if (rateLimitUntilMs > nowMs) {
+                  await sleepCancellable(Math.min(10000, rateLimitUntilMs - nowMs));
+                }
+                if (
+                  this.stopRequested ||
+                  this.pauseRequested ||
+                  this.cancelledEpKey === epKey ||
+                  this.pausedGroupSlug === entry.slug
+                ) {
+                  return;
+                }
+                try {
+                  const res = await fetchBytes(segUrls[i], cfg, 'https://kwik.cx/', 25000);
+                  if (res.bytes.length > 0) {
+                    bytes = res.bytes;
+                    break;
+                  }
+                  lastErr = new Error('Empty fragment response');
+                } catch (err) {
+                  lastErr = err;
+                  const msg = String(err);
+                  const isRateLimit = msg.includes('429') || msg.includes('503');
+                  const backoffMs = isRateLimit
+                    ? Math.min(10000, 1500 * attempt)
+                    : Math.min(6000, 400 * Math.pow(2, attempt - 1));
+                  if (isRateLimit) {
+                    rateLimitUntilMs = Math.max(rateLimitUntilMs, Date.now() + backoffMs);
+                  }
+                  if (attempt < 4) {
+                    await sleepCancellable(backoffMs);
+                  }
+                }
+              }
+              if (!bytes) {
+                throw lastErr instanceof Error ? lastErr : new Error(String(lastErr || 'Segment download failed'));
+              }
               let data = bytes;
               if (keyBuf && keyBuf.length === 16) {
                 const iv = Buffer.alloc(16, 0);
@@ -825,9 +879,15 @@ export class Runner extends EventEmitter {
               chunks[i] = data;
               completedSegs++;
               totalBytes += data.length;
+              const now = Date.now();
+              speedWindow.push({ at: now, bytes: totalBytes });
+              while (speedWindow.length > 2 && now - speedWindow[1].at >= 4000) {
+                speedWindow.shift();
+              }
+              const anchor = speedWindow[0];
+              const elapsedSec = Math.max(0.1, (now - anchor.at) / 1000);
+              const bps = Math.max(0, totalBytes - anchor.bytes) / elapsedSec;
               const pct = Math.round((completedSegs / segUrls.length) * 1000) / 10;
-              const elapsedSec = Math.max(0.1, (Date.now() - startedMs) / 1000);
-              const bps = totalBytes / elapsedSec;
               const speedText = `${humanSize(bps)}/s`;
               const sizeText = humanSize(totalBytes);
               epItem.percent = pct;

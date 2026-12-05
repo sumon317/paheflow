@@ -3985,6 +3985,7 @@ impl RunnerHelper {
                 };
                 let (retry_progress_task, retry_progress_cb) =
                     self.spawn_progress_relay(actual_slug.clone(), ep_num.clone());
+                ctx.downloader.refresh_pool(true);
                 dl_res = ctx
                     .downloader
                     .download_stream_with_context(

@@ -4,7 +4,7 @@ use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::process::Command;
 use tokio::sync::Semaphore;
@@ -169,8 +169,19 @@ fn apply_hls_headers(
     req
 }
 
-const HLS_HTTP_POOL_SIZE: usize = 6;
+const HLS_HTTP_POOL_SIZE: usize = 8;
 const GLOBAL_SEGMENT_CONCURRENCY: usize = 64;
+const POOL_REFRESH_EPISODES: usize = 3;
+const POOL_REFRESH_BYTES: u64 = 400 * 1024 * 1024;
+const POOL_REFRESH_COOLDOWN: Duration = Duration::from_secs(15);
+const PROACTIVE_REFRESH_COOLDOWN: Duration = Duration::from_secs(3);
+const SLOT_REPLACE_COOLDOWN: Duration = Duration::from_secs(5);
+const SEGMENT_TOTAL_TIMEOUT: Duration = Duration::from_secs(60);
+const SEGMENT_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const SEGMENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const DIRECT_403_FALLBACK_THRESHOLD: usize = 3;
+const BROWSER_FALLBACK_PROBE_INTERVAL: usize = 32;
 #[cfg(target_os = "android")]
 const BROWSER_FALLBACK_CONCURRENCY: usize = 6;
 #[cfg(not(target_os = "android"))]
@@ -343,8 +354,309 @@ async fn fetch_segment_via_browser(
     }
 }
 
+fn build_hls_client(ua: &str, resolver: Arc<crate::dns::SmartDnsResolver>) -> reqwest::Client {
+    // Use independent HTTP/2-capable client pools sharing one SmartDnsResolver
+    // (which round-robins across CDN edge IPv4s). Keeping pool idle lifetime
+    // bounded and proactively rotating clients prevents long-lived TCP/HTTP2
+    // flows from being bandwidth-shaped by CDN edges after multiple episodes.
+    reqwest::Client::builder()
+        .dns_resolver(resolver)
+        .tcp_nodelay(true)
+        .http2_adaptive_window(true)
+        .http2_initial_stream_window_size(2 * 1024 * 1024)
+        .http2_initial_connection_window_size(8 * 1024 * 1024)
+        .http2_keep_alive_interval(Some(Duration::from_secs(15)))
+        .http2_keep_alive_timeout(Duration::from_secs(10))
+        .pool_max_idle_per_host(8)
+        .timeout(SEGMENT_TOTAL_TIMEOUT)
+        .read_timeout(SEGMENT_READ_TIMEOUT)
+        .connect_timeout(SEGMENT_CONNECT_TIMEOUT)
+        .user_agent(ua)
+        .tcp_keepalive(Duration::from_secs(20))
+        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+/// Detects a slow-drip / bandwidth-shaped segment stream before `SEGMENT_TOTAL_TIMEOUT`
+/// is hit. Calibrated against `peak_bps` so users on genuinely slower connections are
+/// never falsely aborted, while throttled sockets on high-bandwidth lines are recycled fast.
+fn detect_slow_drip_bps(bytes: usize, elapsed: Duration, peak_bps: u64) -> Option<u64> {
+    let secs = elapsed.as_secs_f64();
+    if secs < 6.0 {
+        return None;
+    }
+    let bps = (bytes as f64 / secs) as u64;
+    if secs >= 10.0 && bps < 8 * 1024 {
+        return Some(bps);
+    }
+    if peak_bps >= 3 * 1024 * 1024 && secs >= 8.0 && bps < 96 * 1024 {
+        return Some(bps);
+    }
+    if peak_bps >= 1_536 * 1024 && bps < 48 * 1024 {
+        return Some(bps);
+    }
+    None
+}
+
+/// Returns `true` when sustained aggregate throughput has collapsed far below
+/// the session's observed peak bandwidth (e.g. 10 MiB/s -> 150 KiB/s).
+fn is_throughput_collapse(current_bps: u64, peak_bps: u64) -> bool {
+    peak_bps >= 2 * 1024 * 1024 && current_bps < 600 * 1024 && current_bps.saturating_mul(5) < peak_bps
+}
+
+fn step_down_adaptive_cap(current_cap: usize, max_workers: usize) -> usize {
+    let max_w = max_workers.max(1);
+    let floor = 4usize.min(max_w).max(1);
+    let reduced = current_cap.saturating_mul(3) / 4;
+    reduced.max(floor).min(max_w)
+}
+
+fn step_up_adaptive_cap(current_cap: usize, max_workers: usize) -> usize {
+    current_cap.saturating_add(1).min(max_workers.max(1)).max(1)
+}
+
+enum SegmentReadError {
+    Cancelled,
+    SlowDrip {
+        bytes: usize,
+        elapsed_ms: u64,
+        bps: u64,
+    },
+    Transport(String),
+}
+
+async fn read_segment_body_with_stall_guard(
+    mut res: reqwest::Response,
+    peak_bps: u64,
+    enable_stall_abort: bool,
+    stop: &AtomicBool,
+    notify: &tokio::sync::Notify,
+) -> Result<Vec<u8>, SegmentReadError> {
+    let hint = res
+        .content_length()
+        .unwrap_or(0)
+        .min(16 * 1024 * 1024) as usize;
+    let mut buf = Vec::with_capacity(hint);
+    let started = Instant::now();
+
+    loop {
+        let chunk_res = tokio::select! {
+            c = res.chunk() => c,
+            _ = wait_for_stop(stop, Some(notify)) => {
+                return Err(SegmentReadError::Cancelled);
+            }
+        };
+        match chunk_res {
+            Ok(Some(chunk)) => {
+                buf.extend_from_slice(&chunk);
+                if enable_stall_abort {
+                    let elapsed = started.elapsed();
+                    if let Some(bps) = detect_slow_drip_bps(buf.len(), elapsed, peak_bps) {
+                        return Err(SegmentReadError::SlowDrip {
+                            bytes: buf.len(),
+                            elapsed_ms: elapsed.as_millis() as u64,
+                            bps,
+                        });
+                    }
+                }
+            }
+            Ok(None) => return Ok(buf),
+            Err(e) => return Err(SegmentReadError::Transport(format_reqwest_err(&e))),
+        }
+    }
+}
+
+struct HlsClientPool {
+    user_agent: String,
+    resolver: Arc<crate::dns::SmartDnsResolver>,
+    clients: RwLock<Vec<reqwest::Client>>,
+    slot_last_replaced: Mutex<Vec<Option<Instant>>>,
+    last_full_refresh: Mutex<Option<Instant>>,
+    created_at: Instant,
+    generation: AtomicU64,
+    bytes_since_refresh: AtomicU64,
+    episodes_since_refresh: AtomicUsize,
+    peak_bps: AtomicU64,
+    rate_limit_until_ms: AtomicU64,
+    slow_events_window: Mutex<(Instant, usize)>,
+}
+
+impl HlsClientPool {
+    fn new(ua: &str) -> Self {
+        let resolver = Arc::new(crate::dns::SmartDnsResolver::new());
+        let mut clients = Vec::with_capacity(HLS_HTTP_POOL_SIZE);
+        for _ in 0..HLS_HTTP_POOL_SIZE {
+            clients.push(build_hls_client(ua, resolver.clone()));
+        }
+        let now = Instant::now();
+        Self {
+            user_agent: ua.to_string(),
+            resolver,
+            clients: RwLock::new(clients),
+            slot_last_replaced: Mutex::new(vec![None; HLS_HTTP_POOL_SIZE]),
+            last_full_refresh: Mutex::new(None),
+            created_at: now,
+            generation: AtomicU64::new(0),
+            bytes_since_refresh: AtomicU64::new(0),
+            episodes_since_refresh: AtomicUsize::new(0),
+            peak_bps: AtomicU64::new(0),
+            rate_limit_until_ms: AtomicU64::new(0),
+            slow_events_window: Mutex::new((now, 0)),
+        }
+    }
+
+    fn client_for(&self, idx: usize) -> reqwest::Client {
+        let guard = self.clients.read().unwrap_or_else(|e| e.into_inner());
+        guard[idx % guard.len()].clone()
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Relaxed)
+    }
+
+    fn replace_slot(&self, slot_idx: usize) -> bool {
+        let slot = slot_idx % HLS_HTTP_POOL_SIZE;
+        {
+            let mut times = self
+                .slot_last_replaced
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(prev) = times[slot] {
+                if prev.elapsed() < SLOT_REPLACE_COOLDOWN {
+                    return false;
+                }
+            }
+            times[slot] = Some(Instant::now());
+        }
+        let fresh = build_hls_client(&self.user_agent, self.resolver.clone());
+        let mut guard = self.clients.write().unwrap_or_else(|e| e.into_inner());
+        if slot < guard.len() {
+            guard[slot] = fresh;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn refresh_all(&self, clear_dns: bool, min_cooldown: Duration) -> bool {
+        {
+            let mut last = self
+                .last_full_refresh
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(prev) = *last {
+                if !min_cooldown.is_zero() && prev.elapsed() < min_cooldown {
+                    return false;
+                }
+            }
+            *last = Some(Instant::now());
+        }
+        if clear_dns {
+            self.resolver.clear_cache();
+        }
+        let mut fresh_clients = Vec::with_capacity(HLS_HTTP_POOL_SIZE);
+        for _ in 0..HLS_HTTP_POOL_SIZE {
+            fresh_clients.push(build_hls_client(&self.user_agent, self.resolver.clone()));
+        }
+        {
+            let mut guard = self.clients.write().unwrap_or_else(|e| e.into_inner());
+            *guard = fresh_clients;
+        }
+        {
+            let mut times = self
+                .slot_last_replaced
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for slot in times.iter_mut() {
+                *slot = None;
+            }
+        }
+        self.bytes_since_refresh.store(0, Ordering::Relaxed);
+        self.episodes_since_refresh.store(0, Ordering::Relaxed);
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    fn on_episode_start(&self) -> bool {
+        let eps = self.episodes_since_refresh.load(Ordering::Relaxed);
+        let bytes = self.bytes_since_refresh.load(Ordering::Relaxed);
+        if eps >= POOL_REFRESH_EPISODES || bytes >= POOL_REFRESH_BYTES {
+            if self.refresh_all(true, PROACTIVE_REFRESH_COOLDOWN) {
+                eprintln!(
+                    "[HLS] Proactively rotated HTTP connection pool (after {} episodes, {:.1} MiB transferred)",
+                    eps,
+                    bytes as f64 / 1_048_576.0
+                );
+                return true;
+            }
+        }
+        false
+    }
+
+    fn on_episode_finish(&self) {
+        self.episodes_since_refresh.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_bytes(&self, n: u64) {
+        self.bytes_since_refresh.fetch_add(n, Ordering::Relaxed);
+    }
+
+    fn update_peak_bps(&self, bps: u64) {
+        self.peak_bps.fetch_max(bps, Ordering::Relaxed);
+    }
+
+    fn peak_bps(&self) -> u64 {
+        self.peak_bps.load(Ordering::Relaxed)
+    }
+
+    fn note_rate_limit(&self, delay: Duration) {
+        let now_ms = self.created_at.elapsed().as_millis() as u64;
+        let until = now_ms.saturating_add(delay.as_millis() as u64);
+        self.rate_limit_until_ms.fetch_max(until, Ordering::Relaxed);
+    }
+
+    async fn wait_rate_limit(&self, stop: &AtomicBool, notify: &tokio::sync::Notify) -> bool {
+        let now_ms = self.created_at.elapsed().as_millis() as u64;
+        let until = self.rate_limit_until_ms.load(Ordering::Relaxed);
+        if until > now_ms {
+            let wait_ms = (until - now_ms).min(10_000) + fastrand::u64(25..150);
+            return cancellable_sleep(Duration::from_millis(wait_ms), stop, Some(notify)).await;
+        }
+        false
+    }
+
+    /// Records a slow-drip or rate-limit event. If 3+ events occur within 20s,
+    /// triggers a debounced full HTTP pool + DNS rotation and returns `true`.
+    fn note_slow_or_throttle_event(&self) -> bool {
+        let should_refresh = {
+            let mut win = self
+                .slow_events_window
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if win.0.elapsed() > Duration::from_secs(20) {
+                *win = (Instant::now(), 1);
+                false
+            } else {
+                win.1 += 1;
+                if win.1 >= 3 {
+                    *win = (Instant::now(), 0);
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if should_refresh {
+            self.refresh_all(true, POOL_REFRESH_COOLDOWN)
+        } else {
+            false
+        }
+    }
+}
+
 pub struct HlsDownloader {
-    clients: Vec<reqwest::Client>,
+    pool: Arc<HlsClientPool>,
     global_seg_sem: Arc<Semaphore>,
     browser_fallback_sem: Arc<Semaphore>,
 }
@@ -361,39 +673,26 @@ impl HlsDownloader {
             Some(u) if !u.trim().is_empty() => u.trim(),
             _ => "Mozilla/5.0 (X11; Linux x86_64; rv:159.0) Gecko/20100101 Firefox/159.0",
         };
-        let resolver = Arc::new(crate::dns::SmartDnsResolver::new());
-        let mut clients = Vec::with_capacity(HLS_HTTP_POOL_SIZE);
-        for _ in 0..HLS_HTTP_POOL_SIZE {
-            // Use multiple independent HTTP/2-capable client pools sharing one
-            // cached SmartDnsResolver. This opens multiple parallel TCP sockets
-            // for full-bandwidth throughput without forcing `.http1_only()`,
-            // which Cloudflare WAFs flag when paired with a browser User-Agent.
-            let client = reqwest::Client::builder()
-                .dns_resolver(resolver.clone())
-                .tcp_nodelay(true)
-                .http2_adaptive_window(true)
-                .http2_initial_stream_window_size(4 * 1024 * 1024)
-                .http2_initial_connection_window_size(16 * 1024 * 1024)
-                .pool_max_idle_per_host(16)
-                .timeout(Duration::from_secs(300))
-                .read_timeout(Duration::from_secs(25))
-                .connect_timeout(Duration::from_secs(15))
-                .user_agent(ua)
-                .tcp_keepalive(Duration::from_secs(30))
-                .pool_idle_timeout(Duration::from_secs(90))
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new());
-            clients.push(client);
-        }
         Self {
-            clients,
+            pool: Arc::new(HlsClientPool::new(ua)),
             global_seg_sem: Arc::new(Semaphore::new(GLOBAL_SEGMENT_CONCURRENCY)),
             browser_fallback_sem: Arc::new(Semaphore::new(BROWSER_FALLBACK_CONCURRENCY)),
         }
     }
 
+    /// Forces a fresh HTTP connection pool (and optionally clears cached DNS)
+    /// so subsequent requests open new TCP/TLS sockets.
+    pub fn refresh_pool(&self, clear_dns: bool) {
+        self.pool.refresh_all(clear_dns, Duration::ZERO);
+    }
+
+    /// Returns the number of times this downloader's HTTP pool has been rotated.
+    pub fn pool_generation(&self) -> u64 {
+        self.pool.generation()
+    }
+
     fn client_for(&self, idx: usize) -> reqwest::Client {
-        self.clients[idx % self.clients.len()].clone()
+        self.pool.client_for(idx)
     }
 
     /// Resolves an m3u8 playlist to its segment information (including AES-128 decryption keys).
@@ -421,7 +720,7 @@ impl HlsDownloader {
                     return Err("Cancelled by user".to_string());
                 }
             }
-            let req = apply_hls_headers(self.client_for(0).get(m3u8_url), referer);
+            let req = apply_hls_headers(self.client_for(attempt - 1).get(m3u8_url), referer);
 
             let send_res = if let Some((stop, notify)) = cancel {
                 tokio::select! {
@@ -705,7 +1004,8 @@ impl HlsDownloader {
                     if stop_signal.load(Ordering::Relaxed) {
                         return Err("Cancelled by user".to_string());
                     }
-                    let req = apply_hls_headers(self.client_for(0).get(&key_url), referer);
+                    let req =
+                        apply_hls_headers(self.client_for(attempt - 1).get(&key_url), referer);
                     let send_res = tokio::select! {
                         r = req.send() => r,
                         _ = wait_for_stop(&stop_signal, Some(&pause_notify)) => {
@@ -842,6 +1142,11 @@ impl HlsDownloader {
             });
         }
 
+        // Proactively rotate pooled HTTP/2 TCP sockets between episodes after
+        // sustained multi-episode/multi-hundred-MiB transfers so CDN edges do
+        // not bandwidth-shape long-lived flows.
+        self.pool.on_episode_start();
+
         let worker_count = concurrency.clamp(1, 64).min(missing_segments.len());
         let missing_arc = Arc::new(missing_segments);
         let work_cursor = Arc::new(AtomicUsize::new(0));
@@ -851,24 +1156,32 @@ impl HlsDownloader {
         let session_bytes_acc = Arc::new(AtomicU64::new(0));
         let last_progress_ms = Arc::new(AtomicU64::new(0));
         let start_time = Instant::now();
-        let speed_window: Arc<std::sync::Mutex<std::collections::VecDeque<(Instant, u64)>>> =
-            Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from([(
+        let speed_window: Arc<Mutex<std::collections::VecDeque<(Instant, u64)>>> =
+            Arc::new(Mutex::new(std::collections::VecDeque::from([(
                 start_time, 0u64,
             )])));
 
         let use_browser_segments = Arc::new(AtomicBool::new(false));
+        let direct_403_streak = Arc::new(AtomicUsize::new(0));
+        let adaptive_cap = Arc::new(AtomicUsize::new(worker_count.max(1)));
+        let clean_fast_streak = Arc::new(AtomicUsize::new(0));
+        let collapse_since: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
         let mut join_set = JoinSet::new();
 
         for worker_id in 0..worker_count {
             let missing = missing_arc.clone();
             let cursor = work_cursor.clone();
             let keys = keys_map.clone();
-            let clients = self.clients.clone();
+            let pool = self.pool.clone();
             let global_sem = self.global_seg_sem.clone();
             let browser_sem = self.browser_fallback_sem.clone();
             let referer_str = referer.map(|s| s.to_string());
             let browser_for_seg = browser_ctx.clone();
             let use_browser = use_browser_segments.clone();
+            let direct_403 = direct_403_streak.clone();
+            let adaptive_cap_w = adaptive_cap.clone();
+            let clean_streak_w = clean_fast_streak.clone();
+            let collapse_since_w = collapse_since.clone();
             let completed = completed_segments.clone();
             let total_acc = total_bytes_acc.clone();
             let session_acc = session_bytes_acc.clone();
@@ -893,6 +1206,28 @@ impl HlsDownloader {
                         return Err("Cancelled by user".to_string());
                     }
 
+                    if cursor.load(Ordering::Relaxed) >= missing.len() {
+                        break;
+                    }
+
+                    // Park excess workers while adaptive concurrency is stepped down
+                    // after HTTP 429 or sustained CDN throttling, exiting immediately
+                    // once all segments have been claimed.
+                    while worker_id >= adaptive_cap_w.load(Ordering::Relaxed)
+                        && !stop.load(Ordering::Relaxed)
+                        && cursor.load(Ordering::Relaxed) < missing.len()
+                    {
+                        if cancellable_sleep(Duration::from_millis(200), &stop, Some(&p_notify))
+                            .await
+                        {
+                            return Err("Cancelled by user".to_string());
+                        }
+                    }
+
+                    if stop.load(Ordering::Relaxed) {
+                        return Err("Cancelled by user".to_string());
+                    }
+
                     let pos = cursor.fetch_add(1, Ordering::Relaxed);
                     let Some((idx, seg, seg_path)) = missing.get(pos) else {
                         break;
@@ -901,7 +1236,6 @@ impl HlsDownloader {
                     let seg_url = seg.url.as_str();
                     let seg_key_bytes = seg.key_url.as_ref().and_then(|k| keys.get(k).cloned());
                     let seg_iv = seg.iv;
-                    let client = clients[(idx + worker_id) % clients.len()].clone();
 
                     let _global_permit = tokio::select! {
                         p = global_sem.acquire() => p.map_err(|e| e.to_string())?,
@@ -911,7 +1245,7 @@ impl HlsDownloader {
                     };
 
                     // Download + decrypt segment with up to 8 retries so transient CDN
-                    // truncations or decryption failures recover cleanly.
+                    // truncations, slow-drip throttling, or decryption failures recover cleanly.
                     let mut payload_opt = None;
                     let mut last_err = String::from("No response");
                     for attempt in 1..=8 {
@@ -925,14 +1259,29 @@ impl HlsDownloader {
                             return Err("Cancelled by user".to_string());
                         }
 
+                        // Respect coordinated cooldown set by any worker on HTTP 429 or
+                        // throughput collapse so workers do not thundering-herd the CDN.
+                        if pool.wait_rate_limit(&stop, &p_notify).await {
+                            return Err("Cancelled by user".to_string());
+                        }
+
                         let mut retry_delay = Duration::from_millis(
                             (400 * (1u64 << (attempt - 1).min(4))).min(8000)
                                 + fastrand::u64(50..250),
                         );
 
-                        // If an earlier segment already tripped a Cloudflare 403 on plain
-                        // `reqwest`, fetch directly through the bounded browser-like binary bridge.
-                        if use_browser.load(Ordering::Relaxed) {
+                        // Shift across independent client pool slots on each retry so a
+                        // degraded or bandwidth-shaped TCP connection is avoided immediately.
+                        let slot_idx = idx
+                            .wrapping_add(worker_id)
+                            .wrapping_add(attempt - 1);
+
+                        // Periodically probe direct `reqwest` even if browser fallback was
+                        // tripped earlier so transient 403 bursts do not trap the whole
+                        // episode on slower subprocess fetches.
+                        let probe_direct =
+                            idx % BROWSER_FALLBACK_PROBE_INTERVAL == 0 && attempt == 1;
+                        if use_browser.load(Ordering::Relaxed) && !probe_direct {
                             if let Some(ref bctx) = browser_for_seg {
                                 match fetch_segment_via_browser(
                                     bctx,
@@ -953,6 +1302,9 @@ impl HlsDownloader {
                                     Err(e) if e == "Cancelled by user" => return Err(e),
                                     Err(e) => {
                                         last_err = e;
+                                        if last_err.contains("429") {
+                                            pool.note_rate_limit(Duration::from_secs(2));
+                                        }
                                         if (last_err.contains("403")
                                             || last_err.contains("404")
                                             || last_err.contains("410"))
@@ -971,6 +1323,7 @@ impl HlsDownloader {
                             }
                         }
 
+                        let client = pool.client_for(slot_idx);
                         let req = apply_hls_headers(client.get(seg_url), referer_str.as_deref());
 
                         let send_res = tokio::select! {
@@ -984,13 +1337,15 @@ impl HlsDownloader {
                             Ok(res) => {
                                 let status = res.status();
                                 if status.is_success() {
-                                    let bytes_res = tokio::select! {
-                                        b = res.bytes() => b,
-                                        _ = wait_for_stop(&stop, Some(&p_notify)) => {
-                                            return Err("Cancelled by user".to_string());
-                                        }
-                                    };
-                                    match bytes_res {
+                                    let read_res = read_segment_body_with_stall_guard(
+                                        res,
+                                        pool.peak_bps(),
+                                        attempt <= 3,
+                                        &stop,
+                                        &p_notify,
+                                    )
+                                    .await;
+                                    match read_res {
                                         Ok(bytes) => {
                                             if bytes.is_empty() {
                                                 last_err = "Empty fragment response".to_string();
@@ -999,6 +1354,29 @@ impl HlsDownloader {
                                             {
                                                 match decrypt_aes128_cbc(&bytes, key, iv) {
                                                     Ok(dec) => {
+                                                        direct_403.store(0, Ordering::Relaxed);
+                                                        if use_browser.load(Ordering::Relaxed) {
+                                                            use_browser
+                                                                .store(false, Ordering::Relaxed);
+                                                        }
+                                                        let cur_cap =
+                                                            adaptive_cap_w.load(Ordering::Relaxed);
+                                                        if cur_cap < worker_count {
+                                                            let streak = clean_streak_w
+                                                                .fetch_add(1, Ordering::Relaxed)
+                                                                + 1;
+                                                            if streak >= 12 {
+                                                                clean_streak_w
+                                                                    .store(0, Ordering::Relaxed);
+                                                                adaptive_cap_w.store(
+                                                                    step_up_adaptive_cap(
+                                                                        cur_cap,
+                                                                        worker_count,
+                                                                    ),
+                                                                    Ordering::Relaxed,
+                                                                );
+                                                            }
+                                                        }
                                                         payload_opt = Some(dec);
                                                         break;
                                                     }
@@ -1010,23 +1388,78 @@ impl HlsDownloader {
                                                     }
                                                 }
                                             } else {
-                                                payload_opt = Some(bytes.to_vec());
+                                                direct_403.store(0, Ordering::Relaxed);
+                                                if use_browser.load(Ordering::Relaxed) {
+                                                    use_browser.store(false, Ordering::Relaxed);
+                                                }
+                                                let cur_cap =
+                                                    adaptive_cap_w.load(Ordering::Relaxed);
+                                                if cur_cap < worker_count {
+                                                    let streak = clean_streak_w
+                                                        .fetch_add(1, Ordering::Relaxed)
+                                                        + 1;
+                                                    if streak >= 12 {
+                                                        clean_streak_w.store(0, Ordering::Relaxed);
+                                                        adaptive_cap_w.store(
+                                                            step_up_adaptive_cap(
+                                                                cur_cap,
+                                                                worker_count,
+                                                            ),
+                                                            Ordering::Relaxed,
+                                                        );
+                                                    }
+                                                }
+                                                payload_opt = Some(bytes);
                                                 break;
                                             }
                                         }
-                                        Err(e) => {
+                                        Err(SegmentReadError::Cancelled) => {
+                                            return Err("Cancelled by user".to_string());
+                                        }
+                                        Err(SegmentReadError::SlowDrip {
+                                            bytes,
+                                            elapsed_ms,
+                                            bps,
+                                        }) => {
                                             last_err = format!(
-                                                "Failed to read fragment body: {}",
-                                                format_reqwest_err(&e)
+                                                "Slow/stalled socket ({} bytes in {}ms, {:.1} KiB/s)",
+                                                bytes,
+                                                elapsed_ms,
+                                                bps as f64 / 1024.0
                                             );
+                                            pool.replace_slot(slot_idx);
+                                            if pool.note_slow_or_throttle_event() {
+                                                eprintln!(
+                                                    "[HLS] Multiple slow sockets detected; rotated HTTP pool & DNS"
+                                                );
+                                                clean_streak_w.store(0, Ordering::Relaxed);
+                                                let cur = adaptive_cap_w.load(Ordering::Relaxed);
+                                                adaptive_cap_w.store(
+                                                    step_down_adaptive_cap(cur, worker_count),
+                                                    Ordering::Relaxed,
+                                                );
+                                                pool.note_rate_limit(Duration::from_millis(800));
+                                            }
+                                            retry_delay =
+                                                Duration::from_millis(150 + fastrand::u64(50..200));
+                                        }
+                                        Err(SegmentReadError::Transport(err_msg)) => {
+                                            last_err =
+                                                format!("Failed to read fragment body: {}", err_msg);
+                                            pool.replace_slot(slot_idx);
                                         }
                                     }
                                 } else if status == reqwest::StatusCode::FORBIDDEN {
-                                    // Segment host rejected plain `reqwest` (e.g. Cloudflare TLS
-                                    // fingerprint check). Immediately try the bounded browser-like binary
-                                    // bridge and remember it for all remaining segments if it works.
+                                    // Replace the socket first so a single transient 403 does not
+                                    // permanently force the whole episode into slower subprocess
+                                    // fallback; only switch globally after repeated 403s.
                                     last_err = format!("HTTP {}", status);
-                                    if let Some(ref bctx) = browser_for_seg {
+                                    let streak = direct_403.fetch_add(1, Ordering::Relaxed) + 1;
+                                    pool.replace_slot(slot_idx);
+                                    if attempt == 1 && streak < DIRECT_403_FALLBACK_THRESHOLD {
+                                        retry_delay =
+                                            Duration::from_millis(200 + fastrand::u64(50..150));
+                                    } else if let Some(ref bctx) = browser_for_seg {
                                         match fetch_segment_via_browser(
                                             bctx,
                                             &browser_sem,
@@ -1040,7 +1473,9 @@ impl HlsDownloader {
                                         .await
                                         {
                                             Ok(bytes) => {
-                                                use_browser.store(true, Ordering::Relaxed);
+                                                if streak >= DIRECT_403_FALLBACK_THRESHOLD {
+                                                    use_browser.store(true, Ordering::Relaxed);
+                                                }
                                                 payload_opt = Some(bytes);
                                                 break;
                                             }
@@ -1057,14 +1492,26 @@ impl HlsDownloader {
                                     }
                                 } else {
                                     last_err = format!("HTTP {}", status);
-                                    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                                    if status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                                        || status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+                                    {
                                         let ra = res
                                             .headers()
                                             .get(reqwest::header::RETRY_AFTER)
                                             .and_then(|v| v.to_str().ok())
                                             .and_then(|s| s.parse::<u64>().ok())
                                             .unwrap_or(2);
-                                        retry_delay = Duration::from_secs(ra.clamp(1, 10));
+                                        let wait = Duration::from_secs(ra.clamp(1, 10));
+                                        retry_delay = wait;
+                                        pool.note_rate_limit(wait);
+                                        pool.replace_slot(slot_idx);
+                                        pool.note_slow_or_throttle_event();
+                                        clean_streak_w.store(0, Ordering::Relaxed);
+                                        let cur = adaptive_cap_w.load(Ordering::Relaxed);
+                                        adaptive_cap_w.store(
+                                            step_down_adaptive_cap(cur, worker_count),
+                                            Ordering::Relaxed,
+                                        );
                                     } else if (status == reqwest::StatusCode::NOT_FOUND
                                         || status == reqwest::StatusCode::GONE)
                                         && attempt >= 2
@@ -1075,6 +1522,10 @@ impl HlsDownloader {
                             }
                             Err(e) => {
                                 last_err = format!("Connection error: {}", format_reqwest_err(&e));
+                                pool.replace_slot(slot_idx);
+                                if e.is_timeout() || e.is_connect() {
+                                    pool.note_slow_or_throttle_event();
+                                }
                             }
                         }
 
@@ -1109,6 +1560,7 @@ impl HlsDownloader {
 
                     drop(_global_permit);
 
+                    pool.record_bytes(byte_len);
                     let total_bytes = total_acc.fetch_add(byte_len, Ordering::Relaxed) + byte_len;
                     let session_bytes =
                         session_acc.fetch_add(byte_len, Ordering::Relaxed) + byte_len;
@@ -1154,6 +1606,45 @@ impl HlsDownloader {
                             let delta = session_bytes.saturating_sub(anchor_bytes);
                             delta as f64 / elapsed
                         };
+
+                        let speed_u64 = speed_bps.max(0.0) as u64;
+                        if elapsed_ms >= 3000 && session_bytes >= 2 * 1024 * 1024 {
+                            pool.update_peak_bps(speed_u64);
+                        }
+                        if elapsed_ms >= 8000 && done < total_segments {
+                            let peak = pool.peak_bps();
+                            let triggered_collapse = {
+                                let mut since =
+                                    collapse_since_w.lock().unwrap_or_else(|e| e.into_inner());
+                                if is_throughput_collapse(speed_u64, peak) {
+                                    let first = *since.get_or_insert(now);
+                                    if now.duration_since(first) >= Duration::from_secs(6) {
+                                        *since = None;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    *since = None;
+                                    false
+                                }
+                            };
+                            if triggered_collapse && pool.refresh_all(true, POOL_REFRESH_COOLDOWN) {
+                                eprintln!(
+                                    "[HLS] Throughput collapse detected ({:.1} KiB/s vs peak {:.2} MiB/s); rotating HTTP pool & DNS",
+                                    speed_bps / 1024.0,
+                                    peak as f64 / 1_048_576.0
+                                );
+                                clean_streak_w.store(0, Ordering::Relaxed);
+                                let cur = adaptive_cap_w.load(Ordering::Relaxed);
+                                adaptive_cap_w.store(
+                                    step_down_adaptive_cap(cur, worker_count),
+                                    Ordering::Relaxed,
+                                );
+                                pool.note_rate_limit(Duration::from_millis(1200));
+                            }
+                        }
+
                         let pct = (done as f64 / total_segments as f64) * 100.0;
 
                         let avg_seg_bytes = if done > 0 {
@@ -1231,6 +1722,8 @@ impl HlsDownloader {
                 }
             }
         }
+
+        self.pool.on_episode_finish();
 
         while pause_signal.load(Ordering::Relaxed) && !stop_signal.load(Ordering::Relaxed) {
             tokio::select! {
@@ -2422,5 +2915,78 @@ seg2.ts
         assert!(!seg_dir.exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_slow_drip_and_throughput_collapse_thresholds() {
+        // Never abort before 6s ramp-up window
+        assert!(detect_slow_drip_bps(1024, Duration::from_secs(5), 10 * 1024 * 1024).is_none());
+
+        // On a genuinely slow line (peak 250 KiB/s), a 40 KiB/s segment must NOT falsely abort
+        assert!(detect_slow_drip_bps(400 * 1024, Duration::from_secs(10), 250 * 1024).is_none());
+        // Near-dead socket (< 8 KiB/s for 10s) aborts regardless of line speed
+        assert!(detect_slow_drip_bps(32 * 1024, Duration::from_secs(10), 250 * 1024).is_some());
+
+        // On a fast 10 MiB/s line, a throttled 50 KiB/s socket aborts after 8s
+        assert!(detect_slow_drip_bps(400 * 1024, Duration::from_secs(8), 10 * 1024 * 1024).is_some());
+        // Healthy 2 MiB/s socket on a 10 MiB/s line does NOT abort
+        assert!(
+            detect_slow_drip_bps(16 * 1024 * 1024, Duration::from_secs(8), 10 * 1024 * 1024)
+                .is_none()
+        );
+
+        // Throughput collapse: 10 MiB/s -> 200 KiB/s triggers; slow 400 KiB/s -> 200 KiB/s does not
+        assert!(is_throughput_collapse(200 * 1024, 10 * 1024 * 1024));
+        assert!(!is_throughput_collapse(3 * 1024 * 1024, 10 * 1024 * 1024));
+        assert!(!is_throughput_collapse(200 * 1024, 400 * 1024));
+    }
+
+    #[test]
+    fn test_adaptive_cap_bounds_never_zero() {
+        assert_eq!(step_down_adaptive_cap(1, 1), 1);
+        assert_eq!(step_down_adaptive_cap(2, 2), 2);
+        assert_eq!(step_down_adaptive_cap(16, 16), 12);
+        assert_eq!(step_down_adaptive_cap(5, 16), 4);
+        assert_eq!(step_down_adaptive_cap(4, 16), 4);
+
+        assert_eq!(step_up_adaptive_cap(4, 16), 5);
+        assert_eq!(step_up_adaptive_cap(16, 16), 16);
+        assert_eq!(step_up_adaptive_cap(1, 1), 1);
+    }
+
+    #[test]
+    fn test_pool_proactive_and_burst_rotation() {
+        let dl = HlsDownloader::new(None);
+        assert_eq!(dl.pool_generation(), 0);
+
+        // Under threshold: no proactive rotation yet
+        dl.pool.on_episode_finish();
+        dl.pool.on_episode_finish();
+        assert!(!dl.pool.on_episode_start());
+        assert_eq!(dl.pool_generation(), 0);
+
+        // Reaching POOL_REFRESH_EPISODES rotates pool and resets counters
+        dl.pool.on_episode_finish();
+        assert!(dl.pool.on_episode_start());
+        assert_eq!(dl.pool_generation(), 1);
+        assert_eq!(dl.pool.episodes_since_refresh.load(Ordering::Relaxed), 0);
+
+        // Explicit forced refresh always increments generation
+        dl.refresh_pool(true);
+        assert_eq!(dl.pool_generation(), 2);
+
+        // Byte-volume threshold also triggers proactive rotation once cooldown elapses
+        *dl.pool.last_full_refresh.lock().unwrap() = None;
+        dl.pool.record_bytes(POOL_REFRESH_BYTES);
+        assert!(dl.pool.on_episode_start());
+        assert_eq!(dl.pool_generation(), 3);
+        assert_eq!(dl.pool.bytes_since_refresh.load(Ordering::Relaxed), 0);
+
+        // Three slow/throttle events within 20s trigger a full pool rotation
+        *dl.pool.last_full_refresh.lock().unwrap() = None;
+        assert!(!dl.pool.note_slow_or_throttle_event());
+        assert!(!dl.pool.note_slow_or_throttle_event());
+        assert!(dl.pool.note_slow_or_throttle_event());
+        assert_eq!(dl.pool_generation(), 4);
     }
 }
