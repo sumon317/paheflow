@@ -696,9 +696,13 @@ export default function App() {
                     onStartDownload={handleStartDownload}
                     onQueueSelection={handleQueueSelection}
                     onStopDownload={async () => {
-                      const res = await apiPost<{ job: JobState }>('/api/stop', {});
-                      if (res.job) setJob(res.job);
-                      toast.info('Download stopped');
+                      try {
+                        const res = await apiPost<{ job: JobState }>('/api/stop', {});
+                        if (res.job) setJob(res.job);
+                        toast.info('Download stopped');
+                      } catch (err) {
+                        toast.error(err instanceof Error ? err.message : 'Failed to stop download');
+                      }
                     }}
                     onGoToBrowse={() => setActiveTab('browse')}
                   />
@@ -711,79 +715,131 @@ export default function App() {
                     libraryLoading={libraryLoading}
                     onRefreshLibrary={loadLibrary}
                     onPauseQueue={async () => {
-                      const res = await apiPost<{ job: JobState }>('/api/queue/pause', {});
-                      if (res.job) setJob(res.job);
+                      try {
+                        const res = await apiPost<{ job: JobState }>('/api/queue/pause', {});
+                        if (res.job) setJob(res.job);
+                      } catch (err) {
+                        toast.error(err instanceof Error ? err.message : 'Failed to pause queue');
+                      }
                     }}
                     onResumeQueue={async () => {
-                      const res = await apiPost<{ job: JobState }>('/api/queue/resume', {});
-                      if (res.job) setJob(res.job);
+                      try {
+                        const res = await apiPost<{ job: JobState }>('/api/queue/resume', {});
+                        if (res.job) setJob(res.job);
+                      } catch (err) {
+                        toast.error(err instanceof Error ? err.message : 'Failed to resume queue');
+                      }
                     }}
                     onClearQueue={async () => {
-                      const res = await apiPost<{ job: JobState }>('/api/queue/clear', {});
-                      if (res.job) setJob(res.job);
-                      toast.success('Queue cleared');
+                      try {
+                        const res = await apiPost<{ job: JobState }>('/api/queue/clear', {});
+                        if (res.job) setJob(res.job);
+                        toast.success('Queue cleared');
+                      } catch (err) {
+                        toast.error(err instanceof Error ? err.message : 'Failed to clear queue');
+                      }
                     }}
                     onRemoveQueue={async (queueId) => {
-                      const res = await apiPost<{ job: JobState; message?: string }>(
-                        '/api/queue/remove',
-                        { queueId },
-                      );
-                      applyQueueRes(res);
+                      try {
+                        const res = await apiPost<{ job: JobState; message?: string }>(
+                          '/api/queue/remove',
+                          { queueId },
+                        );
+                        applyQueueRes(res);
+                      } catch (err) {
+                        toast.error(err instanceof Error ? err.message : 'Failed to remove series');
+                      }
                     }}
                     onPauseGroup={async (queueId) => {
-                      const res = await apiPost<{ job: JobState }>('/api/queue/group/pause', {
-                        queueId,
-                      });
-                      if (res.job) setJob(res.job);
+                      try {
+                        const res = await apiPost<{ job: JobState }>('/api/queue/group/pause', {
+                          queueId,
+                        });
+                        if (res.job) setJob(res.job);
+                      } catch (err) {
+                        toast.error(err instanceof Error ? err.message : 'Failed to pause series');
+                      }
                     }}
                     onResumeGroup={async (queueId) => {
-                      const res = await apiPost<{ job: JobState }>('/api/queue/group/resume', {
-                        queueId,
-                      });
-                      if (res.job) setJob(res.job);
+                      try {
+                        const res = await apiPost<{ job: JobState }>('/api/queue/group/resume', {
+                          queueId,
+                        });
+                        if (res.job) setJob(res.job);
+                      } catch (err) {
+                        toast.error(err instanceof Error ? err.message : 'Failed to resume series');
+                      }
                     }}
                     onPauseEp={async (queueId, epId) => {
-                      const res = await apiPost<{ job: JobState }>('/api/queue/ep/pause', {
-                        queueId,
-                        epId,
-                      });
-                      if (res.job) setJob(res.job);
+                      try {
+                        const res = await apiPost<{ job: JobState }>('/api/queue/ep/pause', {
+                          queueId,
+                          epId,
+                        });
+                        if (res.job) setJob(res.job);
+                      } catch (err) {
+                        toast.error(err instanceof Error ? err.message : 'Failed to pause episode');
+                      }
                     }}
                     onResumeEp={async (queueId, epId) => {
-                      const res = await apiPost<{ job: JobState }>('/api/queue/ep/resume', {
-                        queueId,
-                        epId,
-                      });
-                      if (res.job) setJob(res.job);
+                      try {
+                        const res = await apiPost<{ job: JobState }>('/api/queue/ep/resume', {
+                          queueId,
+                          epId,
+                        });
+                        if (res.job) setJob(res.job);
+                      } catch (err) {
+                        toast.error(err instanceof Error ? err.message : 'Failed to resume episode');
+                      }
                     }}
                     onRemoveEp={async (queueId, epId) => {
-                      const res = await apiPost<{ job: JobState }>('/api/queue/ep/remove', {
-                        queueId,
-                        epId,
-                      });
-                      if (res.job) setJob(res.job);
+                      try {
+                        const res = await apiPost<{ job: JobState }>('/api/queue/ep/remove', {
+                          queueId,
+                          epId,
+                        });
+                        if (res.job) setJob(res.job);
+                      } catch (err) {
+                        toast.error(err instanceof Error ? err.message : 'Failed to remove episode');
+                      }
                     }}
                     onMoveUpEp={async (queueId, epId) => {
-                      const res = await apiPost<{ job: JobState }>('/api/queue/ep/move-up', {
-                        queueId,
-                        epId,
-                      });
-                      if (res.job) setJob(res.job);
+                      try {
+                        const res = await apiPost<{ job: JobState }>('/api/queue/ep/move-up', {
+                          queueId,
+                          epId,
+                        });
+                        if (res.job) setJob(res.job);
+                      } catch (err) {
+                        toast.error(err instanceof Error ? err.message : 'Failed to move episode up');
+                      }
                     }}
                     onStopJob={async () => {
-                      const res = await apiPost<{ job: JobState }>('/api/stop', {});
-                      if (res.job) setJob(res.job);
-                      toast.info('Active download stopped');
+                      try {
+                        const res = await apiPost<{ job: JobState }>('/api/stop', {});
+                        if (res.job) setJob(res.job);
+                        toast.info('Active download stopped');
+                      } catch (err) {
+                        toast.error(err instanceof Error ? err.message : 'Failed to stop download');
+                      }
                     }}
                     onDeleteLibraryFile={async (filePath) => {
-                      await apiPost('/api/library/delete', { path: filePath });
-                      toast.success('File deleted');
-                      await loadLibrary();
+                      try {
+                        await apiPost('/api/library/delete', { path: filePath });
+                        toast.success('File deleted');
+                        await loadLibrary();
+                      } catch (err) {
+                        toast.error(err instanceof Error ? err.message : 'Failed to delete file');
+                      }
                     }}
                     onDeleteLibraryFolder={async (folderPath) => {
-                      await apiPost('/api/library/delete-folder', { path: folderPath });
-                      toast.success('Folder deleted');
-                      await loadLibrary();
+                      try {
+                        await apiPost('/api/library/delete-folder', { path: folderPath });
+                        toast.success('Folder deleted');
+                        await loadLibrary();
+                      } catch (err) {
+                        toast.error(err instanceof Error ? err.message : 'Failed to delete folder');
+                      }
                     }}
                     onOpenLogs={() => setLogsOpen(true)}
                   />
