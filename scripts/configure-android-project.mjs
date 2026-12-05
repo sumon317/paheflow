@@ -245,6 +245,9 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import org.json.JSONObject
 import org.mozilla.geckoview.GeckoResult
 import org.mozilla.geckoview.GeckoRuntime
@@ -309,6 +312,17 @@ class GeckoSolverActivity : AppCompatActivity() {
         apiBase = intent.getStringExtra(EXTRA_API_BASE)?.trim().orEmpty().trimEnd('/')
         appToken = intent.getStringExtra(EXTRA_APP_TOKEN)?.trim().orEmpty()
 
+        val statusBarBg = Color.parseColor("#16122B")
+        window.decorView.setBackgroundColor(statusBarBg)
+        @Suppress("DEPRECATION")
+        window.statusBarColor = statusBarBg
+        @Suppress("DEPRECATION")
+        window.navigationBarColor = Color.parseColor("#0F0D1A")
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
+
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#0F0D1A"))
@@ -318,13 +332,23 @@ class GeckoSolverActivity : AppCompatActivity() {
             )
         }
 
+        val padH = dp(14)
+        val padV = dp(10)
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor("#16122B"))
-            val padH = dp(14)
-            val padV = dp(10)
+            setBackgroundColor(statusBarBg)
             setPadding(padH, padV + statusBarPaddingTop(), padH, padV)
+        }
+
+        ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+            header.setPadding(padH + bars.left, padV + bars.top, padH + bars.right, padV)
+            view.setPadding(0, 0, 0, maxOf(bars.bottom, ime.bottom))
+            WindowInsetsCompat.CONSUMED
         }
 
         val titleCol = LinearLayout(this).apply {
@@ -606,10 +630,16 @@ class GeckoSolverActivity : AppCompatActivity() {
 
 import android.app.Activity
 import android.content.Intent
+import android.graphics.Color
 import android.net.Uri
+import android.os.Bundle
+import android.view.View
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 
 class MainActivity : TauriActivity() {
 
@@ -631,10 +661,41 @@ class MainActivity : TauriActivity() {
         }
     }
 
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        applySystemBarInsets()
+    }
+
+    private fun applySystemBarInsets() {
+        val barColor = Color.parseColor("#090B10")
+        window.decorView.setBackgroundColor(barColor)
+        @Suppress("DEPRECATION")
+        window.statusBarColor = barColor
+        @Suppress("DEPRECATION")
+        window.navigationBarColor = barColor
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
+
+        val contentRoot = findViewById<View>(android.R.id.content) ?: return
+        contentRoot.setBackgroundColor(barColor)
+        ViewCompat.setOnApplyWindowInsetsListener(contentRoot) { view, insets ->
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+            view.setPadding(bars.left, bars.top, bars.right, maxOf(bars.bottom, ime.bottom))
+            WindowInsetsCompat.CONSUMED
+        }
+        ViewCompat.requestApplyInsets(contentRoot)
+    }
+
     override fun onWebViewCreate(webView: WebView) {
         super.onWebViewCreate(webView)
         appWebView = webView
         webView.addJavascriptInterface(AndroidBridgeInterface(this), "AndroidBridge")
+        applySystemBarInsets()
     }
 
     internal fun launchGeckoSolver(apiBaseArg: String?, appTokenArg: String?) {

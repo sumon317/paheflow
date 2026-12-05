@@ -1,5 +1,5 @@
 export type ThemeId = 'midnight' | 'daylight' | 'ink' | 'nord' | 'sepia' | 'rose';
-export type TabId = 'browse' | 'episodes' | 'downloads' | 'settings';
+export type TabId = 'browse' | 'episodes' | 'downloads' | 'stats' | 'settings';
 export type BrowseMode = 'local' | 'remote' | 'recent';
 export type AudioFilter = '' | 'sub' | 'dub';
 
@@ -212,4 +212,36 @@ export interface UpdateCheckResponse {
   html_url?: string;
   apk_url?: string | null;
   error?: string;
+}
+
+export interface DownloadStatRecord {
+  timestamp: number;
+  day: string;
+  month: string;
+  year: string;
+  animeTitle: string;
+  episode: string;
+  bytes: number;
+  durationMs: number;
+  avgSpeedBps: number;
+  peakSpeedBps: number;
+  lowSpeedBps: number;
+}
+
+export interface PeriodStats {
+  period: string;
+  label: string;
+  downloads: number;
+  totalBytes: number;
+  highestSpeedBps: number;
+  averageSpeedBps: number;
+  lowestSpeedBps: number;
+}
+
+export interface StatsResponse {
+  overall: PeriodStats;
+  daily: PeriodStats[];
+  monthly: PeriodStats[];
+  yearly: PeriodStats[];
+  recent: DownloadStatRecord[];
 }

@@ -170,6 +170,30 @@ describe('Shared API Contract — Live Behavioral Parity', () => {
     assert.ok(Array.isArray(logs.logs));
   });
 
+  test('GET /api/stats and POST /api/stats/clear match StatsResponse and PeriodStats schemas', async () => {
+    const res = await fetch(`${baseUrl}/api/stats`, { headers: authHeaders() });
+    assert.equal(res.status, 200);
+    const stats = await res.json();
+    assertHasKeys(stats, CONTRACT.schemas.StatsResponse, '/api/stats');
+    assertHasKeys(stats.overall, CONTRACT.schemas.PeriodStats, '/api/stats.overall');
+    assert.ok(Array.isArray(stats.daily), 'stats.daily must be an array');
+    assert.ok(Array.isArray(stats.monthly), 'stats.monthly must be an array');
+    assert.ok(Array.isArray(stats.yearly), 'stats.yearly must be an array');
+    assert.ok(Array.isArray(stats.recent), 'stats.recent must be an array');
+
+    const clearRes = await fetch(`${baseUrl}/api/stats/clear`, {
+      method: 'POST',
+      headers: authHeaders(),
+      body: '{}',
+    });
+    assert.equal(clearRes.status, 200);
+    const cleared = await clearRes.json();
+    assert.equal(cleared.ok, true);
+    assertHasKeys(cleared.stats, CONTRACT.schemas.StatsResponse, '/api/stats/clear.stats');
+    assertHasKeys(cleared.stats.overall, CONTRACT.schemas.PeriodStats, '/api/stats/clear.stats.overall');
+    assert.equal(cleared.stats.overall.downloads, 0);
+  });
+
   test('POST /api/config + POST /api/sync-credentials + POST /api/auto-detect-cookie roundtrip', async () => {
     const saveRes = await fetch(`${baseUrl}/api/config`, {
       method: 'POST',

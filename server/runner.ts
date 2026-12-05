@@ -15,6 +15,7 @@ import {
 import { clampFragments, dataDir, readConfig, resolveDownloadDir } from './config.ts';
 import { extractM3u8FromKwik } from './kwik.ts';
 import { humanSize } from './library.ts';
+import { recordDownloadStat } from './stats.ts';
 
 const MAX_LOGS = 2000;
 
@@ -803,6 +804,10 @@ export class Runner extends EventEmitter {
           let completedSegs = 0;
           let totalBytes = 0;
           const startedMs = Date.now();
+          let firstTransferAt = 0;
+          let lastTransferAt = 0;
+          let peakBps = 0;
+          let lowBps = 0;
           const speedWindow: Array<{ at: number; bytes: number }> = [{ at: startedMs, bytes: 0 }];
           let rateLimitUntilMs = 0;
           let cursor = 0;
@@ -880,6 +885,8 @@ export class Runner extends EventEmitter {
               completedSegs++;
               totalBytes += data.length;
               const now = Date.now();
+              if (firstTransferAt === 0) firstTransferAt = startedMs;
+              lastTransferAt = now;
               speedWindow.push({ at: now, bytes: totalBytes });
               while (speedWindow.length > 2 && now - speedWindow[1].at >= 4000) {
                 speedWindow.shift();
@@ -887,6 +894,12 @@ export class Runner extends EventEmitter {
               const anchor = speedWindow[0];
               const elapsedSec = Math.max(0.1, (now - anchor.at) / 1000);
               const bps = Math.max(0, totalBytes - anchor.bytes) / elapsedSec;
+              if (bps > 0) {
+                if (bps > peakBps) peakBps = bps;
+                if ((now - anchor.at >= 250 || completedSegs >= 2) && (lowBps === 0 || bps < lowBps)) {
+                  lowBps = bps;
+                }
+              }
               const pct = Math.round((completedSegs / segUrls.length) * 1000) / 10;
               const speedText = `${humanSize(bps)}/s`;
               const sizeText = humanSize(totalBytes);
@@ -937,6 +950,33 @@ export class Runner extends EventEmitter {
             ws.on('error', reject);
           });
           fs.renameSync(tmpFile, outFile);
+
+          const finalBytes = (() => {
+            try {
+              const st = fs.statSync(outFile);
+              return st.size > 0 ? st.size : totalBytes;
+            } catch {
+              return totalBytes;
+            }
+          })();
+          const transferMs = Math.max(
+            100,
+            lastTransferAt > firstTransferAt && firstTransferAt > 0
+              ? lastTransferAt - firstTransferAt
+              : Date.now() - startedMs,
+          );
+          try {
+            recordDownloadStat(
+              entry.title,
+              epItem.epId,
+              finalBytes,
+              transferMs,
+              peakBps,
+              lowBps > 0 ? lowBps : null,
+            );
+          } catch {
+            // Never fail a completed download if stats persistence fails
+          }
 
           epItem.status = 'done';
           epItem.percent = 100;

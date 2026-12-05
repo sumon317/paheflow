@@ -104,6 +104,8 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             "/api/library/delete-folder",
             post(post_library_delete_folder),
         )
+        .route("/api/stats", get(get_stats_handler))
+        .route("/api/stats/clear", post(post_stats_clear))
         .route("/api/open", post(post_open))
         .route("/api/check-update", get(get_check_update))
         .route("/api/apply-update", post(post_apply_update))
@@ -2119,6 +2121,46 @@ async fn get_library(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(serde_json::json!({ "items": folders })))
+}
+
+async fn get_stats_handler(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<crate::stats::StatsResponse>, StatusCode> {
+    if !check_token(&headers, &state) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let stats = tokio::task::spawn_blocking(crate::stats::get_stats)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(stats))
+}
+
+async fn post_stats_clear(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    if !check_token(&headers, &state) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Invalid token" })),
+        ));
+    }
+    let stats = tokio::task::spawn_blocking(crate::stats::clear_stats)
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "Failed to clear stats" })),
+            )
+        })?
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e })),
+            )
+        })?;
+    Ok(Json(serde_json::json!({ "ok": true, "stats": stats })))
 }
 
 async fn post_library_delete(

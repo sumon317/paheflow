@@ -14,6 +14,7 @@ pub struct ProgressUpdate {
     pub percent: f64,
     pub size_str: String,
     pub speed_str: String,
+    pub speed_bps: f64,
     pub eta_str: String,
     pub file_name: String,
 }
@@ -1137,6 +1138,7 @@ impl HlsDownloader {
                 percent: pct,
                 size_str,
                 speed_str: "Resuming...".to_string(),
+                speed_bps: 0.0,
                 eta_str: "--:--".to_string(),
                 file_name: file_name.clone(),
             });
@@ -1680,6 +1682,7 @@ impl HlsDownloader {
                             percent: pct,
                             size_str,
                             speed_str,
+                            speed_bps,
                             eta_str,
                             file_name: fname.clone(),
                         });
@@ -1745,6 +1748,7 @@ impl HlsDownloader {
                 percent: 100.0,
                 size_str: final_size_str.clone(),
                 speed_str: phase.to_string(),
+                speed_bps: 0.0,
                 eta_str: "--:--".to_string(),
                 file_name: file_name.clone(),
             });
@@ -1920,6 +1924,7 @@ impl HlsDownloader {
                             percent: 100.0,
                             size_str: size_blk.clone(),
                             speed_str: format!("Saving... {:.0}%", pct),
+                            speed_bps: 0.0,
                             eta_str: "--:--".to_string(),
                             file_name: fname_blk.clone(),
                         });

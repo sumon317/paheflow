@@ -39,7 +39,17 @@
       "logSeq",
       "queue",
       "queueHold"
-    ]
+    ],
+    "PeriodStats": [
+      "period",
+      "label",
+      "downloads",
+      "totalBytes",
+      "highestSpeedBps",
+      "averageSpeedBps",
+      "lowestSpeedBps"
+    ],
+    "StatsResponse": ["overall", "daily", "monthly", "yearly", "recent"]
   },
   "routes": [
     { "method": "GET", "path": "/api/state", "auth": "header" },
@@ -83,6 +93,8 @@
     { "method": "GET", "path": "/api/check-update", "auth": "header" },
     { "method": "POST", "path": "/api/pick-folder", "auth": "header" },
     { "method": "POST", "path": "/api/auto-detect-cookie", "auth": "header" },
-    { "method": "POST", "path": "/api/open-cf-page", "auth": "header" }
+    { "method": "POST", "path": "/api/open-cf-page", "auth": "header" },
+    { "method": "GET", "path": "/api/stats", "auth": "header" },
+    { "method": "POST", "path": "/api/stats/clear", "auth": "header" }
   ]
 }
