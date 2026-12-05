@@ -1,16 +1,18 @@
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const DNS_CACHE_TTL: Duration = Duration::from_secs(300);
+const DNS_CACHE_TTL: Duration = Duration::from_secs(180);
 type DnsCache = Arc<Mutex<HashMap<String, (Vec<IpAddr>, Instant)>>>;
 
 #[derive(Clone)]
 pub struct SmartDnsResolver {
     doh_client: reqwest::Client,
     cache: DnsCache,
+    rotation: Arc<AtomicUsize>,
 }
 
 impl Default for SmartDnsResolver {
@@ -29,14 +31,36 @@ impl SmartDnsResolver {
         Self {
             doh_client,
             cache: Arc::new(Mutex::new(HashMap::new())),
+            rotation: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// Clears all cached DNS entries so subsequent connections re-resolve fresh
+    /// CDN edge IPs (e.g. after detecting per-edge throttling or rotating pools).
+    pub fn clear_cache(&self) {
+        if let Ok(mut guard) = self.cache.lock() {
+            guard.clear();
+        }
+    }
+
+    fn order_addrs(&self, ips: &[IpAddr]) -> Vec<SocketAddr> {
+        let mut rotated = ips.to_vec();
+        let ipv4_count = rotated.iter().take_while(|ip| ip.is_ipv4()).count();
+        if ipv4_count > 1 {
+            let shift = self.rotation.fetch_add(1, Ordering::Relaxed) % ipv4_count;
+            rotated[..ipv4_count].rotate_left(shift);
+        } else if ipv4_count == 0 && rotated.len() > 1 {
+            let shift = self.rotation.fetch_add(1, Ordering::Relaxed) % rotated.len();
+            rotated.rotate_left(shift);
+        }
+        rotated.into_iter().map(|ip| SocketAddr::new(ip, 0)).collect()
     }
 
     fn get_cached(&self, lower: &str) -> Option<Vec<SocketAddr>> {
         let mut guard = self.cache.lock().ok()?;
         if let Some((ips, at)) = guard.get(lower) {
             if at.elapsed() < DNS_CACHE_TTL {
-                return Some(ips.iter().map(|ip| SocketAddr::new(*ip, 0)).collect());
+                return Some(self.order_addrs(ips));
             }
         }
         guard.remove(lower);
@@ -164,8 +188,7 @@ impl Resolve for SmartDnsResolver {
                     if !is_localhost {
                         resolver.put_cached(lower, ips.clone());
                     }
-                    let addrs: Vec<SocketAddr> =
-                        ips.into_iter().map(|ip| SocketAddr::new(ip, 0)).collect();
+                    let addrs = resolver.order_addrs(&ips);
                     let iter: Addrs = Box::new(addrs.into_iter());
                     return Ok(iter);
                 }
@@ -176,10 +199,7 @@ impl Resolve for SmartDnsResolver {
             let cf_ips = query_doh_ips(&resolver.doh_client, &cf_url, true, is_localhost).await;
             if !cf_ips.is_empty() {
                 resolver.put_cached(lower, cf_ips.clone());
-                let addrs: Vec<SocketAddr> = cf_ips
-                    .into_iter()
-                    .map(|ip| SocketAddr::new(ip, 0))
-                    .collect();
+                let addrs = resolver.order_addrs(&cf_ips);
                 let iter: Addrs = Box::new(addrs.into_iter());
                 return Ok(iter);
             }
@@ -189,10 +209,7 @@ impl Resolve for SmartDnsResolver {
             let gg_ips = query_doh_ips(&resolver.doh_client, &gg_url, false, is_localhost).await;
             if !gg_ips.is_empty() {
                 resolver.put_cached(lower, gg_ips.clone());
-                let addrs: Vec<SocketAddr> = gg_ips
-                    .into_iter()
-                    .map(|ip| SocketAddr::new(ip, 0))
-                    .collect();
+                let addrs = resolver.order_addrs(&gg_ips);
                 let iter: Addrs = Box::new(addrs.into_iter());
                 return Ok(iter);
             }
@@ -231,6 +248,28 @@ mod tests {
             vec!["104.21.37.233".parse::<IpAddr>().unwrap()]
         );
         assert_eq!(filter_ips(raw, true).len(), 4);
+    }
+
+    #[test]
+    fn order_addrs_rotates_ipv4_ahead_of_ipv6_and_clear_cache_empties_entries() {
+        let resolver = SmartDnsResolver::new();
+        let ips: Vec<IpAddr> = vec![
+            "172.67.145.23".parse().unwrap(),
+            "104.21.79.107".parse().unwrap(),
+            "2606:4700:3030::6815:4f6b".parse().unwrap(),
+        ];
+        resolver.put_cached("vault.owocdn.top".to_string(), ips);
+
+        let first = resolver.get_cached("vault.owocdn.top").unwrap();
+        let second = resolver.get_cached("vault.owocdn.top").unwrap();
+        assert_eq!(first[0].ip().to_string(), "172.67.145.23");
+        assert_eq!(second[0].ip().to_string(), "104.21.79.107");
+        // IPv6 must always remain after IPv4 even after rotation
+        assert!(first[2].ip().is_ipv6());
+        assert!(second[2].ip().is_ipv6());
+
+        resolver.clear_cache();
+        assert!(resolver.get_cached("vault.owocdn.top").is_none());
     }
 
     #[test]
