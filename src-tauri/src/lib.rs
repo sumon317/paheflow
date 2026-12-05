@@ -10,6 +10,7 @@ pub mod autocookie;
 pub mod client;
 pub mod config;
 pub mod dns;
+pub mod firefox_solver;
 pub mod hls;
 pub mod kwik;
 pub mod library;
@@ -28,9 +29,6 @@ use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use url::Url;
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-const TARGET_CF_URL: &str = "https://animepahe.pw/";
-
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 const DESKTOP_BRIDGE_SCRIPT: &str = r#"
 (function () {
   if (window.DesktopBridge) return;
@@ -45,9 +43,9 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
   }
   window.DesktopBridge = {
     platform: 'win32',
-    engine: 'tauri',
+    engine: 'firefox-gecko',
     openVerificationWindow: function () {
-      return invokeCmd('open_verification_window', { solverUa: navigator.userAgent || null });
+      return invokeCmd('open_verification_window', {});
     },
     pickFolder: function (currentPath) {
       return invokeCmd('pick_folder', { currentPath: currentPath || null });
@@ -65,12 +63,14 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
 #[allow(dead_code)]
 struct DesktopState {
     backend: Arc<AppState>,
-    solver_profile_dir: PathBuf,
 }
 
 #[derive(Serialize)]
 struct OpenSolverResult {
     opened: bool,
+    browser: Option<String>,
+    engine: &'static str,
+    error: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -85,12 +85,14 @@ struct OpenPathResult {
     error: Option<String>,
 }
 
-fn configure_runtime_paths(app: &AppHandle) -> PathBuf {
+fn configure_runtime_paths(app: &AppHandle) {
     if std::env::var_os("ANIMEPAHE_GUI_RESOURCES").is_none() {
         if let Ok(res_dir) = app.path().resource_dir() {
             let bundled = res_dir.join("app-bundle");
             if bundled.join("dist").join("client").join("index.html").is_file()
                 || bundled.join("bin").join("curl-impersonate.exe").is_file()
+                || bundled.join("bin").join("ffmpeg.exe").is_file()
+                || bundled.join("bin").join("mpv.exe").is_file()
             {
                 std::env::set_var("ANIMEPAHE_GUI_RESOURCES", &bundled);
             }
@@ -106,119 +108,43 @@ fn configure_runtime_paths(app: &AppHandle) -> PathBuf {
     if std::env::var_os("ANIMEPAHE_GUI_DATA_DIR").is_none() {
         std::env::set_var("ANIMEPAHE_GUI_DATA_DIR", &data_dir);
     }
-
-    let solver_profile = app_data.join("cf-solver-profile");
-    let _ = std::fs::create_dir_all(&solver_profile);
-    solver_profile
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn extract_cf_clearance_from_window(
-    win: &tauri::WebviewWindow,
-    target_url: &Url,
-) -> Option<String> {
-    if let Ok(cookies) = win.cookies_for_url(target_url.clone()) {
-        if let Some(cf) = cookies
-            .into_iter()
-            .find(|c| c.name() == "cf_clearance" && c.value().trim().len() >= 10)
-        {
-            return Some(cf.value().trim().to_string());
-        }
-    }
-    if let Ok(all_cookies) = win.cookies() {
-        if let Some(cf) = all_cookies.into_iter().find(|c| {
-            c.name() == "cf_clearance"
-                && c.value().trim().len() >= 10
-                && c.domain()
-                    .map(|d| d.to_ascii_lowercase().contains("animepahe"))
-                    .unwrap_or(true)
-        }) {
-            return Some(cf.value().trim().to_string());
-        }
-    }
-    None
-}
-
-// IMPORTANT: Must be `async fn` — creating a WebviewWindow from a synchronous
-// command on Windows deadlocks WebView2's COM STA message loop.
 #[tauri::command]
 async fn open_verification_window(
     app: AppHandle,
     state: State<'_, DesktopState>,
-    solver_ua: Option<String>,
 ) -> Result<OpenSolverResult, String> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        use crate::config::{read_config, write_config};
-
-        if let Some(existing) = app.get_webview_window("cf-solver") {
-            let _ = existing.set_focus();
-            return Ok(OpenSolverResult { opened: true });
-        }
-
-        let prev_cf = read_config().cf.trim().to_string();
-        let target_url = Url::parse(TARGET_CF_URL).map_err(|e| e.to_string())?;
-        let solver_window =
-            WebviewWindowBuilder::new(&app, "cf-solver", WebviewUrl::External(target_url.clone()))
-                .title("Cloudflare Verification — PaheFlow")
-                .inner_size(640.0, 740.0)
-                .min_inner_size(420.0, 520.0)
-                .data_directory(state.solver_profile_dir.clone())
-                .center()
-                .build()
-                .map_err(|e| e.to_string())?;
-
-        // Snapshot any stale cf_clearance already sitting in the persistent
-        // profile so we wait for a fresh clearance instead of immediately
-        // slamming the window shut with an expired cookie.
-        let initial_solver_cf =
-            extract_cf_clearance_from_window(&solver_window, &target_url).unwrap_or_default();
-
         let app_handle = app.clone();
-        let backend = Arc::clone(&state.backend);
-
-        tauri::async_runtime::spawn(async move {
-            // Brief initial grace period for WebView2 to finish navigating.
-            tokio::time::sleep(Duration::from_millis(1200)).await;
-            for _ in 0..300 {
-                let Some(win) = app_handle.get_webview_window("cf-solver") else {
-                    break;
-                };
-                if let Some(cf_val) = extract_cf_clearance_from_window(&win, &target_url) {
-                    let is_new = cf_val != initial_solver_cf
-                        && (prev_cf.is_empty() || cf_val != prev_cf);
-                    if is_new {
-                        let mut cfg = read_config();
-                        cfg.cf = cf_val;
-                        if let Some(ref ua) = solver_ua {
-                            let trimmed = ua.trim();
-                            if !trimmed.is_empty() {
-                                cfg.ua = trimmed.to_string();
-                            }
-                        }
-                        if write_config(cfg).is_ok() {
-                            backend.mark_credential_sync();
-                            if let Some(main_win) = app_handle.get_webview_window("main") {
-                                let _ = main_win.eval(
-                                    "window.dispatchEvent(new Event('animepahe-cookie-synced'));",
-                                );
-                            }
-                            let _ = win.close();
-                            break;
-                        }
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(1200)).await;
+        let on_synced: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(main_win) = app_handle.get_webview_window("main") {
+                let _ = main_win.eval("window.dispatchEvent(new Event('animepahe-cookie-synced'));");
             }
         });
 
-        Ok(OpenSolverResult { opened: true })
+        let res = crate::firefox_solver::launch_firefox_verification(
+            Arc::clone(&state.backend),
+            Some(on_synced),
+        );
+        Ok(OpenSolverResult {
+            opened: res.launched,
+            browser: res.browser,
+            engine: res.engine,
+            error: res.error,
+        })
     }
 
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
-        let _ = (app, state, solver_ua);
-        Ok(OpenSolverResult { opened: false })
+        let _ = (app, state);
+        Ok(OpenSolverResult {
+            opened: false,
+            browser: None,
+            engine: "geckoview",
+            error: Some("Use built-in GeckoView verification on Android.".to_string()),
+        })
     }
 }
 
@@ -320,7 +246,7 @@ pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
             let handle = app.handle().clone();
-            let solver_profile_dir = configure_runtime_paths(&handle);
+            configure_runtime_paths(&handle);
 
             let runner = Arc::new(Runner::new());
             let client = HttpClient::new();
@@ -374,7 +300,6 @@ pub fn run() {
 
             app.manage(DesktopState {
                 backend: backend_state,
-                solver_profile_dir,
             });
 
             let local_url = Url::parse(&format!("http://127.0.0.1:{port}/"))?;

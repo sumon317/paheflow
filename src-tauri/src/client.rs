@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 #[cfg(target_os = "android")]
 use std::sync::atomic::AtomicBool;
+#[cfg(not(target_os = "android"))]
+use std::sync::atomic::AtomicU8;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -168,12 +170,12 @@ fn extract_chrome_major(ua: &str) -> Option<&str> {
 }
 
 #[cfg(not(target_os = "android"))]
-fn impersonate_profile_for_ua(ua: &str) -> &'static str {
+pub(crate) fn impersonate_profile_for_ua(ua: &str) -> &'static str {
     let lower = ua.to_ascii_lowercase();
     if (lower.contains("chrome/") || lower.contains("edg/")) && !lower.contains("firefox/") {
         "chrome145"
     } else {
-        "firefox147"
+        "firefox155"
     }
 }
 
@@ -182,6 +184,8 @@ pub struct HttpClient {
     last_request: Arc<AtomicU64>,
     lock: Arc<Mutex<()>>,
     http: reqwest::Client,
+    #[cfg(not(target_os = "android"))]
+    preferred_ip_family: Arc<AtomicU8>,
 }
 
 impl Default for HttpClient {
@@ -204,22 +208,29 @@ impl HttpClient {
             last_request: Arc::new(AtomicU64::new(0)),
             lock: Arc::new(Mutex::new(())),
             http,
+            #[cfg(not(target_os = "android"))]
+            preferred_ip_family: Arc::new(AtomicU8::new(0)),
         }
     }
 
-    /// Locate a Cloudflare-capable HTTP client. Native curl-impersonate is
-    /// preferred; the bundled `animepahe-curl` helper (curl_cffi) is a
+    pub fn preferred_ip_family(&self) -> u8 {
+        #[cfg(not(target_os = "android"))]
+        {
+            self.preferred_ip_family.load(Ordering::Relaxed)
+        }
+        #[cfg(target_os = "android")]
+        {
+            0
+        }
+    }
+
+    /// Locate a Cloudflare-capable HTTP client. Bundled `curl-impersonate` is
+    /// preferred ahead of system `PATH`; `animepahe-curl` (curl_cffi) is a
     /// supported fallback for installations created by `requirements.sh` or `requirements.ps1`.
     pub fn find_cf_client() -> Option<PathBuf> {
         let project = resource_dir();
 
         let mut candidates = Vec::new();
-        for name in ["curl-impersonate", "animepahe-curl"] {
-            if let Ok(path) = which::which(name) {
-                candidates.push(path);
-            }
-        }
-
         let bin_names: &[&str] = if cfg!(target_os = "windows") {
             &[
                 "curl-impersonate.exe",
@@ -230,22 +241,24 @@ impl HttpClient {
             &["curl-impersonate", "animepahe-curl"]
         };
 
+        // Prefer app-bundled binaries so a stale binary on PATH cannot shadow them.
         if let Ok(exe) = std::env::current_exe() {
             if let Some(exe_dir) = exe.parent() {
                 for bin in bin_names {
-                    candidates.push(exe_dir.join(bin));
-                    candidates.push(exe_dir.join("bin").join(bin));
                     candidates.push(exe_dir.join("app-bundle").join("bin").join(bin));
+                    candidates.push(exe_dir.join("bin").join(bin));
+                    candidates.push(exe_dir.join(bin));
                 }
             }
         }
 
         for dir in [
+            project.join("bin"),
+            project.join("app-bundle").join("bin"),
             project.join(".uv").join("win").join("bin"),
             project.join(".uv").join("win").join("Scripts"),
             project.join(".uv").join("bin"),
             project.join(".uv").join("Scripts"),
-            project.join("bin"),
         ] {
             for bin in bin_names {
                 candidates.push(dir.join(bin));
@@ -272,6 +285,12 @@ impl HttpClient {
             let local_bin = PathBuf::from(home).join(".local").join("bin");
             for bin in bin_names {
                 candidates.push(local_bin.join(bin));
+            }
+        }
+
+        for name in ["curl-impersonate", "animepahe-curl"] {
+            if let Ok(path) = which::which(name) {
+                candidates.push(path);
             }
         }
 
@@ -408,149 +427,210 @@ impl HttpClient {
         {
             let bin = Self::find_impersonate_binary();
             let bin_str = bin.to_string_lossy().to_string();
-            let is_animepahe_curl = bin_str.to_ascii_lowercase().contains("animepahe-curl");
+            let bin_lower = bin_str.to_ascii_lowercase();
+            let is_animepahe_curl = bin_lower.contains("animepahe-curl");
+            let is_impersonate = bin_lower.contains("impersonate");
             let is_animepahe = is_animepahe_url(url);
+            let has_cf = !cfg.cf.trim().is_empty();
+
+            // Cloudflare binds cf_clearance to the exact client IP address.
+            // On dual-stack Windows networks, Firefox and curl may pick opposite
+            // IP families (IPv6 vs IPv4). If the default attempt hits a 403
+            // challenge, automatically probe the alternate IP family and cache it.
+            let ip_modes: Vec<u8> = if is_animepahe && has_cf && !is_animepahe_curl {
+                match self.preferred_ip_family.load(Ordering::Relaxed) {
+                    4 => vec![4, 6],
+                    6 => vec![6, 4],
+                    _ => vec![0, 4, 6],
+                }
+            } else {
+                vec![0]
+            };
 
             let mut last_error = String::from("Request to animepahe failed.");
 
-            for attempt in 1..=5 {
-                self.throttle().await;
+            'attempt_loop: for attempt in 1..=5 {
+                for (mode_idx, &ip_mode) in ip_modes.iter().enumerate() {
+                    self.throttle().await;
 
-                let mut cmd = Command::new(&bin);
-                #[cfg(target_os = "windows")]
-                {
-                    cmd.creation_flags(0x08000000);
-                }
-                cmd.kill_on_drop(true)
-                    .arg("-sS")
-                    .arg("-L")
-                    .arg("--compressed")
-                    .arg("--max-time")
-                    .arg(TIMEOUT_SECS.to_string())
-                    .arg("--connect-timeout")
-                    .arg("10");
-
-                if !is_animepahe_curl {
-                    cmd.arg("-w").arg(format!("{}%{{http_code}}", STATUS_MARKER));
-                }
-
-                if bin_str.contains("impersonate") {
-                    cmd.arg("--impersonate")
-                        .arg(impersonate_profile_for_ua(&cfg.ua));
-                }
-
-                // Only attach AnimePahe's cf_clearance to animepahe domains.
-                // Do NOT send it to kwik.cx or CDNs, which triggers a Cloudflare block!
-                if is_animepahe {
-                    let cookie_hdr = format_cf_cookie(&cfg.cf);
-                    if !cookie_hdr.is_empty() {
-                        cmd.arg("-b").arg(cookie_hdr);
+                    let mut cmd = Command::new(&bin);
+                    #[cfg(target_os = "windows")]
+                    {
+                        cmd.creation_flags(0x08000000);
                     }
-                }
+                    cmd.kill_on_drop(true)
+                        .arg("-sS")
+                        .arg("-L")
+                        .arg("--compressed")
+                        .arg("--max-time")
+                        .arg(TIMEOUT_SECS.to_string())
+                        .arg("--connect-timeout")
+                        .arg("10");
 
-                if !cfg.ua.trim().is_empty() {
-                    cmd.arg("-A").arg(cfg.ua.trim());
-                }
+                    if ip_mode == 4 {
+                        cmd.arg("-4");
+                    } else if ip_mode == 6 {
+                        cmd.arg("-6");
+                    }
 
-                if let Some(ref_url) = referer {
-                    cmd.arg("-H").arg(format!("Referer: {}", ref_url));
-                    if is_m3u8_url(url) {
-                        if let Some(origin) = crate::kwik::origin_of(ref_url) {
-                            cmd.arg("-H").arg(format!("Origin: {}", origin));
+                    if !is_animepahe_curl {
+                        cmd.arg("-w").arg(format!("{}%{{http_code}}", STATUS_MARKER));
+                    }
+
+                    if is_impersonate {
+                        cmd.arg("--impersonate")
+                            .arg(impersonate_profile_for_ua(&cfg.ua));
+                    }
+
+                    // Only attach AnimePahe's cf_clearance to animepahe domains.
+                    // Do NOT send it to kwik.cx or CDNs, which triggers a Cloudflare block!
+                    if is_animepahe {
+                        let cookie_hdr = format_cf_cookie(&cfg.cf);
+                        if !cookie_hdr.is_empty() {
+                            cmd.arg("-b").arg(cookie_hdr);
+                        }
+                        if url.contains("/api") {
+                            cmd.arg("-H")
+                                .arg("Accept: application/json, text/javascript, */*; q=0.01")
+                                .arg("-H")
+                                .arg("X-Requested-With: XMLHttpRequest");
                         }
                     }
-                }
 
-                cmd.arg(url);
+                    if !cfg.ua.trim().is_empty() {
+                        cmd.arg("-A").arg(cfg.ua.trim());
+                    }
 
-                let output_res = cmd.output().await;
-                match output_res {
-                    Ok(output) => {
-                        let raw_stdout = String::from_utf8_lossy(&output.stdout).to_string();
-                        let (body_slice, http_code) = if is_animepahe_curl {
-                            (raw_stdout.as_str(), None)
-                        } else {
-                            split_curl_status_marker(&raw_stdout)
-                        };
-                        let stdout_str = body_slice.to_string();
-                        let stderr_str = String::from_utf8_lossy(&output.stderr).to_string();
-                        let combined = format!("{}\n{}", stdout_str, stderr_str);
-                        let lower_combined = combined.to_lowercase();
-
-                        let is_rate_limit = http_code == Some(429) || is_rate_limit_text(&lower_combined);
-
-                        if is_rate_limit {
-                            let backoff_ms = (1200 * (1 << attempt)).min(16000) + (attempt * 150);
-                            eprintln!(
-                                "[HttpClient] Rate limit reached on animepahe (curl 429/1015). Backing off for {}ms (attempt {}/5)...",
-                                backoff_ms, attempt
-                            );
-                            self.enforce_backoff(backoff_ms);
-                            last_error = format!(
-                                "animepahe.pw rate-limited requests (HTTP 429 Too Many Requests). Backing off {}s...",
-                                backoff_ms / 1000
-                            );
-                            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                            continue;
+                    let effective_ref = referer.or(if is_animepahe {
+                        Some("https://animepahe.pw/")
+                    } else {
+                        None
+                    });
+                    if let Some(ref_url) = effective_ref {
+                        cmd.arg("-H").arg(format!("Referer: {}", ref_url));
+                        if is_m3u8_url(url) {
+                            if let Some(origin) = crate::kwik::origin_of(ref_url) {
+                                cmd.arg("-H").arg(format!("Origin: {}", origin));
+                            }
                         }
+                    }
 
-                        let http_ok = http_code
-                            .map(|c| (200..400).contains(&c))
-                            .unwrap_or_else(|| output.status.success());
+                    cmd.arg(url);
 
-                        if is_cloudflare_challenge_body(Some(http_ok), &lower_combined) {
-                            return Err(String::from(
-                                "Cloudflare is challenging this request (HTTP 403 challenge). Tap 'Solve Cloudflare' or update cf_clearance in Settings.",
-                            ));
-                        }
-                        if lower_combined.contains("sorry, you have been blocked")
-                            || lower_combined.contains("cf-error-details")
-                        {
-                            return Err(String::from(
-                                "Cloudflare refused this request (IP or cookie blocked). Tap 'Solve Cloudflare' or copy a fresh cf_clearance into Settings.",
-                            ));
-                        }
-                        if http_code == Some(403) {
-                            return Err(String::from(
-                                "Cloudflare is challenging this request (HTTP 403 challenge). Tap 'Solve Cloudflare' or update cf_clearance in Settings.",
-                            ));
-                        }
-                        if http_code == Some(404) || http_code == Some(410) {
-                            return Err(format!(
-                                "HTTP request failed with status code {}",
-                                http_code.unwrap()
-                            ));
-                        }
-                        if matches!(http_code, Some(c) if c >= 500)
-                            || is_transient_server_error_html(&lower_combined)
-                        {
-                            let code_label = http_code
-                                .map(|c| c.to_string())
-                                .unwrap_or_else(|| "5xx".to_string());
-                            last_error = format!("HTTP server error ({})", code_label);
-                            tokio::time::sleep(Duration::from_millis(800 * attempt)).await;
-                            continue;
-                        }
-
-                        if output.status.success() && http_ok {
-                            return Ok(stdout_str);
-                        } else {
-                            let stderr_str = String::from_utf8_lossy(&output.stderr).to_string();
-                            last_error = if !stderr_str.trim().is_empty() {
-                                stderr_str
-                            } else if let Some(code) = http_code {
-                                format!("HTTP request failed with status code {}", code)
+                    let output_res = cmd.output().await;
+                    match output_res {
+                        Ok(output) => {
+                            let raw_stdout = String::from_utf8_lossy(&output.stdout).to_string();
+                            let (body_slice, http_code) = if is_animepahe_curl {
+                                (raw_stdout.as_str(), None)
                             } else {
-                                format!(
-                                    "HTTP request failed with status code {:?}",
-                                    output.status.code()
-                                )
+                                split_curl_status_marker(&raw_stdout)
                             };
+                            let stdout_str = body_slice.to_string();
+                            let stderr_str = String::from_utf8_lossy(&output.stderr).to_string();
+                            let combined = format!("{}\n{}", stdout_str, stderr_str);
+                            let lower_combined = combined.to_lowercase();
+
+                            let is_rate_limit =
+                                http_code == Some(429) || is_rate_limit_text(&lower_combined);
+
+                            if is_rate_limit {
+                                let backoff_ms =
+                                    (1200 * (1 << attempt)).min(16000) + (attempt * 150);
+                                eprintln!(
+                                    "[HttpClient] Rate limit reached on animepahe (curl 429/1015). Backing off for {}ms (attempt {}/5)...",
+                                    backoff_ms, attempt
+                                );
+                                self.enforce_backoff(backoff_ms);
+                                last_error = format!(
+                                    "animepahe.pw rate-limited requests (HTTP 429 Too Many Requests). Backing off {}s...",
+                                    backoff_ms / 1000
+                                );
+                                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                                continue 'attempt_loop;
+                            }
+
+                            let http_ok = http_code
+                                .map(|c| (200..400).contains(&c))
+                                .unwrap_or_else(|| output.status.success());
+
+                            let missing_impersonate_hint =
+                                if !is_impersonate && !is_animepahe_curl {
+                                    " (Note: curl-impersonate binary not found; plain curl cannot match browser TLS.)"
+                                } else {
+                                    ""
+                                };
+
+                            let is_cf_challenge =
+                                is_cloudflare_challenge_body(Some(http_ok), &lower_combined)
+                                    || http_code == Some(403);
+                            let has_next_ip_mode = mode_idx + 1 < ip_modes.len();
+
+                            if is_cf_challenge {
+                                if has_next_ip_mode {
+                                    continue;
+                                }
+                                return Err(format!(
+                                    "Cloudflare is challenging this request (HTTP 403 challenge). Tap 'In-App Firefox Verification' or update cf_clearance in Settings.{missing_impersonate_hint}"
+                                ));
+                            }
+                            if lower_combined.contains("sorry, you have been blocked")
+                                || lower_combined.contains("cf-error-details")
+                            {
+                                if has_next_ip_mode {
+                                    continue;
+                                }
+                                return Err(format!(
+                                    "Cloudflare refused this request (IP or cookie blocked). Tap 'In-App Firefox Verification' or copy a fresh cf_clearance into Settings.{missing_impersonate_hint}"
+                                ));
+                            }
+                            if http_code == Some(404) || http_code == Some(410) {
+                                return Err(format!(
+                                    "HTTP request failed with status code {}",
+                                    http_code.unwrap()
+                                ));
+                            }
+                            if matches!(http_code, Some(c) if c >= 500)
+                                || is_transient_server_error_html(&lower_combined)
+                            {
+                                let code_label = http_code
+                                    .map(|c| c.to_string())
+                                    .unwrap_or_else(|| "5xx".to_string());
+                                last_error = format!("HTTP server error ({})", code_label);
+                                tokio::time::sleep(Duration::from_millis(800 * attempt)).await;
+                                continue 'attempt_loop;
+                            }
+
+                            if output.status.success() && http_ok {
+                                if ip_mode == 4 || ip_mode == 6 {
+                                    self.preferred_ip_family.store(ip_mode, Ordering::Relaxed);
+                                }
+                                return Ok(stdout_str);
+                            } else {
+                                // If an explicit -4 or -6 probe failed to connect (e.g. IPv6 unavailable),
+                                // try the remaining IP mode before treating it as a hard failure.
+                                if ip_mode != 0 && has_next_ip_mode {
+                                    continue;
+                                }
+                                let stderr_str =
+                                    String::from_utf8_lossy(&output.stderr).to_string();
+                                last_error = if !stderr_str.trim().is_empty() {
+                                    stderr_str
+                                } else if let Some(code) = http_code {
+                                    format!("HTTP request failed with status code {}", code)
+                                } else {
+                                    format!(
+                                        "HTTP request failed with status code {:?}",
+                                        output.status.code()
+                                    )
+                                };
+                                break;
+                            }
                         }
-                    }
-                    Err(_) => {
-                        // If CLI execution fails (e.g. command not found or SELinux error), fall back to reqwest
-                        return self.fetch_reqwest(url, referer, cfg).await;
+                        Err(_) => {
+                            // If CLI execution fails (e.g. command not found or SELinux error), fall back to reqwest
+                            return self.fetch_reqwest(url, referer, cfg).await;
+                        }
                     }
                 }
 
@@ -609,7 +689,15 @@ impl HttpClient {
                     .arg("-H")
                     .arg("Accept: */*");
 
-                if bin_str.contains("impersonate") {
+                let bin_lower = bin_str.to_ascii_lowercase();
+                let ip_mode = self.preferred_ip_family.load(Ordering::Relaxed);
+                if ip_mode == 4 {
+                    cmd.arg("-4");
+                } else if ip_mode == 6 {
+                    cmd.arg("-6");
+                }
+
+                if bin_lower.contains("impersonate") {
                     cmd.arg("--impersonate")
                         .arg(impersonate_profile_for_ua(&cfg.ua));
                 }
@@ -1133,5 +1221,22 @@ mod tests {
         client.enforce_backoff(500);
         let second = client.last_request.load(Ordering::Relaxed);
         assert!(second >= first);
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn impersonate_profile_matches_browser_family() {
+        assert_eq!(
+            impersonate_profile_for_ua(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:161.0) Gecko/20100101 Firefox/161.0"
+            ),
+            "firefox155"
+        );
+        assert_eq!(
+            impersonate_profile_for_ua(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/145.0.0.0 Safari/537.36"
+            ),
+            "chrome145"
+        );
     }
 }

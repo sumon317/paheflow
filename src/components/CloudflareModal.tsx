@@ -23,7 +23,13 @@ interface AndroidBridgeLike {
 
 interface DesktopBridgeLike {
   platform?: string;
-  openVerificationWindow?: () => Promise<{ opened?: boolean }>;
+  engine?: string;
+  openVerificationWindow?: () => Promise<{
+    opened?: boolean;
+    browser?: string | null;
+    engine?: string;
+    error?: string | null;
+  }>;
   pickFolder?: (currentPath?: string) => Promise<{ cancelled?: boolean; path?: string }>;
   openPath?: (targetPath: string) => Promise<{ ok?: boolean }>;
   closeApp?: () => Promise<void>;
@@ -50,6 +56,8 @@ interface OpenCfPageResponse {
   ok: boolean;
   launched?: boolean;
   browser?: string | null;
+  engine?: string;
+  error?: string | null;
   url?: string;
 }
 
@@ -95,8 +103,6 @@ export function CloudflareModal({
   const hasAndroidInAppSolver =
     typeof getAndroidBridge()?.openGeckoViewSolver === 'function' ||
     typeof getAndroidBridge()?.openCloudflareSolver === 'function';
-  const hasDesktopInAppSolver =
-    typeof getDesktopBridge()?.openVerificationWindow === 'function';
 
   const stopPolling = useCallback(() => {
     if (pollTimerRef.current !== null) {
@@ -155,11 +161,11 @@ export function CloudflareModal({
       const res = await apiPost<AutoDetectResponse>('/api/auto-detect-cookie', {});
       if (res.ok && res.config) {
         onConfigUpdated(res.config);
-        await finishVerification(res.source || 'Browser');
+        await finishVerification(res.source || 'Firefox');
       } else {
         setPhase('error');
         setStatusMessage(
-          res.error || 'No cf_clearance cookie found. Open animepahe.pw in your browser first.',
+          res.error || 'No cf_clearance cookie found. Complete Firefox verification first.',
         );
       }
     } catch (err) {
@@ -176,7 +182,7 @@ export function CloudflareModal({
     if (!open) return;
     const onSynced = () => {
       stopPolling();
-      void finishVerification('In-App Verification');
+      void finishVerification('In-App Firefox Verification');
     };
     window.addEventListener('animepahe-cookie-synced', onSynced);
     return () => {
@@ -184,86 +190,9 @@ export function CloudflareModal({
     };
   }, [open, stopPolling, finishVerification]);
 
-  const handleOpenDesktopWindow = async () => {
-    const desktopBridge = getDesktopBridge();
-    if (!desktopBridge || typeof desktopBridge.openVerificationWindow !== 'function') return;
-    stopPolling();
-    setPhase('solving');
-    setLaunchedExternally(true);
+  const startCookiePolling = useCallback(() => {
     pollStartedAtRef.current = Date.now();
     pollAttemptsRef.current = 0;
-    setStatusMessage(
-      'Opened built-in verification window inside PaheFlow. Complete the human check to auto-detect cf_clearance (or use Solve in Firefox if preferred).',
-    );
-    try {
-      await desktopBridge.openVerificationWindow();
-      pollTimerRef.current = window.setInterval(() => {
-        pollAttemptsRef.current += 1;
-        void (async () => {
-          try {
-            const res = await apiPost<AutoDetectResponse>('/api/auto-detect-cookie', {
-              since: pollStartedAtRef.current,
-            });
-            if (res.ok && res.config) {
-              stopPolling();
-              onConfigUpdated(res.config);
-              await finishVerification(res.source || 'In-App Verification');
-              return;
-            }
-          } catch {
-            // Keep polling until verification finishes
-          }
-          if (pollAttemptsRef.current >= 90) {
-            stopPolling();
-          }
-        })();
-      }, 1500);
-    } catch (err) {
-      setPhase('error');
-      setStatusMessage(
-        err instanceof Error ? err.message : 'Could not open built-in verification window.',
-      );
-    }
-  };
-
-  const handleSolveCloudflare = async () => {
-    const androidBridge = getAndroidBridge();
-    const launchInApp =
-      androidBridge?.openGeckoViewSolver ?? androidBridge?.openCloudflareSolver;
-    if (androidBridge && typeof launchInApp === 'function') {
-      // Launch the built-in Android GeckoView (Firefox engine) verification sheet — never redirect to an external app.
-      setPhase('solving');
-      setStatusMessage(
-        'Opening built-in Firefox (GeckoView) verification page inside PaheFlow. Complete the human check to auto-detect cf_clearance…',
-      );
-      launchInApp.call(androidBridge);
-      return;
-    }
-
-    stopPolling();
-    setPhase('solving');
-    pollStartedAtRef.current = Date.now();
-    pollAttemptsRef.current = 0;
-
-    try {
-      const openRes = await apiPost<OpenCfPageResponse>('/api/open-cf-page', {});
-      if (openRes.launched) {
-        setLaunchedExternally(true);
-        setStatusMessage(
-          `Opened animepahe.pw in ${openRes.browser || 'your browser'}. Complete the human check — PaheFlow is auto-detecting your cookie…`,
-        );
-      } else {
-        setLaunchedExternally(false);
-        setStatusMessage(
-          'Open animepahe.pw using the link below, complete the check, then wait for auto-sync or paste the cf_clearance cookie below.',
-        );
-      }
-    } catch {
-      setLaunchedExternally(false);
-      setStatusMessage(
-        'Open animepahe.pw using the link below, complete the human check, and paste or auto-detect your cf_clearance cookie.',
-      );
-    }
 
     pollTimerRef.current = window.setInterval(() => {
       pollAttemptsRef.current += 1;
@@ -275,25 +204,94 @@ export function CloudflareModal({
           if (res.ok && res.config) {
             stopPolling();
             onConfigUpdated(res.config);
-            const verified = await finishVerification(res.source || 'Browser');
+            const verified = await finishVerification(res.source || 'Firefox Verification');
             if (!verified) {
               setPhase('error');
             }
             return;
           }
         } catch {
-          // Keep polling until timeout
+          // Keep polling until verification finishes
         }
 
-        if (pollAttemptsRef.current >= 60) {
+        if (pollAttemptsRef.current >= 90) {
           stopPolling();
           setPhase('error');
           setStatusMessage(
-            'Timed out waiting for automatic cookie detection. Complete the check and paste cf_clearance below, or click Solve Cloudflare again.',
+            'Timed out waiting for automatic cookie detection. Complete the check in the Firefox window and click Auto-Detect Cookie, or paste cf_clearance below.',
           );
         }
       })();
     }, 1250);
+  }, [finishVerification, onConfigUpdated, stopPolling]);
+
+  const handleInAppFirefoxVerification = async () => {
+    const androidBridge = getAndroidBridge();
+    const launchAndroidInApp =
+      androidBridge?.openGeckoViewSolver ?? androidBridge?.openCloudflareSolver;
+    if (androidBridge && typeof launchAndroidInApp === 'function') {
+      setPhase('solving');
+      setStatusMessage(
+        'Opening built-in Firefox (GeckoView) verification page inside PaheFlow. Complete the human check to auto-detect cf_clearance…',
+      );
+      launchAndroidInApp.call(androidBridge);
+      return;
+    }
+
+    stopPolling();
+    setPhase('solving');
+    setStatusMessage('Launching Firefox (Gecko) verification window…');
+
+    const desktopBridge = getDesktopBridge();
+    if (desktopBridge && typeof desktopBridge.openVerificationWindow === 'function') {
+      try {
+        const res = await desktopBridge.openVerificationWindow();
+        if (res?.opened) {
+          setLaunchedExternally(true);
+          setStatusMessage(
+            `Opened ${res.browser || 'Firefox'} (Gecko) verification window. Complete the human check — PaheFlow will capture cf_clearance and close the window automatically…`,
+          );
+          startCookiePolling();
+          return;
+        }
+        setPhase('error');
+        setLaunchedExternally(false);
+        setStatusMessage(
+          res?.error ||
+            'Could not launch Firefox verification window. Make sure Mozilla Firefox is installed.',
+        );
+        return;
+      } catch (err) {
+        // Fall through to HTTP backend endpoint if Tauri IPC fails
+        console.warn('DesktopBridge.openVerificationWindow failed, trying HTTP backend:', err);
+      }
+    }
+
+    try {
+      const openRes = await apiPost<OpenCfPageResponse>('/api/open-cf-page', {});
+      if (openRes.launched) {
+        setLaunchedExternally(true);
+        setStatusMessage(
+          `Opened ${openRes.browser || 'Firefox'} (Gecko) verification window. Complete the human check — PaheFlow is auto-capturing cf_clearance…`,
+        );
+        startCookiePolling();
+      } else {
+        setPhase('error');
+        setLaunchedExternally(false);
+        setStatusMessage(
+          openRes.error ||
+            'No Firefox-based browser was found. Install Mozilla Firefox or open animepahe.pw in Firefox and paste cf_clearance below.',
+        );
+      }
+    } catch (err) {
+      setPhase('error');
+      setLaunchedExternally(false);
+      setStatusMessage(
+        err instanceof Error
+          ? err.message
+          : 'Could not launch Firefox verification window. Open animepahe.pw in Firefox and click Auto-Detect Cookie.',
+      );
+    }
   };
 
   const handleManualSaveAndVerify = async () => {
@@ -377,13 +375,7 @@ export function CloudflareModal({
             <div className="mt-5 rounded-xl border border-border-subtle bg-canvas p-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="space-y-0.5">
-                  <h3 className="text-sm font-semibold text-ink">
-                    {hasAndroidInAppSolver
-                      ? 'In-App Firefox Verification'
-                      : hasDesktopInAppSolver
-                        ? 'In-App & Firefox Verification'
-                        : 'Firefox Verification'}
-                  </h3>
+                  <h3 className="text-sm font-semibold text-ink">In-App Firefox Verification</h3>
                   <p className="text-xs text-ink-muted">
                     {hasAndroidInAppSolver ? (
                       <>
@@ -392,18 +384,12 @@ export function CloudflareModal({
                         <code className="font-mono text-ink">cf_clearance</code> is captured
                         automatically.
                       </>
-                    ) : hasDesktopInAppSolver ? (
-                      <>
-                        Open the built-in verification window inside PaheFlow or verify in Firefox —
-                        PaheFlow automatically captures{' '}
-                        <code className="font-mono text-ink">cf_clearance</code> once you finish
-                        the human check.
-                      </>
                     ) : (
                       <>
-                        AnimePahe requires Firefox (not Chromium). Open animepahe.pw in Firefox,
-                        complete the human check, and PaheFlow will auto-detect{' '}
-                        <code className="font-mono text-ink">cf_clearance</code>.
+                        Opens a dedicated, chromeless Firefox (Gecko) verification window managed by
+                        PaheFlow. Complete the human check —{' '}
+                        <code className="font-mono text-ink">cf_clearance</code> and your Firefox
+                        User-Agent are captured automatically and the window closes on completion.
                       </>
                     )}
                   </p>
@@ -411,27 +397,11 @@ export function CloudflareModal({
               </div>
 
               <div className="mt-3.5 flex flex-wrap items-center gap-2.5">
-                {hasDesktopInAppSolver && (
-                  <button
-                    type="button"
-                    disabled={phase === 'verifying' || detecting}
-                    onClick={() => void handleOpenDesktopWindow()}
-                    className="inline-flex items-center gap-2 rounded-lg bg-accent px-4 py-2 text-xs font-semibold text-on-accent transition-colors hover:bg-accent-hover disabled:opacity-60"
-                  >
-                    <ShieldCheck className="h-3.5 w-3.5" />
-                    In-App Verification Window
-                  </button>
-                )}
-
                 <button
                   type="button"
-                  disabled={phase === 'solving' || phase === 'verifying' || detecting}
-                  onClick={() => void handleSolveCloudflare()}
-                  className={
-                    hasDesktopInAppSolver
-                      ? 'inline-flex items-center gap-2 rounded-lg border border-border-strong bg-surface px-3.5 py-2 text-xs font-semibold text-ink transition-colors hover:border-accent disabled:opacity-60'
-                      : 'inline-flex items-center gap-2 rounded-lg bg-accent px-4 py-2 text-xs font-semibold text-on-accent transition-colors hover:bg-accent-hover disabled:opacity-60'
-                  }
+                  disabled={phase === 'verifying' || detecting}
+                  onClick={() => void handleInAppFirefoxVerification()}
+                  className="inline-flex items-center gap-2 rounded-lg bg-accent px-4 py-2 text-xs font-semibold text-on-accent transition-colors hover:bg-accent-hover disabled:opacity-60"
                 >
                   {phase === 'solving' || phase === 'verifying' ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -442,9 +412,7 @@ export function CloudflareModal({
                     ? 'Waiting for Verification…'
                     : phase === 'verifying'
                       ? 'Verifying…'
-                      : hasDesktopInAppSolver
-                        ? 'Solve in Firefox'
-                        : 'Solve Cloudflare'}
+                      : 'In-App Firefox Verification'}
                 </button>
 
                 <button
