@@ -2445,15 +2445,10 @@ fn build_or_cached_episode_items(episodes: &str, audio: &str, slug: &str) -> Vec
             } else {
                 audio
             };
-            let has_audio_match = !pref_audio.trim().is_empty()
-                && cached
-                    .iter()
-                    .any(|e| audio_matches_pref(&e.audio, pref_audio));
+            let filtered = api::filter_episodes_by_audio(&cached, pref_audio);
+            let source_items = if filtered.is_empty() { cached } else { filtered };
             let mut seen = std::collections::HashSet::new();
-            for item in cached {
-                if has_audio_match && !audio_matches_pref(&item.audio, pref_audio) {
-                    continue;
-                }
+            for item in source_items {
                 let ep_str = match &item.episode {
                     serde_json::Value::Number(n) => n.to_string(),
                     serde_json::Value::String(s) => s.clone(),
@@ -3208,19 +3203,7 @@ impl RunnerHelper {
                 })
             });
 
-        let target_ep_audio = target_ep
-            .as_ref()
-            .map(|e| e.audio.trim().to_lowercase())
-            .unwrap_or_default();
-        let effective_audio = if !ctx.job_audio.is_empty() {
-            ctx.job_audio.clone()
-        } else if target_ep_audio == "eng" || target_ep_audio == "dub" || ctx.anime_is_dub {
-            "eng".to_string()
-        } else if target_ep_audio == "jpn" || target_ep_audio == "sub" {
-            "jpn".to_string()
-        } else {
-            String::new()
-        };
+        let effective_audio = resolve_effective_audio(&ctx.job_audio, ctx.anime_is_dub);
 
         let ep_session = match target_ep {
             Some(e) => &e.session,
@@ -3255,9 +3238,7 @@ impl RunnerHelper {
             } else {
                 &ctx.anime_dir
             };
-            let expected_is_dub = audio_track_matches(&effective_audio, "eng")
-                || audio_track_matches(&target_ep_audio, "eng")
-                || ctx.anime_is_dub;
+            let expected_is_dub = audio_track_matches(&effective_audio, "eng");
             let expected_name = episode_filename(&ep_num, expected_is_dub);
             let expected_file = base_dir.join(&expected_name);
             if expected_file
@@ -3535,11 +3516,7 @@ impl RunnerHelper {
         let is_dub = chosen_source
             .as_ref()
             .map(|s| audio_track_matches(&s.audio, "eng"))
-            .unwrap_or_else(|| {
-                audio_track_matches(&effective_audio, "eng")
-                    || audio_track_matches(&target_ep_audio, "eng")
-                    || ctx.anime_is_dub
-            });
+            .unwrap_or_else(|| audio_track_matches(&effective_audio, "eng"));
 
         let base_dir = if ctx.use_app_ext_dir.load(Ordering::Relaxed) {
             ctx.app_ext_dir.clone()
@@ -3630,20 +3607,8 @@ impl RunnerHelper {
                         })
                     });
                 if let Some(next_rel) = next_target {
-                    let next_rel_audio = next_rel.audio.trim().to_lowercase();
-                    let next_eff_audio = if !ctx.job_audio.is_empty() {
-                        ctx.job_audio.clone()
-                    } else if next_rel_audio == "eng" || next_rel_audio == "dub" || ctx.anime_is_dub
-                    {
-                        "eng".to_string()
-                    } else if next_rel_audio == "jpn" || next_rel_audio == "sub" {
-                        "jpn".to_string()
-                    } else {
-                        String::new()
-                    };
-                    let next_is_dub = audio_track_matches(&next_eff_audio, "eng")
-                        || audio_track_matches(&next_rel_audio, "eng")
-                        || ctx.anime_is_dub;
+                    let next_eff_audio = resolve_effective_audio(&ctx.job_audio, ctx.anime_is_dub);
+                    let next_is_dub = audio_track_matches(&next_eff_audio, "eng");
                     let next_file = base_dir.join(episode_filename(&next_id, next_is_dub));
                     if ctx.replace || !next_file.exists() {
                         let pf_client = ctx.client.clone();
@@ -4184,15 +4149,14 @@ impl RunnerHelper {
             && !self.job_pause.load(Ordering::Relaxed)
         {
             if is_wildcard {
-                let has_audio_match = !job_audio.trim().is_empty()
-                    && releases
-                        .iter()
-                        .any(|e| audio_matches_pref(&e.audio, &job_audio));
+                let filtered = api::filter_episodes_by_audio(&releases, &job_audio);
+                let source_items: &[api::EpisodeItem] = if filtered.is_empty() {
+                    &releases
+                } else {
+                    &filtered
+                };
                 let mut seen = std::collections::HashSet::new();
-                for item in &releases {
-                    if has_audio_match && !audio_matches_pref(&item.audio, &job_audio) {
-                        continue;
-                    }
+                for item in source_items {
                     let ep_str = match &item.episode {
                         serde_json::Value::Number(n) => n.to_string(),
                         serde_json::Value::String(s) => s.clone(),
@@ -4703,6 +4667,28 @@ pub(crate) fn audio_track_matches(track: &str, target: &str) -> bool {
     }
 }
 
+/// Resolve the target audio track for a download job.
+///
+/// AnimePahe marks dual-audio episode rows as `audio: "eng"` even though both
+/// Japanese Sub (`jpn`) and English Dub (`eng`) streams live on `/play`.
+/// Never infer Dub from the release row's `audio` field — only pick Dub when
+/// explicitly requested (`eng`/`dub`) or when the title itself is a Dub listing.
+pub(crate) fn resolve_effective_audio(job_audio: &str, anime_is_dub: bool) -> String {
+    let norm = job_audio.trim().to_lowercase();
+    match norm.as_str() {
+        "eng" | "dub" | "english" => "eng".to_string(),
+        "jpn" | "sub" | "japanese" => "jpn".to_string(),
+        "" | "all" | "default" => {
+            if anime_is_dub {
+                "eng".to_string()
+            } else {
+                "jpn".to_string()
+            }
+        }
+        other => other.to_string(),
+    }
+}
+
 pub(crate) fn select_candidate_sources<'a>(
     sources: &'a [PlaySource],
     resolution: &str,
@@ -4712,8 +4698,8 @@ pub(crate) fn select_candidate_sources<'a>(
 
     let lowered = audio.trim().to_lowercase();
     let norm_audio = match lowered.as_str() {
-        "dub" => "eng",
-        "sub" => "jpn",
+        "dub" | "english" => "eng",
+        "sub" | "japanese" | "" | "all" | "default" => "jpn",
         other => other,
     };
 
@@ -4945,6 +4931,26 @@ mod tests {
 
         let chosen_dub = select_best_source(&sources, "720", "dub").unwrap();
         assert_eq!(chosen_dub.url, "https://kwik.cx/dub720");
+
+        // Default (empty) audio must prefer Sub (jpn) even when dub is listed first
+        let dub_first = vec![sources[1].clone(), sources[0].clone()];
+        let chosen_default = select_best_source(&dub_first, "720", "").unwrap();
+        assert_eq!(chosen_default.url, "https://kwik.cx/sub720");
+
+        // And fall back to Dub if only Dub sources exist
+        let dub_only = vec![sources[1].clone()];
+        let chosen_fallback = select_best_source(&dub_only, "720", "").unwrap();
+        assert_eq!(chosen_fallback.url, "https://kwik.cx/dub720");
+    }
+
+    #[test]
+    fn test_resolve_effective_audio_defaults_to_sub() {
+        assert_eq!(resolve_effective_audio("", false), "jpn");
+        assert_eq!(resolve_effective_audio("", true), "eng");
+        assert_eq!(resolve_effective_audio("sub", true), "jpn");
+        assert_eq!(resolve_effective_audio("jpn", false), "jpn");
+        assert_eq!(resolve_effective_audio("dub", false), "eng");
+        assert_eq!(resolve_effective_audio("eng", false), "eng");
     }
 
     #[test]

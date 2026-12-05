@@ -1948,8 +1948,17 @@ pub fn filter_episodes_by_audio(items: &[EpisodeItem], audio_filter: &str) -> Ve
             .cloned()
             .collect(),
         "sub" | "jpn" => {
-            // Japanese Sub is universally available for all anime episodes
-            items.to_vec()
+            // AnimePahe marks dual-audio episodes as "eng" even though Japanese Sub
+            // is hosted on the same episode session. Include all episodes and label
+            // them "jpn" for the Sub view.
+            items
+                .iter()
+                .cloned()
+                .map(|mut it| {
+                    it.audio = "jpn".to_string();
+                    it
+                })
+                .collect()
         }
         other => items
             .iter()
@@ -2079,8 +2088,10 @@ mod tests {
         assert_eq!(detect_available_audios(&items), vec!["jpn", "eng"]);
         // Dub returns both episodes
         assert_eq!(filter_episodes_by_audio(&items, "dub").len(), 2);
-        // Sub ALSO returns both episodes (not 0!)
-        assert_eq!(filter_episodes_by_audio(&items, "sub").len(), 2);
+        // Sub ALSO returns both episodes (not 0!) and normalizes audio to "jpn"
+        let sub = filter_episodes_by_audio(&items, "sub");
+        assert_eq!(sub.len(), 2);
+        assert!(sub.iter().all(|it| it.audio == "jpn"));
     }
 
     #[test]

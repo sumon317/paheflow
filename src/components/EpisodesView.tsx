@@ -87,16 +87,34 @@ export function EpisodesView({
 
   const selectedSet = useMemo(() => new Set(selectedEpisodes), [selectedEpisodes]);
 
+  const formatEpisodeAudioLabel = (epAudio: string | undefined): string => {
+    if (audioFilter === 'sub') return 'Sub';
+    if (audioFilter === 'dub') return 'Dub';
+    const raw = (epAudio || '').trim().toLowerCase();
+    return raw === 'eng' || raw === 'dub' ? 'Sub / Dub' : 'Sub';
+  };
+
   const filteredEpisodes = useMemo(() => {
     const q = filterText.trim().toLowerCase();
     if (!q) return episodes;
-    return episodes.filter(
-      (ep) =>
+    return episodes.filter((ep) => {
+      const label =
+        audioFilter === 'sub'
+          ? 'sub'
+          : audioFilter === 'dub'
+            ? 'dub'
+            : (ep.audio || '').trim().toLowerCase() === 'eng' ||
+                (ep.audio || '').trim().toLowerCase() === 'dub'
+              ? 'sub / dub'
+              : 'sub';
+      return (
         String(ep.episode).toLowerCase().includes(q) ||
         (ep.audio || '').toLowerCase().includes(q) ||
-        (ep.duration || '').toLowerCase().includes(q),
-    );
-  }, [episodes, filterText]);
+        label.includes(q) ||
+        (ep.duration || '').toLowerCase().includes(q)
+      );
+    });
+  }, [episodes, filterText, audioFilter]);
 
   const toggleEpisode = (epStr: string) => {
     if (selectedSet.has(epStr)) {
@@ -394,7 +412,7 @@ export function EpisodesView({
           {filteredEpisodes.map((ep) => {
             const epStr = String(ep.episode);
             const selected = selectedSet.has(epStr);
-            const audioText = ep.audio === 'eng' ? 'Dub' : 'Sub';
+            const audioText = formatEpisodeAudioLabel(ep.audio);
             return (
               <div
                 key={`${epStr}-${ep.session}`}
@@ -486,7 +504,7 @@ export function EpisodesView({
               onChange={(e) => onOptAudioChange(e.target.value)}
               className="h-10 w-full rounded-lg border border-border-subtle bg-canvas px-3 text-xs text-ink focus:border-accent focus:outline-none"
             >
-              <option value="">Default (All)</option>
+              <option value="">Default (Sub preferred)</option>
               <option value="jpn">Japanese (Sub)</option>
               <option value="eng">English (Dub)</option>
             </select>
@@ -561,7 +579,8 @@ export function EpisodesView({
             <div className="hidden md:block">
               <span className="block text-[11px] text-ink-faint">Quality</span>
               <span className="font-medium text-ink">
-                {resolution ? `${resolution}p` : 'Auto'}
+                {resolution ? `${resolution}p` : 'Auto'} ·{' '}
+                {optAudio === 'eng' ? 'Dub' : 'Sub'}
               </span>
             </div>
           </div>

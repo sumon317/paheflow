@@ -495,25 +495,32 @@ export function saveOptionsCache(slug: string, ep: string, opts: AvailableOption
 }
 
 export function detectAvailableAudios(items: EpisodeItem[]): string[] {
-  const set = new Set<string>();
-  for (const ep of items) {
+  if (!items.length) return [];
+  const audios = ['jpn'];
+  const hasEng = items.some((ep) => {
     const a = (ep.audio || '').trim().toLowerCase();
-    if (a === 'eng' || a === 'dub') set.add('eng');
-    else if (a === 'jpn' || a === 'sub' || a === '') set.add('jpn');
-    else set.add(a);
-  }
-  return Array.from(set).sort();
+    return a === 'eng' || a === 'dub';
+  });
+  if (hasEng) audios.push('eng');
+  return audios;
 }
 
 export function filterEpisodesByAudio(items: EpisodeItem[], audioFilter: string): EpisodeItem[] {
   const norm = audioFilter.trim().toLowerCase();
-  if (!norm || norm === 'all') return items;
-  const target = norm === 'dub' ? 'eng' : norm === 'sub' ? 'jpn' : norm;
-  return items.filter((ep) => {
-    const a = (ep.audio || 'jpn').trim().toLowerCase();
-    const epNorm = a === 'dub' ? 'eng' : a === 'sub' || !a ? 'jpn' : a;
-    return epNorm === target;
-  });
+  if (!norm || norm === 'all' || norm === 'default') return items;
+  if (norm === 'dub' || norm === 'eng') {
+    return items.filter((ep) => {
+      const a = (ep.audio || '').trim().toLowerCase();
+      return a === 'eng' || a === 'dub';
+    });
+  }
+  if (norm === 'sub' || norm === 'jpn') {
+    // AnimePahe marks dual-audio episodes as "eng" even though Japanese Sub
+    // is hosted on the same episode session. Include all episodes and label
+    // them "jpn" for the Sub view.
+    return items.map((ep) => ({ ...ep, audio: 'jpn' }));
+  }
+  return items.filter((ep) => (ep.audio || '').trim().toLowerCase() === norm);
 }
 
 export async function fetchReleasePage(

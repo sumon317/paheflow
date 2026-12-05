@@ -578,8 +578,23 @@ export class Runner extends EventEmitter {
 
           this.log('info', `[EP ${epItem.epId}] Resolving stream sources…`);
           const sources = await fetchPlaySources(entry.slug, rel.session, cfg);
+          const titleLower = entry.title.toLowerCase();
+          const isDubTitle =
+            titleLower.includes('(dub)') ||
+            titleLower.includes('[dub]') ||
+            titleLower.endsWith(' dub') ||
+            titleLower.includes(' dub ');
           const reqAudio = entry.audio.trim().toLowerCase();
-          const normAudio = reqAudio === 'dub' ? 'eng' : reqAudio === 'sub' ? 'jpn' : reqAudio;
+          const normAudio =
+            reqAudio === 'dub' || reqAudio === 'english'
+              ? 'eng'
+              : reqAudio === 'sub' || reqAudio === 'japanese'
+                ? 'jpn'
+                : reqAudio && reqAudio !== 'all' && reqAudio !== 'default'
+                  ? reqAudio
+                  : isDubTitle
+                    ? 'eng'
+                    : 'jpn';
           const sorted = [...sources].sort((a, b) => {
             const av = (a.av1 === '1' ? 1 : 0) - (b.av1 === '1' ? 1 : 0);
             if (av !== 0) return av;
