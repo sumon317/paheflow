@@ -202,30 +202,6 @@ export interface LibraryFolder {
   episodes: LibraryEpisode[];
 }
 
-export interface StreamVariantInfo {
-  resolution: string;
-  audio: string;
-  av1: boolean;
-  filesize?: string;
-  selected: boolean;
-}
-
-export interface ResolvedStream {
-  ok: true;
-  streamId: string;
-  playlistUrl: string;
-  slug: string;
-  title: string;
-  episode: string;
-  session: string;
-  resolution: string;
-  audio: string;
-  filesize?: string;
-  durationSecs: number;
-  segmentCount: number;
-  variants: StreamVariantInfo[];
-}
-
 export interface UpdateCheckResponse {
   ok: boolean;
   update_available: boolean;

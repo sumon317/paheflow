@@ -129,7 +129,6 @@ describe('Shared API Contract — Live Behavioral Parity', () => {
       '/api/state',
       '/api/config',
       '/api/events',
-      '/api/stream/hls/unknown/playlist.m3u8',
     ]) {
       const r = await fetch(`${baseUrl}${ep}`);
       assert.equal(r.status, CONTRACT.auth.missingTokenStatus, `${ep} must return 403 without token`);
@@ -269,32 +268,6 @@ describe('Shared API Contract — Live Behavioral Parity', () => {
       headers: authHeaders(),
       body: '{}',
     });
-  });
-
-  test('stream proxy endpoints enforce contract errors and close cleanly', async () => {
-    const closeRes = await fetch(`${baseUrl}/api/stream/close`, {
-      method: 'POST',
-      headers: authHeaders(),
-      body: JSON.stringify({ streamId: 'nonexistent-stream' }),
-    });
-    assert.equal(closeRes.status, 200);
-    const closed = await closeRes.json();
-    assert.equal(closed.ok, true);
-    assert.equal(closed.closed, false);
-
-    const plRes = await fetch(
-      `${baseUrl}/api/stream/hls/nonexistent/playlist.m3u8?token=${encodeURIComponent(token)}`,
-    );
-    assert.equal(plRes.status, 404);
-    const plJson = await plRes.json();
-    assert.equal(typeof plJson.error, 'string');
-
-    const badSegRes = await fetch(
-      `${baseUrl}/api/stream/hls/nonexistent/seg/notanumber.ts?token=${encodeURIComponent(token)}`,
-    );
-    assert.equal(badSegRes.status, 400);
-    const badSegJson = await badSegRes.json();
-    assert.equal(typeof badSegJson.error, 'string');
   });
 
   test('GET /api/events opens SSE stream and emits state event', async () => {

@@ -83,12 +83,6 @@
     { "method": "GET", "path": "/api/check-update", "auth": "header" },
     { "method": "POST", "path": "/api/pick-folder", "auth": "header" },
     { "method": "POST", "path": "/api/auto-detect-cookie", "auth": "header" },
-    { "method": "POST", "path": "/api/open-cf-page", "auth": "header" },
-    { "method": "POST", "path": "/api/stream/resolve", "auth": "header" },
-    { "method": "POST", "path": "/api/stream/close", "auth": "header" },
-    { "method": "GET", "path": "/api/stream/hls/:id/playlist.m3u8", "auth": "header_or_query" },
-    { "method": "GET", "path": "/api/stream/hls/:id/key/:idx", "auth": "header_or_query" },
-    { "method": "GET", "path": "/api/stream/hls/:id/map/:idx", "auth": "header_or_query" },
-    { "method": "GET", "path": "/api/stream/hls/:id/seg/:idx", "auth": "header_or_query" }
+    { "method": "POST", "path": "/api/open-cf-page", "auth": "header" }
   ]
 }
