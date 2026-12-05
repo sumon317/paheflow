@@ -13,11 +13,13 @@ import {
 import { AnimatePresence, motion } from 'motion/react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
-import { apiPost } from '../lib/api.ts';
+import { apiPost, getAppToken } from '../lib/api.ts';
 import type { PublicConfig } from '../types.ts';
 
 interface AndroidBridgeLike {
+  hasInbuiltGecko?: () => boolean;
   openGeckoViewSolver?: () => void;
+  openGeckoViewSolverWithAuth?: (apiBase: string, appToken: string) => void;
   openCloudflareSolver?: () => void;
 }
 
@@ -101,6 +103,7 @@ export function CloudflareModal({
   const getDesktopBridge = () =>
     (window as unknown as { DesktopBridge?: DesktopBridgeLike }).DesktopBridge;
   const hasAndroidInAppSolver =
+    typeof getAndroidBridge()?.openGeckoViewSolverWithAuth === 'function' ||
     typeof getAndroidBridge()?.openGeckoViewSolver === 'function' ||
     typeof getAndroidBridge()?.openCloudflareSolver === 'function';
 
@@ -182,11 +185,22 @@ export function CloudflareModal({
     if (!open) return;
     const onSynced = () => {
       stopPolling();
-      void finishVerification('In-App Firefox Verification');
+      void finishVerification('Built-in Gecko Verification');
+    };
+    const onClosed = () => {
+      stopPolling();
+      setPhase((cur) => (cur === 'solving' ? 'idle' : cur));
+      setStatusMessage((cur) =>
+        cur.includes('GeckoView')
+          ? 'Verification window closed before clearance was captured. Tap In-App Gecko Verification to try again.'
+          : cur,
+      );
     };
     window.addEventListener('animepahe-cookie-synced', onSynced);
+    window.addEventListener('animepahe-solver-closed', onClosed);
     return () => {
       window.removeEventListener('animepahe-cookie-synced', onSynced);
+      window.removeEventListener('animepahe-solver-closed', onClosed);
     };
   }, [open, stopPolling, finishVerification]);
 
@@ -227,20 +241,27 @@ export function CloudflareModal({
 
   const handleInAppFirefoxVerification = async () => {
     const androidBridge = getAndroidBridge();
-    const launchAndroidInApp =
-      androidBridge?.openGeckoViewSolver ?? androidBridge?.openCloudflareSolver;
-    if (androidBridge && typeof launchAndroidInApp === 'function') {
+    if (androidBridge && hasAndroidInAppSolver) {
+      stopPolling();
       setPhase('solving');
+      setLaunchedExternally(true);
       setStatusMessage(
-        'Opening built-in Firefox (GeckoView) verification page inside PaheFlow. Complete the human check to auto-detect cf_clearance…',
+        'Opening PaheFlow’s built-in Firefox (GeckoView) engine. Complete the human check — cf_clearance will sync automatically…',
       );
-      launchAndroidInApp.call(androidBridge);
+      startCookiePolling();
+      if (typeof androidBridge.openGeckoViewSolverWithAuth === 'function') {
+        androidBridge.openGeckoViewSolverWithAuth(window.location.origin, getAppToken());
+      } else if (typeof androidBridge.openGeckoViewSolver === 'function') {
+        androidBridge.openGeckoViewSolver();
+      } else if (typeof androidBridge.openCloudflareSolver === 'function') {
+        androidBridge.openCloudflareSolver();
+      }
       return;
     }
 
     stopPolling();
     setPhase('solving');
-    setStatusMessage('Launching Firefox (Gecko) verification window…');
+    setStatusMessage('Launching PaheFlow’s built-in Gecko verification window…');
 
     const desktopBridge = getDesktopBridge();
     if (desktopBridge && typeof desktopBridge.openVerificationWindow === 'function') {
@@ -249,7 +270,7 @@ export function CloudflareModal({
         if (res?.opened) {
           setLaunchedExternally(true);
           setStatusMessage(
-            `Opened ${res.browser || 'Firefox'} (Gecko) verification window. Complete the human check — PaheFlow will capture cf_clearance and close the window automatically…`,
+            `Opened ${res.browser || 'Built-in Gecko'} verification window. Complete the human check — PaheFlow will capture cf_clearance and close the window automatically…`,
           );
           startCookiePolling();
           return;
@@ -258,7 +279,7 @@ export function CloudflareModal({
         setLaunchedExternally(false);
         setStatusMessage(
           res?.error ||
-            'Could not launch Firefox verification window. Make sure Mozilla Firefox is installed.',
+            'Could not launch the built-in Gecko verification engine. Reinstall PaheFlow or paste cf_clearance below.',
         );
         return;
       } catch (err) {
@@ -375,21 +396,21 @@ export function CloudflareModal({
             <div className="mt-5 rounded-xl border border-border-subtle bg-canvas p-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="space-y-0.5">
-                  <h3 className="text-sm font-semibold text-ink">In-App Firefox Verification</h3>
+                  <h3 className="text-sm font-semibold text-ink">In-App Gecko Verification</h3>
                   <p className="text-xs text-ink-muted">
                     {hasAndroidInAppSolver ? (
                       <>
                         Opens animepahe.pw inside PaheFlow&apos;s built-in Firefox (GeckoView)
-                        engine without leaving the app. Complete the human check and{' '}
+                        engine — no external browser required. Complete the human check and{' '}
                         <code className="font-mono text-ink">cf_clearance</code> is captured
                         automatically.
                       </>
                     ) : (
                       <>
-                        Opens a dedicated, chromeless Firefox (Gecko) verification window managed by
-                        PaheFlow. Complete the human check —{' '}
-                        <code className="font-mono text-ink">cf_clearance</code> and your Firefox
-                        User-Agent are captured automatically and the window closes on completion.
+                        Opens PaheFlow&apos;s built-in Firefox (Gecko) verification window — no
+                        separate browser installation needed. Complete the human check and{' '}
+                        <code className="font-mono text-ink">cf_clearance</code> is captured
+                        automatically.
                       </>
                     )}
                   </p>
@@ -412,7 +433,7 @@ export function CloudflareModal({
                     ? 'Waiting for Verification…'
                     : phase === 'verifying'
                       ? 'Verifying…'
-                      : 'In-App Firefox Verification'}
+                      : 'In-App Gecko Verification'}
                 </button>
 
                 <button

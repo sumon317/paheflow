@@ -9,10 +9,14 @@
  *    (`http://127.0.0.1:<port>/`) in release builds via both
  *    `network_security_config.xml` and `usesCleartextTraffic="true"`.
  * 3. Enables legacy native library packaging (`useLegacyPackaging = true` and
- *    `android:extractNativeLibs="true"`) so `libpaheflow_core.so` loads cleanly
+ *    `android:extractNativeLibs="true"`) so native `.so` libraries load cleanly
  *    on Android 15+ devices (16 KB page-size compatibility with NDK 26).
  * 4. Disables R8 minification in release builds so Kotlin/JNI bridge classes
- *    used by Tauri v2 are never stripped on startup.
+ *    used by Tauri v2 and GeckoView are never stripped on startup.
+ * 5. Embeds Mozilla GeckoView (`org.mozilla.geckoview:geckoview-omni`) with
+ *    a built-in WebExtension (`assets/gecko-cf-ext/`), native `GeckoSolverActivity.kt`,
+ *    and `window.AndroidBridge` in `MainActivity.kt` so Android users have a
+ *    full inbuilt Firefox (Gecko) Cloudflare solver with zero external browsers required.
  */
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -26,14 +30,37 @@ const ANDROID_DIR = path.join(ROOT, 'src-tauri', 'gen', 'android');
 const APP_DIR = path.join(ANDROID_DIR, 'app');
 const MAIN_DIR = path.join(APP_DIR, 'src', 'main');
 const RES_DIR = path.join(MAIN_DIR, 'res');
+const ASSETS_DIR = path.join(MAIN_DIR, 'assets');
 const MANIFEST_PATH = path.join(MAIN_DIR, 'AndroidManifest.xml');
-const GRADLE_PATH = path.join(APP_DIR, 'build.gradle.kts');
+const APP_GRADLE_PATH = path.join(APP_DIR, 'build.gradle.kts');
+const ROOT_GRADLE_PATH = path.join(ANDROID_DIR, 'build.gradle.kts');
+const SETTINGS_GRADLE_PATH = path.join(ANDROID_DIR, 'settings.gradle');
+const SETTINGS_GRADLE_KTS_PATH = path.join(ANDROID_DIR, 'settings.gradle.kts');
 const ICON_SOURCE = path.join(ROOT, 'src-tauri', 'icons', 'icon.png');
+const TAURI_CONF_PATH = path.join(ROOT, 'src-tauri', 'tauri.conf.json');
+
+// Universal multi-ABI GeckoView Omni release compatible with Kotlin 1.9+/2.x & compileSdk 35
+const GECKOVIEW_ARTIFACT = 'org.mozilla.geckoview:geckoview-omni:137.0.20250414091429';
+const MOZILLA_MAVEN_URL = 'https://maven.mozilla.org/maven2/';
 
 if (!fs.existsSync(ANDROID_DIR)) {
   console.error(`[android-config] Missing ${ANDROID_DIR}. Run 'tauri android init' first.`);
   process.exit(1);
 }
+
+function readAppPackageId() {
+  try {
+    const conf = JSON.parse(fs.readFileSync(TAURI_CONF_PATH, 'utf8'));
+    if (conf?.identifier && typeof conf.identifier === 'string') {
+      return conf.identifier.trim();
+    }
+  } catch {
+    // Fallback below
+  }
+  return 'com.animepahe.paheflow';
+}
+
+const APP_PACKAGE = readAppPackageId();
 
 // ---------------------------------------------------------------------------
 // 1. Apply PaheFlow launcher icon to Android mipmap-* resources
@@ -80,7 +107,6 @@ function configureAndroidIcons() {
       beforeBytes && afterBytes && beforeBytes.length === afterBytes.length && beforeBytes.equals(afterBytes);
 
     if (!afterBytes || unchanged) {
-      // Fallback: run without -o so Tauri writes directly into src-tauri/gen/android/app/src/main/res
       console.log('[android-config] Re-running tauri icon targeting project resources directly...');
       execFileSync(npxCmd, ['tauri', 'icon', tmpManifest], {
         cwd: ROOT,
@@ -118,7 +144,566 @@ function writeNetworkSecurityConfig() {
 }
 
 // ---------------------------------------------------------------------------
-// 3. Patch AndroidManifest.xml
+// 3. Write built-in GeckoView WebExtension for instant HttpOnly cf_clearance capture
+// ---------------------------------------------------------------------------
+function writeGeckoWebExtension() {
+  const extDir = path.join(ASSETS_DIR, 'gecko-cf-ext');
+  fs.mkdirSync(extDir, { recursive: true });
+
+  const manifest = {
+    manifest_version: 2,
+    name: 'PaheFlow Cloudflare Sync',
+    version: '1.0.0',
+    browser_specific_settings: {
+      gecko: {
+        id: 'paheflow-cf@paheflow.app',
+      },
+    },
+    permissions: ['cookies', 'geckoViewAddons', 'nativeMessaging', '<all_urls>'],
+    background: {
+      scripts: ['background.js'],
+    },
+  };
+
+  const backgroundJs = `
+(function () {
+  var lastSent = "";
+
+  function isAnimePaheDomain(domain) {
+    return typeof domain === "string" && domain.toLowerCase().indexOf("animepahe") !== -1;
+  }
+
+  function sendClearance(cookie) {
+    if (!cookie || !cookie.value || cookie.value === lastSent) return;
+    lastSent = cookie.value;
+    try {
+      browser.runtime.sendNativeMessage("paheflow_cf", {
+        cf: cookie.value,
+        ua: navigator.userAgent || "",
+        domain: cookie.domain || "animepahe.pw"
+      }).catch(function () {});
+    } catch (_err) {}
+  }
+
+  function pollCookies() {
+    try {
+      browser.cookies.getAll({ name: "cf_clearance" }).then(function (list) {
+        if (!Array.isArray(list)) return;
+        for (var i = 0; i < list.length; i++) {
+          if (isAnimePaheDomain(list[i].domain) && list[i].value) {
+            sendClearance(list[i]);
+            return;
+          }
+        }
+      }).catch(function () {});
+    } catch (_err) {}
+  }
+
+  try {
+    browser.cookies.onChanged.addListener(function (changeInfo) {
+      if (!changeInfo || changeInfo.removed || !changeInfo.cookie) return;
+      var c = changeInfo.cookie;
+      if (c.name === "cf_clearance" && isAnimePaheDomain(c.domain)) {
+        sendClearance(c);
+      }
+    });
+  } catch (_err) {}
+
+  setInterval(pollCookies, 1000);
+  pollCookies();
+})();
+`.trimStart();
+
+  fs.writeFileSync(path.join(extDir, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf8');
+  fs.writeFileSync(path.join(extDir, 'background.js'), backgroundJs, 'utf8');
+  console.log(`[android-config] Wrote built-in GeckoView extension in ${path.relative(ROOT, extDir)}`);
+}
+
+// ---------------------------------------------------------------------------
+// 4. Write native Kotlin GeckoSolverActivity.kt & MainActivity.kt (AndroidBridge)
+// ---------------------------------------------------------------------------
+function writeKotlinSources() {
+  const pkgRel = APP_PACKAGE.split('.').join(path.sep);
+  const javaDir = path.join(MAIN_DIR, 'java', pkgRel);
+  fs.mkdirSync(javaDir, { recursive: true });
+
+  const geckoSolverKt = `package ${APP_PACKAGE}
+
+import android.app.Activity
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import android.graphics.Color
+import android.graphics.Typeface
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.ViewGroup
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.TextView
+import androidx.appcompat.app.AppCompatActivity
+import org.json.JSONObject
+import org.mozilla.geckoview.GeckoResult
+import org.mozilla.geckoview.GeckoRuntime
+import org.mozilla.geckoview.GeckoRuntimeSettings
+import org.mozilla.geckoview.GeckoSession
+import org.mozilla.geckoview.GeckoSessionSettings
+import org.mozilla.geckoview.GeckoView
+import org.mozilla.geckoview.StorageController
+import org.mozilla.geckoview.WebExtension
+import java.io.File
+import java.io.OutputStreamWriter
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.atomic.AtomicBoolean
+
+object GeckoRuntimeHolder {
+    @Volatile
+    private var runtime: GeckoRuntime? = null
+
+    fun getOrCreate(context: Context): GeckoRuntime {
+        return runtime ?: synchronized(this) {
+            runtime ?: run {
+                val settings = GeckoRuntimeSettings.Builder()
+                    .javaScriptEnabled(true)
+                    .consoleOutput(false)
+                    .build()
+                GeckoRuntime.create(context.applicationContext, settings).also {
+                    runtime = it
+                }
+            }
+        }
+    }
+}
+
+class GeckoSolverActivity : AppCompatActivity() {
+
+    companion object {
+        private const val TAG = "PaheFlowGecko"
+        const val EXTRA_API_BASE = "api_base"
+        const val EXTRA_APP_TOKEN = "app_token"
+        private const val TARGET_URL = "https://animepahe.pw/"
+        private const val EXT_URI = "resource://android/assets/gecko-cf-ext/"
+        private const val EXT_ID = "paheflow-cf@paheflow.app"
+        private const val NATIVE_APP = "paheflow_cf"
+        private const val DEFAULT_GECKO_UA =
+            "Mozilla/5.0 (Android 14; Mobile; rv:137.0) Gecko/137.0 Firefox/137.0"
+    }
+
+    private lateinit var geckoView: GeckoView
+    private lateinit var statusView: TextView
+    private var session: GeckoSession? = null
+    private var apiBase: String = ""
+    private var appToken: String = ""
+    private var initialCookie: String = ""
+    private val synced = AtomicBoolean(false)
+    private val handler = Handler(Looper.getMainLooper())
+    private var pollRunnable: Runnable? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        apiBase = intent.getStringExtra(EXTRA_API_BASE)?.trim().orEmpty().trimEnd('/')
+        appToken = intent.getStringExtra(EXTRA_APP_TOKEN)?.trim().orEmpty()
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#0F0D1A"))
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#16122B"))
+            val padH = dp(14)
+            val padV = dp(10)
+            setPadding(padH, padV + statusBarPaddingTop(), padH, padV)
+        }
+
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        val titleView = TextView(this).apply {
+            text = "PaheFlow · Built-in Gecko Verification"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            typeface = Typeface.DEFAULT_BOLD
+        }
+
+        statusView = TextView(this).apply {
+            text = "Complete the Cloudflare check below — closes automatically once verified."
+            setTextColor(Color.parseColor("#B4AFCE"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        }
+
+        titleCol.addView(titleView)
+        titleCol.addView(statusView)
+
+        val reloadBtn = Button(this).apply {
+            text = "Reload"
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#2A2447"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            setOnClickListener {
+                statusView.text = "Reloading animepahe.pw…"
+                session?.loadUri(TARGET_URL)
+            }
+        }
+
+        val closeBtn = Button(this).apply {
+            text = "Close"
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#3B2242"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            setOnClickListener {
+                setResult(Activity.RESULT_CANCELED)
+                finish()
+            }
+        }
+
+        val btnLp = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            dp(36)
+        ).apply {
+            marginStart = dp(8)
+        }
+
+        header.addView(titleCol)
+        header.addView(reloadBtn, btnLp)
+        header.addView(closeBtn, btnLp)
+
+        geckoView = GeckoView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        }
+
+        root.addView(header)
+        root.addView(geckoView)
+        setContentView(root)
+
+        initialCookie = readCookieFromGeckoSqlite().orEmpty()
+
+        val runtime = GeckoRuntimeHolder.getOrCreate(this)
+        try {
+            runtime.storageController.clearDataFromHost(
+                "animepahe.pw",
+                StorageController.ClearFlags.COOKIES
+            )
+        } catch (err: Throwable) {
+            Log.w(TAG, "Could not clear previous animepahe cookies", err)
+        }
+
+        val sessionSettings = GeckoSessionSettings.Builder()
+            .usePrivateMode(false)
+            .build()
+        val geckoSession = GeckoSession(sessionSettings)
+        geckoSession.open(runtime)
+        geckoView.setSession(geckoSession)
+        session = geckoSession
+
+        installCookieExtension(runtime)
+        geckoSession.loadUri(TARGET_URL)
+        startSqliteFallbackPoller()
+    }
+
+    private fun installCookieExtension(runtime: GeckoRuntime) {
+        runtime.webExtensionController
+            .ensureBuiltIn(EXT_URI, EXT_ID)
+            .accept(
+                { ext ->
+                    if (ext != null) {
+                        val delegate = object : WebExtension.MessageDelegate {
+                            override fun onMessage(
+                                nativeApp: String,
+                                message: Any,
+                                sender: WebExtension.MessageSender
+                            ): GeckoResult<Any>? {
+                                handleExtensionMessage(message)
+                                return null
+                            }
+                        }
+                        ext.setMessageDelegate(delegate, NATIVE_APP)
+                    }
+                },
+                { err ->
+                    Log.w(TAG, "Built-in GeckoView extension registration failed", err)
+                }
+            )
+    }
+
+    private fun handleExtensionMessage(message: Any) {
+        var cf = ""
+        var ua = ""
+        when (message) {
+            is JSONObject -> {
+                cf = message.optString("cf", "").trim()
+                ua = message.optString("ua", "").trim()
+            }
+            is Map<*, *> -> {
+                cf = (message["cf"] as? String)?.trim().orEmpty()
+                ua = (message["ua"] as? String)?.trim().orEmpty()
+            }
+        }
+        if (cf.isNotEmpty() && cf != initialCookie) {
+            syncAndFinish(cf, ua.ifEmpty { DEFAULT_GECKO_UA })
+        }
+    }
+
+    private fun startSqliteFallbackPoller() {
+        val task = object : Runnable {
+            override fun run() {
+                if (synced.get() || isFinishing || isDestroyed) return
+                Thread {
+                    val found = readCookieFromGeckoSqlite()
+                    if (!found.isNullOrEmpty() && found != initialCookie) {
+                        syncAndFinish(found, DEFAULT_GECKO_UA)
+                    }
+                }.start()
+                handler.postDelayed(this, 2000L)
+            }
+        }
+        pollRunnable = task
+        handler.postDelayed(task, 2500L)
+    }
+
+    private fun readCookieFromGeckoSqlite(): String? {
+        val mozillaDir = File(filesDir, "mozilla")
+        if (!mozillaDir.exists()) return null
+        val candidates = mozillaDir.walkTopDown()
+            .maxDepth(3)
+            .filter { it.isFile && it.name == "cookies.sqlite" }
+            .toList()
+        for (dbFile in candidates) {
+            var db: SQLiteDatabase? = null
+            try {
+                db = SQLiteDatabase.openDatabase(
+                    dbFile.absolutePath,
+                    null,
+                    SQLiteDatabase.OPEN_READONLY
+                )
+                db.rawQuery(
+                    "SELECT value FROM moz_cookies WHERE name = 'cf_clearance' AND host LIKE '%animepahe%' ORDER BY lastAccessed DESC LIMIT 1",
+                    null
+                ).use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val value = cursor.getString(0)?.trim().orEmpty()
+                        if (value.isNotEmpty()) return value
+                    }
+                }
+            } catch (_err: Throwable) {
+                // Profile database may still be initializing or locked
+            } finally {
+                try {
+                    db?.close()
+                } catch (_err: Throwable) {
+                }
+            }
+        }
+        return null
+    }
+
+    private fun syncAndFinish(cf: String, ua: String) {
+        if (!synced.compareAndSet(false, true)) return
+        runOnUiThread {
+            statusView.text = "Cloudflare verified! Saving clearance to PaheFlow…"
+        }
+
+        if (apiBase.isEmpty()) {
+            runOnUiThread {
+                setResult(Activity.RESULT_OK)
+                finish()
+            }
+            return
+        }
+
+        Thread {
+            var ok = false
+            try {
+                val url = URL("$apiBase/api/sync-credentials")
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 8000
+                    readTimeout = 8000
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json")
+                    if (appToken.isNotEmpty()) {
+                        setRequestProperty("X-App-Token", appToken)
+                    }
+                }
+                val payload = JSONObject().apply {
+                    put("cf", cf)
+                    put("ua", ua)
+                }.toString()
+                OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
+                    writer.write(payload)
+                    writer.flush()
+                }
+                ok = conn.responseCode in 200..299
+                conn.disconnect()
+            } catch (err: Throwable) {
+                Log.e(TAG, "Failed syncing cf_clearance to local backend", err)
+            }
+
+            runOnUiThread {
+                if (ok) {
+                    setResult(Activity.RESULT_OK)
+                    finish()
+                } else {
+                    synced.set(false)
+                    statusView.text = "Captured cookie, but local sync failed. Tap Reload to retry."
+                }
+            }
+        }.start()
+    }
+
+    private fun dp(value: Int): Int {
+        return TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP,
+            value.toFloat(),
+            resources.displayMetrics
+        ).toInt()
+    }
+
+    private fun statusBarPaddingTop(): Int {
+        val resId = resources.getIdentifier("status_bar_height", "dimen", "android")
+        return if (resId > 0) resources.getDimensionPixelSize(resId) else dp(24)
+    }
+
+    override fun onDestroy() {
+        pollRunnable?.let { handler.removeCallbacks(it) }
+        pollRunnable = null
+        try {
+            geckoView.releaseSession()
+        } catch (_err: Throwable) {
+        }
+        try {
+            session?.close()
+        } catch (_err: Throwable) {
+        }
+        session = null
+        super.onDestroy()
+    }
+}
+`;
+
+  const mainActivityKt = `package ${APP_PACKAGE}
+
+import android.app.Activity
+import android.content.Intent
+import android.net.Uri
+import android.webkit.JavascriptInterface
+import android.webkit.WebView
+import androidx.activity.result.contract.ActivityResultContracts
+
+class MainActivity : TauriActivity() {
+
+    private var appWebView: WebView? = null
+
+    private val geckoSolverLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val eventName = if (result.resultCode == Activity.RESULT_OK) {
+            "animepahe-cookie-synced"
+        } else {
+            "animepahe-solver-closed"
+        }
+        runOnUiThread {
+            appWebView?.evaluateJavascript(
+                "window.dispatchEvent(new Event('$eventName'));",
+                null
+            )
+        }
+    }
+
+    override fun onWebViewCreate(webView: WebView) {
+        super.onWebViewCreate(webView)
+        appWebView = webView
+        webView.addJavascriptInterface(AndroidBridgeInterface(this), "AndroidBridge")
+    }
+
+    internal fun launchGeckoSolver(apiBaseArg: String?, appTokenArg: String?) {
+        runOnUiThread {
+            val wv = appWebView
+            val baseFromUrl = try {
+                val parsed = Uri.parse(wv?.url ?: "")
+                if (!parsed.scheme.isNullOrEmpty() && !parsed.host.isNullOrEmpty()) {
+                    val portPart = if (parsed.port > 0) ":\${parsed.port}" else ""
+                    "\${parsed.scheme}://\${parsed.host}$portPart"
+                } else {
+                    ""
+                }
+            } catch (_err: Throwable) {
+                ""
+            }
+            val resolvedBase = apiBaseArg?.trim().takeIf { !it.isNullOrEmpty() } ?: baseFromUrl
+            val explicitToken = appTokenArg?.trim().orEmpty()
+
+            if (explicitToken.isNotEmpty() || wv == null) {
+                startGeckoSolverActivity(resolvedBase, explicitToken)
+            } else {
+                wv.evaluateJavascript(
+                    "(document.querySelector('meta[name=app-token]')||{}).content||''"
+                ) { raw ->
+                    val token = (raw ?: "").trim().trim('"')
+                    startGeckoSolverActivity(resolvedBase, token)
+                }
+            }
+        }
+    }
+
+    private fun startGeckoSolverActivity(apiBase: String, appToken: String) {
+        val intent = Intent(this, GeckoSolverActivity::class.java).apply {
+            putExtra(GeckoSolverActivity.EXTRA_API_BASE, apiBase)
+            putExtra(GeckoSolverActivity.EXTRA_APP_TOKEN, appToken)
+        }
+        geckoSolverLauncher.launch(intent)
+    }
+
+    class AndroidBridgeInterface(private val activity: MainActivity) {
+        @JavascriptInterface
+        fun hasInbuiltGecko(): Boolean = true
+
+        @JavascriptInterface
+        fun openGeckoViewSolver() {
+            activity.launchGeckoSolver(null, null)
+        }
+
+        @JavascriptInterface
+        fun openGeckoViewSolverWithAuth(apiBase: String, appToken: String) {
+            activity.launchGeckoSolver(apiBase, appToken)
+        }
+
+        @JavascriptInterface
+        fun openCloudflareSolver() {
+            activity.launchGeckoSolver(null, null)
+        }
+    }
+}
+`;
+
+  fs.writeFileSync(path.join(javaDir, 'GeckoSolverActivity.kt'), geckoSolverKt, 'utf8');
+  fs.writeFileSync(path.join(javaDir, 'MainActivity.kt'), mainActivityKt, 'utf8');
+  console.log(`[android-config] Wrote GeckoSolverActivity.kt & MainActivity.kt in ${path.relative(ROOT, javaDir)}`);
+}
+
+// ---------------------------------------------------------------------------
+// 5. Patch AndroidManifest.xml
 // ---------------------------------------------------------------------------
 function ensureApplicationAttr(manifest, attrName, attrValue) {
   const appOpenRe = /<application\b([^>]*)>/;
@@ -156,18 +741,48 @@ function patchAndroidManifest() {
     '@xml/network_security_config',
   );
   manifest = ensureApplicationAttr(manifest, 'android:extractNativeLibs', 'true');
+
+  if (!manifest.includes('GeckoSolverActivity')) {
+    const activityDecl = `        <activity
+            android:name=".GeckoSolverActivity"
+            android:exported="false"
+            android:theme="@style/Theme.AppCompat.NoActionBar"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
+    </application>`;
+    manifest = manifest.replace(/<\/application>/, activityDecl);
+  }
+
   fs.writeFileSync(MANIFEST_PATH, manifest, 'utf8');
   console.log(`[android-config] Patched ${path.relative(ROOT, MANIFEST_PATH)}`);
 }
 
 // ---------------------------------------------------------------------------
-// 4. Patch app/build.gradle.kts
+// 6. Patch Gradle files (Mozilla Maven repo + GeckoView Omni + Java 17 + packaging)
 // ---------------------------------------------------------------------------
-function patchBuildGradle() {
-  if (!fs.existsSync(GRADLE_PATH)) {
-    throw new Error(`Missing ${GRADLE_PATH}`);
+function addMozillaMavenToGradle(filePath, isKts) {
+  if (!fs.existsSync(filePath)) return;
+  let content = fs.readFileSync(filePath, 'utf8');
+  if (content.includes('maven.mozilla.org')) return;
+  const mavenLine = isKts
+    ? `        maven { url = uri("${MOZILLA_MAVEN_URL}") }`
+    : `        maven { url "${MOZILLA_MAVEN_URL}" }`;
+
+  if (content.includes('mavenCentral()')) {
+    content = content.replace(/mavenCentral\(\)/g, `mavenCentral()\n${mavenLine}`);
+    fs.writeFileSync(filePath, content, 'utf8');
+    console.log(`[android-config] Added Mozilla Maven repo to ${path.relative(ROOT, filePath)}`);
   }
-  let gradle = fs.readFileSync(GRADLE_PATH, 'utf8');
+}
+
+function patchBuildGradle() {
+  addMozillaMavenToGradle(ROOT_GRADLE_PATH, true);
+  addMozillaMavenToGradle(SETTINGS_GRADLE_PATH, false);
+  addMozillaMavenToGradle(SETTINGS_GRADLE_KTS_PATH, true);
+
+  if (!fs.existsSync(APP_GRADLE_PATH)) {
+    throw new Error(`Missing ${APP_GRADLE_PATH}`);
+  }
+  let gradle = fs.readFileSync(APP_GRADLE_PATH, 'utf8');
 
   // Ensure cleartext traffic placeholder is always "true" (even in release builds)
   gradle = gradle.replace(
@@ -175,7 +790,6 @@ function patchBuildGradle() {
     'manifestPlaceholders["usesCleartextTraffic"] = "true"',
   );
 
-  // If defaultConfig does not set usesCleartextTraffic, add it
   if (!gradle.includes('manifestPlaceholders["usesCleartextTraffic"]')) {
     gradle = gradle.replace(
       /defaultConfig\s*\{/,
@@ -183,8 +797,20 @@ function patchBuildGradle() {
     );
   }
 
-  // Disable R8 minification in release so Tauri Kotlin/JNI bridge classes are preserved
+  // Disable R8 minification in release so Tauri & GeckoView Kotlin/JNI bridge classes are preserved
   gradle = gradle.replace(/isMinifyEnabled\s*=\s*true/g, 'isMinifyEnabled = false');
+
+  // Ensure Java 17 compatibility required by Mozilla GeckoView
+  gradle = gradle.replace(/JavaVersion\.VERSION_1_8/g, 'JavaVersion.VERSION_17');
+  gradle = gradle.replace(/JavaVersion\.VERSION_11/g, 'JavaVersion.VERSION_17');
+  gradle = gradle.replace(/jvmTarget\s*=\s*"1\.8"/g, 'jvmTarget = "17"');
+  gradle = gradle.replace(/jvmTarget\s*=\s*"11"/g, 'jvmTarget = "17"');
+  if (!gradle.includes('compileOptions')) {
+    gradle = gradle.replace(
+      /android\s*\{/,
+      `android {\n    compileOptions {\n        sourceCompatibility = JavaVersion.VERSION_17\n        targetCompatibility = JavaVersion.VERSION_17\n    }`,
+    );
+  }
 
   // Enable legacy JNI packaging for Android 15+ 16KB page compatibility with NDK 26
   if (!gradle.includes('useLegacyPackaging')) {
@@ -194,12 +820,22 @@ function patchBuildGradle() {
     );
   }
 
-  fs.writeFileSync(GRADLE_PATH, gradle, 'utf8');
-  console.log(`[android-config] Patched ${path.relative(ROOT, GRADLE_PATH)}`);
+  // Add Mozilla GeckoView universal Omni AAR dependency
+  if (!gradle.includes('org.mozilla.geckoview')) {
+    gradle = gradle.replace(
+      /dependencies\s*\{/,
+      `dependencies {\n    implementation("${GECKOVIEW_ARTIFACT}")`,
+    );
+  }
+
+  fs.writeFileSync(APP_GRADLE_PATH, gradle, 'utf8');
+  console.log(`[android-config] Patched ${path.relative(ROOT, APP_GRADLE_PATH)} with ${GECKOVIEW_ARTIFACT}`);
 }
 
 configureAndroidIcons();
 writeNetworkSecurityConfig();
+writeGeckoWebExtension();
+writeKotlinSources();
 patchAndroidManifest();
 patchBuildGradle();
-console.log('[android-config] Android project configuration complete.');
+console.log('[android-config] Android project configuration complete (with inbuilt GeckoView solver).');

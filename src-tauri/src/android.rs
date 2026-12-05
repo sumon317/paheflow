@@ -35,7 +35,7 @@ pub async fn android_webview_fetch(
     let mut req = client.get(url);
 
     let effective_ua = if ua.trim().is_empty() {
-        "Mozilla/5.0 (Android 14; Mobile; rv:133.0) Gecko/133.0 Firefox/133.0"
+        "Mozilla/5.0 (Android 14; Mobile; rv:137.0) Gecko/137.0 Firefox/137.0"
     } else {
         ua.trim()
     };
@@ -49,12 +49,20 @@ pub async fn android_webview_fetch(
                 reqwest::header::ACCEPT,
                 "application/json, text/javascript, */*; q=0.01",
             )
-            .header("X-Requested-With", "XMLHttpRequest");
+            .header("X-Requested-With", "XMLHttpRequest")
+            .header("Sec-Fetch-Dest", "empty")
+            .header("Sec-Fetch-Mode", "cors")
+            .header("Sec-Fetch-Site", "same-origin");
     } else {
-        req = req.header(
-            reqwest::header::ACCEPT,
-            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        );
+        req = req
+            .header(
+                reqwest::header::ACCEPT,
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            )
+            .header("Sec-Fetch-Dest", "document")
+            .header("Sec-Fetch-Mode", "navigate")
+            .header("Sec-Fetch-Site", "none")
+            .header("Sec-Fetch-User", "?1");
     }
 
     let cookie_hdr = format_cookie_header(cf_cookie);

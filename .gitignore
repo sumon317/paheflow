@@ -44,4 +44,6 @@ downloads/
 release-assets/
 src-tauri/bin/*.exe
 src-tauri/bin/*.dll
+src-tauri/firefox/*
+!src-tauri/firefox/.gitkeep
 

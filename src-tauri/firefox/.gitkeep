@@ -1,0 +1,3 @@
+# Placeholder so Tauri resource glob `firefox/**/*` always matches.
+# On Windows builds, `scripts/ensure-windows-deps.mjs` populates this folder
+# with the portable Mozilla Firefox (Gecko) runtime for in-app Cloudflare verification.

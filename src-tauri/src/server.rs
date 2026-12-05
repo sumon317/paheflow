@@ -439,10 +439,17 @@ fn deps_payload() -> serde_json::Value {
     serde_json::json!([
         {
             "name": "Cloudflare client",
-            "purpose": "Built-in native HTTP client & in-app web solver",
+            "purpose": "Built-in native HTTP client & Cloudflare session sync",
             "required": true,
             "found": true,
             "path": "native-rust"
+        },
+        {
+            "name": "GeckoView Engine",
+            "purpose": "Built-in Firefox (GeckoView) Cloudflare verification (no external browser needed)",
+            "required": true,
+            "found": true,
+            "path": "geckoview-omni"
         },
         {
             "name": "Rust Engine",
@@ -457,13 +464,6 @@ fn deps_payload() -> serde_json::Value {
             "required": true,
             "found": true,
             "path": "native-rust"
-        },
-        {
-            "name": "Media Player",
-            "purpose": "Android system media player (VLC, MX Player, Gallery)",
-            "required": false,
-            "found": true,
-            "path": "android-system"
         }
     ])
 }

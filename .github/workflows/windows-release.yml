@@ -45,7 +45,7 @@ jobs:
           npm install --no-package-lock
           npm run build
 
-      - name: Bundle Windows runtime binaries (curl-impersonate, ffmpeg, mpv)
+      - name: Bundle Windows runtime binaries & Gecko engine (curl-impersonate, ffmpeg, mpv, firefox)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: pwsh
@@ -53,6 +53,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           node scripts/ensure-windows-deps.mjs
           Get-ChildItem "src-tauri/bin" -File | Format-Table Name, Length
+          Get-ChildItem "src-tauri/firefox" -File | Select-Object -First 15 | Format-Table Name, Length
 
       - name: Build pure-Rust Tauri v2 Windows .exe (NSIS) and .msi (WiX) installers
         env:
@@ -63,7 +64,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          foreach ($bin in @('curl-impersonate.exe', 'ffmpeg.exe', 'mpv.exe')) {
+          foreach ($bin in @('curl-impersonate.exe', 'ffmpeg.exe', 'mpv.exe', 'firefox.exe')) {
             $pattern = [regex]::Escape($bin)
             $nsisHit = Get-ChildItem "src-tauri/target/release/nsis" -Recurse -File -ErrorAction SilentlyContinue | Select-String -Pattern $pattern
             $wixHit = Get-ChildItem "src-tauri/target/release/wix" -Recurse -File -ErrorAction SilentlyContinue | Select-String -Pattern $pattern
