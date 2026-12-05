@@ -76,5 +76,11 @@ fn main() {
     fs::write(out_dir.join("dist_assets.rs"), generated)
         .expect("failed to write embedded dist_assets.rs");
 
+    // Ensure optional Windows-only resource directories exist before Tauri
+    // validates `bundle.resources` (empty directories are skipped cleanly by
+    // Tauri's directory walker on Linux/Android/macOS CI runners).
+    let _ = fs::create_dir_all(manifest_dir.join("bin"));
+    let _ = fs::create_dir_all(manifest_dir.join("firefox"));
+
     tauri_build::build();
 }

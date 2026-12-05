@@ -68,11 +68,19 @@ jobs:
             $pattern = [regex]::Escape($bin)
             $nsisHit = Get-ChildItem "src-tauri/target/release/nsis" -Recurse -File -ErrorAction SilentlyContinue | Select-String -Pattern $pattern
             $wixHit = Get-ChildItem "src-tauri/target/release/wix" -Recurse -File -ErrorAction SilentlyContinue | Select-String -Pattern $pattern
-            if (-not $nsisHit -and -not $wixHit) {
-              throw "$bin was NOT included in NSIS or WiX installer manifests!"
+            if (-not $nsisHit) {
+              throw "$bin was NOT included in NSIS installer manifest!"
             }
-            Write-Host "Confirmed $bin bundled into Windows installers."
+            if (-not $wixHit) {
+              throw "$bin was NOT included in WiX installer manifest!"
+            }
+            Write-Host "Confirmed $bin bundled into both NSIS and WiX installers."
           }
+          $wixBrowserHit = Get-ChildItem "src-tauri/target/release/wix" -Recurse -File -ErrorAction SilentlyContinue | Select-String -Pattern 'browser[\\/]omni\.ja'
+          if (-not $wixBrowserHit) {
+            throw "Firefox browser\omni.ja subdirectory was NOT preserved in WiX manifest!"
+          }
+          Write-Host "Confirmed Firefox subdirectory structure preserved in WiX manifest."
 
       - name: Collect Windows installers & generate SHA256 checksums
         id: package

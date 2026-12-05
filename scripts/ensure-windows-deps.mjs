@@ -24,12 +24,12 @@ const SHINCHIRO_LATEST_API = 'https://api.github.com/repos/shinchiro/mpv-winbuil
 const GYAN_FFMPEG_ZIP = 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip';
 const FIREFOX_WIN64_URL = 'https://download.mozilla.org/?product=firefox-latest-ssl&os=win64&lang=en-US';
 
+fs.mkdirSync(binDir, { recursive: true });
+fs.mkdirSync(firefoxDir, { recursive: true });
+
 if (process.platform !== 'win32') {
   process.exit(0);
 }
-
-fs.mkdirSync(binDir, { recursive: true });
-fs.mkdirSync(firefoxDir, { recursive: true });
 
 function githubHeaders() {
   const headers = {
