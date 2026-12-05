@@ -861,16 +861,44 @@ function patchBuildGradle() {
   // Disable R8 minification in release so Tauri & GeckoView Kotlin/JNI bridge classes are preserved
   gradle = gradle.replace(/isMinifyEnabled\s*=\s*true/g, 'isMinifyEnabled = false');
 
-  // Ensure Java 17 compatibility required by Mozilla GeckoView
+  // Ensure Java 17 / Kotlin 17 compatibility required by Mozilla GeckoView.
+  //
+  // Tauri v2.13 emits the modern Kotlin Gradle DSL enum-constant spelling
+  //   `jvmTarget = JvmTarget.JVM_1_8`
+  // (with `import org.jetbrains.kotlin.gradle.dsl.JvmTarget` at the top), not the
+  // legacy string-literal `jvmTarget = "1.8"`. Only the Java constants were being
+  // rewritten, so the Kotlin task silently stayed on 1.8 while the Java task moved
+  // to 17 and Gradle aborted with:
+  //   "Inconsistent JVM Target Compatibility Between Java and Kotlin Tasks"
+  // Normalize every spelling so Java and Kotlin always agree.
   gradle = gradle.replace(/JavaVersion\.VERSION_1_8/g, 'JavaVersion.VERSION_17');
   gradle = gradle.replace(/JavaVersion\.VERSION_11/g, 'JavaVersion.VERSION_17');
+  gradle = gradle.replace(
+    /jvmTarget\s*=\s*(?:org\.jetbrains\.kotlin\.gradle\.dsl\.)?JvmTarget\.JVM_1_8\b/g,
+    'jvmTarget = JvmTarget.JVM_17',
+  );
+  gradle = gradle.replace(
+    /jvmTarget\s*=\s*(?:org\.jetbrains\.kotlin\.gradle\.dsl\.)?JvmTarget\.JVM_11\b/g,
+    'jvmTarget = JvmTarget.JVM_17',
+  );
   gradle = gradle.replace(/jvmTarget\s*=\s*"1\.8"/g, 'jvmTarget = "17"');
   gradle = gradle.replace(/jvmTarget\s*=\s*"11"/g, 'jvmTarget = "17"');
+
   if (!gradle.includes('compileOptions')) {
     gradle = gradle.replace(
       /android\s*\{/,
       `android {\n    compileOptions {\n        sourceCompatibility = JavaVersion.VERSION_17\n        targetCompatibility = JavaVersion.VERSION_17\n    }`,
     );
+  }
+
+  // Safety net: some templates ship no Kotlin target block at all, which leaves
+  // the Kotlin plugin on its 1.8 default. Append one using the imported enum so
+  // it resolves regardless of the template's shape.
+  if (!/\bjvmTarget\b/.test(gradle)) {
+    if (!gradle.includes('import org.jetbrains.kotlin.gradle.dsl.JvmTarget')) {
+      gradle += `\n\nimport org.jetbrains.kotlin.gradle.dsl.JvmTarget\n`;
+    }
+    gradle += `\n\nkotlin {\n    compilerOptions {\n        jvmTarget = JvmTarget.JVM_17\n    }\n}\n`;
   }
 
   // Enable legacy JNI packaging for Android 15+ 16KB page compatibility with NDK 26
