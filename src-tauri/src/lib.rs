@@ -92,6 +92,7 @@ fn configure_runtime_paths(app: &AppHandle) {
                 || bundled.join("bin").join("curl-impersonate.exe").is_file()
                 || bundled.join("bin").join("ffmpeg.exe").is_file()
                 || bundled.join("bin").join("mpv.exe").is_file()
+                || bundled.join("firefox").join("firefox.exe").is_file()
             {
                 std::env::set_var("ANIMEPAHE_GUI_RESOURCES", &bundled);
             }

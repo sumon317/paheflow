@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 /**
  * Ensures all Windows runtime dependencies are downloaded into `src-tauri/bin/`
- * before Tauri bundles them into `<install_dir>/app-bundle/bin/`:
+ * and `src-tauri/firefox/` before Tauri bundles them into `<install_dir>/app-bundle/`:
  *   - curl-impersonate.exe (TLS/HTTP2 browser impersonation for Cloudflare)
  *   - ffmpeg.exe           (fallback stream remuxer)
- *   - mpv.exe (+ DLLs)     (external playlist/video player)
+ *   - mpv.exe (+ DLLs)     (optional external media player)
+ *   - firefox/ (Gecko)     (built-in Firefox/Gecko engine for Cloudflare verification)
  */
 import fs from 'node:fs';
 import os from 'node:os';
@@ -15,17 +16,20 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
 const binDir = path.join(repoRoot, 'src-tauri', 'bin');
+const firefoxDir = path.join(repoRoot, 'src-tauri', 'firefox');
 
 const CURL_IMPERSONATE_VERSION = 'v2.3.3';
 const CURL_IMPERSONATE_URL = `https://github.com/lexiforest/curl-impersonate/releases/download/${CURL_IMPERSONATE_VERSION}/curl-impersonate-${CURL_IMPERSONATE_VERSION}.x86_64-win32.tar.gz`;
 const SHINCHIRO_LATEST_API = 'https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest';
 const GYAN_FFMPEG_ZIP = 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip';
+const FIREFOX_WIN64_URL = 'https://download.mozilla.org/?product=firefox-latest-ssl&os=win64&lang=en-US';
 
 if (process.platform !== 'win32') {
   process.exit(0);
 }
 
 fs.mkdirSync(binDir, { recursive: true });
+fs.mkdirSync(firefoxDir, { recursive: true });
 
 function githubHeaders() {
   const headers = {
@@ -256,7 +260,88 @@ async function ensureMpv() {
   }
 }
 
+const FIREFOX_SKIP_NAMES = new Set([
+  'updater.exe',
+  'updater.ini',
+  'update-settings.ini',
+  'maintenanceservice.exe',
+  'maintenanceservice_installer.exe',
+  'crashreporter.exe',
+  'crashreporter.ini',
+  'minidump-analyzer.exe',
+  'pingsender.exe',
+  'default-browser-agent.exe',
+  'uninstall',
+]);
+
+function copyFilteredDir(srcDir, dstDir) {
+  fs.mkdirSync(dstDir, { recursive: true });
+  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    if (FIREFOX_SKIP_NAMES.has(entry.name.toLowerCase())) continue;
+    const src = path.join(srcDir, entry.name);
+    const dst = path.join(dstDir, entry.name);
+    if (entry.isDirectory()) {
+      copyFilteredDir(src, dst);
+    } else if (entry.isFile()) {
+      fs.copyFileSync(src, dst);
+    }
+  }
+}
+
+async function ensureFirefoxGecko() {
+  const targetExe = path.join(firefoxDir, 'firefox.exe');
+  const targetXul = path.join(firefoxDir, 'xul.dll');
+  if (
+    fs.existsSync(targetExe) &&
+    fs.existsSync(targetXul) &&
+    fs.statSync(targetXul).size > 20_000_000
+  ) {
+    console.log(
+      `[ensure-windows-deps] Using existing bundled Firefox Gecko runtime (${fs.statSync(targetXul).size} bytes xul.dll)`,
+    );
+    return;
+  }
+
+  const sevenZip = find7zBinary();
+  if (!sevenZip) {
+    throw new Error('7-Zip (7z.exe) is required to extract the bundled Mozilla Firefox Gecko runtime');
+  }
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'paheflow-firefox-gecko-'));
+  try {
+    const setupPath = path.join(tmpDir, 'firefox-setup.exe');
+    await downloadFile(FIREFOX_WIN64_URL, setupPath);
+    const extractDir = path.join(tmpDir, 'extracted');
+    fs.mkdirSync(extractDir, { recursive: true });
+    execFileSync(sevenZip, ['x', '-y', `-o${extractDir}`, setupPath], { stdio: 'inherit' });
+
+    const extractedExe = findFileRecursive(extractDir, 'firefox.exe');
+    if (!extractedExe) {
+      throw new Error('firefox.exe not found inside extracted Mozilla Firefox installer');
+    }
+    const coreDir = path.dirname(extractedExe);
+
+    // Clean any stale files in src-tauri/firefox (preserving .gitkeep)
+    for (const entry of fs.readdirSync(firefoxDir)) {
+      if (entry === '.gitkeep') continue;
+      fs.rmSync(path.join(firefoxDir, entry), { recursive: true, force: true });
+    }
+
+    copyFilteredDir(coreDir, firefoxDir);
+
+    if (!fs.existsSync(targetExe) || !fs.existsSync(targetXul)) {
+      throw new Error('Bundled Firefox Gecko runtime is incomplete (missing firefox.exe or xul.dll)');
+    }
+    console.log(
+      `[ensure-windows-deps] Bundled Firefox Gecko runtime in src-tauri/firefox/ (xul.dll: ${fs.statSync(targetXul).size} bytes)`,
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 await ensureCurlImpersonate();
 await ensureFfmpeg();
 await ensureMpv();
-console.log('[ensure-windows-deps] All Windows runtime binaries are ready in src-tauri/bin/');
+await ensureFirefoxGecko();
+console.log('[ensure-windows-deps] All Windows runtime binaries & Firefox Gecko runtime are ready.');
