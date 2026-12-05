@@ -1,4 +1,5 @@
 import {
+  BarChart3,
   Compass,
   Download,
   Film,
@@ -17,6 +18,7 @@ import { DownloadsView } from './components/DownloadsView.tsx';
 import { EpisodesView } from './components/EpisodesView.tsx';
 import { LogDrawer } from './components/LogDrawer.tsx';
 import { SettingsView } from './components/SettingsView.tsx';
+import { StatsView } from './components/StatsView.tsx';
 import { apiGet, apiPost, formatEpisodesRange, getAppToken, isCloudflareMessage } from './lib/api.ts';
 import type {
   AudioFilter,
@@ -405,6 +407,7 @@ export default function App() {
     { id: 'browse', label: 'Browse', icon: Compass },
     { id: 'episodes', label: 'Episodes', icon: Film },
     { id: 'downloads', label: 'Downloads', icon: Download, count: job.queue.length || undefined },
+    { id: 'stats', label: 'Stats', icon: BarChart3 },
     { id: 'settings', label: 'Settings', icon: Settings },
   ];
 
@@ -412,6 +415,7 @@ export default function App() {
     browse: 'Browse',
     episodes: selectedAnime ? `Episodes / ${selectedAnime.title}` : 'Episodes',
     downloads: 'Downloads & Library',
+    stats: 'Download Statistics',
     settings: 'Settings',
   };
 
@@ -529,18 +533,20 @@ export default function App() {
               animate={{ x: 0 }}
               exit={{ x: '-100%' }}
               transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
-              className="relative z-10 flex h-full w-64 flex-col border-r border-border-subtle bg-surface"
+              className="relative z-10 flex h-full w-64 flex-col border-r border-border-subtle bg-surface pb-[env(safe-area-inset-bottom)]"
             >
-              <div className="flex h-14 items-center justify-between border-b border-border-subtle px-4">
-                <span className="font-display text-base font-bold text-ink">PaheFlow</span>
-                <button
-                  type="button"
-                  onClick={() => setMobileNavOpen(false)}
-                  aria-label="Close navigation"
-                  className="rounded-md p-1.5 text-ink-muted hover:text-ink"
-                >
-                  <X className="h-4 w-4" />
-                </button>
+              <div className="border-b border-border-subtle pt-[env(safe-area-inset-top)]">
+                <div className="flex h-14 items-center justify-between px-4">
+                  <span className="font-display text-base font-bold text-ink">PaheFlow</span>
+                  <button
+                    type="button"
+                    onClick={() => setMobileNavOpen(false)}
+                    aria-label="Close navigation"
+                    className="rounded-md p-1.5 text-ink-muted hover:text-ink"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
               </div>
               <nav className="flex-1 space-y-1 p-3">
                 {navItems.map((item) => {
@@ -579,35 +585,37 @@ export default function App() {
       {/* Main Content Viewport */}
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Clean Contextual Top Bar */}
-        <header className="sticky top-0 z-20 flex h-14 items-center justify-between gap-4 border-b border-border-subtle bg-canvas/90 px-5 backdrop-blur-md lg:h-16 lg:px-8">
-          <div className="flex min-w-0 items-center gap-3">
-            <button
-              type="button"
-              onClick={() => setMobileNavOpen(true)}
-              aria-label="Open navigation"
-              className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-border-subtle bg-surface text-ink lg:hidden"
-            >
-              <Menu className="h-4 w-4" />
-            </button>
-            <h1 className="truncate font-display text-sm font-semibold text-ink sm:text-base">
-              {pageTitle[activeTab]}
-            </h1>
-          </div>
+        <header className="sticky top-0 z-20 border-b border-border-subtle bg-canvas/90 pt-[env(safe-area-inset-top)] backdrop-blur-md">
+          <div className="flex h-14 items-center justify-between gap-4 px-5 lg:h-16 lg:px-8">
+            <div className="flex min-w-0 items-center gap-3">
+              <button
+                type="button"
+                onClick={() => setMobileNavOpen(true)}
+                aria-label="Open navigation"
+                className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-border-subtle bg-surface text-ink lg:hidden"
+              >
+                <Menu className="h-4 w-4" />
+              </button>
+              <h1 className="truncate font-display text-sm font-semibold text-ink sm:text-base">
+                {pageTitle[activeTab]}
+              </h1>
+            </div>
 
-          <div className="flex items-center gap-3 shrink-0">
-            <button
-              type="button"
-              onClick={() => setCfModalOpen(true)}
-              className="inline-flex items-center gap-2 rounded-lg border border-border-subtle bg-surface px-3.5 py-2 text-xs font-medium text-ink transition-colors hover:border-border-strong hover:bg-surface-elevated whitespace-nowrap shrink-0"
-            >
-              <Shield className={`h-3.5 w-3.5 ${config.cfConfigured ? 'text-ok' : 'text-warn'}`} />
-              {config.cfConfigured ? 'Cloudflare Ready' : 'Cloudflare Setup'}
-            </button>
+            <div className="flex items-center gap-3 shrink-0">
+              <button
+                type="button"
+                onClick={() => setCfModalOpen(true)}
+                className="inline-flex items-center gap-2 rounded-lg border border-border-subtle bg-surface px-3.5 py-2 text-xs font-medium text-ink transition-colors hover:border-border-strong hover:bg-surface-elevated whitespace-nowrap shrink-0"
+              >
+                <Shield className={`h-3.5 w-3.5 ${config.cfConfigured ? 'text-ok' : 'text-warn'}`} />
+                {config.cfConfigured ? 'Cloudflare Ready' : 'Cloudflare Setup'}
+              </button>
+            </div>
           </div>
         </header>
 
         {/* Scrollable Workspace */}
-        <main className="flex-1 overflow-y-auto px-5 py-6 lg:px-8">
+        <main className="flex-1 overflow-y-auto px-5 py-6 pb-[calc(1.5rem+env(safe-area-inset-bottom))] lg:px-8">
           <div className="mx-auto max-w-6xl">
             {/* Cloudflare Alert Banner (only shown if a live request returned a Cloudflare block) */}
             {cfBannerError && (
@@ -842,6 +850,13 @@ export default function App() {
                       }
                     }}
                     onOpenLogs={() => setLogsOpen(true)}
+                  />
+                )}
+
+                {activeTab === 'stats' && (
+                  <StatsView
+                    refreshKey={job.episodes.completed.length}
+                    onBrowse={() => setActiveTab('browse')}
                   />
                 )}
 

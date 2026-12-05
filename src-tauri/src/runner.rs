@@ -2779,6 +2779,7 @@ impl RunnerHelper {
         &self,
         slug: String,
         ep_num: String,
+        speed_tracker: Arc<EpisodeSpeedTracker>,
     ) -> (
         tokio::task::JoinHandle<()>,
         impl Fn(ProgressUpdate) + Send + Sync + Clone,
@@ -2840,6 +2841,7 @@ impl RunnerHelper {
         });
 
         let cb = move |update: ProgressUpdate| {
+            speed_tracker.record(update.speed_bps, update.percent);
             let new_pct = update.percent;
             let mut prev_bits = max_pct_bits.load(Ordering::Relaxed);
             while new_pct > f64::from_bits(prev_bits) {
@@ -3090,6 +3092,65 @@ impl RunnerHelper {
 }
 
 type EpPrefetchHandle = tokio::task::JoinHandle<Option<(Vec<PlaySource>, PlaySource, String)>>;
+
+struct EpisodeSpeedTracker {
+    started_at: std::time::Instant,
+    first_transfer_ms: AtomicU64,
+    last_transfer_ms: AtomicU64,
+    peak_bps: AtomicU64,
+    low_bps: AtomicU64,
+}
+
+impl EpisodeSpeedTracker {
+    fn new() -> Self {
+        Self {
+            started_at: std::time::Instant::now(),
+            first_transfer_ms: AtomicU64::new(u64::MAX),
+            last_transfer_ms: AtomicU64::new(0),
+            peak_bps: AtomicU64::new(0),
+            low_bps: AtomicU64::new(u64::MAX),
+        }
+    }
+
+    fn record(&self, speed_bps: f64, percent: f64) {
+        if !speed_bps.is_finite() || speed_bps < 1.0 {
+            return;
+        }
+        let bps = speed_bps as u64;
+        let now_ms = self.started_at.elapsed().as_millis() as u64;
+        let _ = self.first_transfer_ms.compare_exchange(
+            u64::MAX,
+            now_ms,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+        self.last_transfer_ms.fetch_max(now_ms, Ordering::Relaxed);
+        self.peak_bps.fetch_max(bps, Ordering::Relaxed);
+        // Ignore the initial sub-second ramp-up tick when recording the floor speed
+        if percent >= 2.0 || now_ms >= 1500 {
+            self.low_bps.fetch_min(bps, Ordering::Relaxed);
+        }
+    }
+
+    fn summary(&self) -> (u64, u64, Option<u64>) {
+        let total_ms = self.started_at.elapsed().as_millis() as u64;
+        let first = self.first_transfer_ms.load(Ordering::Relaxed);
+        let last = self.last_transfer_ms.load(Ordering::Relaxed);
+        let transfer_ms = if first != u64::MAX && last > first {
+            (last - first).max(100)
+        } else {
+            total_ms.max(100)
+        };
+        let peak = self.peak_bps.load(Ordering::Relaxed);
+        let low_raw = self.low_bps.load(Ordering::Relaxed);
+        let low = if low_raw == u64::MAX {
+            None
+        } else {
+            Some(low_raw)
+        };
+        (transfer_ms, peak, low)
+    }
+}
 
 #[derive(Clone)]
 struct EpisodeWorkerCtx {
@@ -3611,8 +3672,10 @@ impl RunnerHelper {
             ep_num.clone(),
             single_ep,
         );
+        let speed_tracker = Arc::new(EpisodeSpeedTracker::new());
+        let mut saved_output_path = final_file.clone();
         let (progress_task, progress_cb) =
-            self.spawn_progress_relay(actual_slug.clone(), ep_num.clone());
+            self.spawn_progress_relay(actual_slug.clone(), ep_num.clone(), speed_tracker.clone());
 
         // Prefetch the next queued episode's metadata when running sequentially.
         if single_ep {
@@ -3826,8 +3889,11 @@ impl RunnerHelper {
                     ep_num.clone(),
                     single_ep,
                 );
-                let (retry_progress_task, retry_progress_cb) =
-                    self.spawn_progress_relay(actual_slug.clone(), ep_num.clone());
+                let (retry_progress_task, retry_progress_cb) = self.spawn_progress_relay(
+                    actual_slug.clone(),
+                    ep_num.clone(),
+                    speed_tracker.clone(),
+                );
                 dl_res = ctx
                     .downloader
                     .download_stream_with_context(
@@ -3850,6 +3916,7 @@ impl RunnerHelper {
                 retry_watcher.abort();
                 retry_progress_task.abort();
                 if dl_res.is_ok() {
+                    saved_output_path = fallback_file;
                     ctx.use_app_ext_dir.store(true, Ordering::Relaxed);
                 }
             } else if !self.stop.load(Ordering::Relaxed)
@@ -3983,8 +4050,11 @@ impl RunnerHelper {
                     client: ctx.client.clone(),
                     cfg: current_cfg.clone(),
                 };
-                let (retry_progress_task, retry_progress_cb) =
-                    self.spawn_progress_relay(actual_slug.clone(), ep_num.clone());
+                let (retry_progress_task, retry_progress_cb) = self.spawn_progress_relay(
+                    actual_slug.clone(),
+                    ep_num.clone(),
+                    speed_tracker.clone(),
+                );
                 ctx.downloader.refresh_pool(true);
                 dl_res = ctx
                     .downloader
@@ -4033,6 +4103,22 @@ impl RunnerHelper {
 
         match dl_res {
             Ok(_) => {
+                let (duration_ms, peak_bps, low_bps) = speed_tracker.summary();
+                let stat_title = ctx.anime_title.clone();
+                let stat_ep = ep_num.clone();
+                let stat_file = saved_output_path.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let bytes = std::fs::metadata(&stat_file).map(|m| m.len()).unwrap_or(0);
+                    crate::stats::record_download_stat(
+                        &stat_title,
+                        &stat_ep,
+                        bytes,
+                        duration_ms,
+                        peak_bps,
+                        low_bps,
+                    );
+                })
+                .await;
                 self.log(
                     "info",
                     &format!("Episode {} successfully downloaded.", ep_num),

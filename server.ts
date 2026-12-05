@@ -33,6 +33,7 @@ import {
   scanLibrary,
 } from './server/library.ts';
 import { Runner, type JobState, type LogEntry } from './server/runner.ts';
+import { clearStats, getStats } from './server/stats.ts';
 
 const PORT = Number(process.env.PORT || process.env.ANIMEPAHE_GUI_PORT || 3000);
 const HOST = process.env.ANIMEPAHE_GUI_HOST || '0.0.0.0';
@@ -653,6 +654,17 @@ app.post('/api/open', requireToken(), (req: Request, res: Response) => {
     opened: p,
     message: 'Desktop file launcher is unavailable in cloud web preview.',
   });
+});
+
+// ------------------------------------------------------------------ Download Statistics
+
+app.get('/api/stats', requireToken(), (_req: Request, res: Response) => {
+  res.json(getStats());
+});
+
+app.post('/api/stats/clear', requireToken(), (_req: Request, res: Response) => {
+  const stats = clearStats();
+  res.json({ ok: true, stats });
 });
 
 // ------------------------------------------------------------------ Utilities & Updates
