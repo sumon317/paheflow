@@ -1,6 +1,6 @@
 [package]
 name = "paheflow-desktop"
-version = "2.0.9"
+version = "2.0.10"
 description = "Fast, lightweight native AnimePahe stream extractor, catalog browser, and concurrent downloader."
 authors = ["PaheFlow Contributors"]
 license = "GPL-3.0-or-later"
