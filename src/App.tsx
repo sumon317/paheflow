@@ -282,12 +282,14 @@ export default function App() {
   const handleSelectAnime = (slug: string, title: string) => {
     setSelectedAnime({ slug, title });
     setAudioFilter('');
+    setOptAudio('');
     setActiveTab('episodes');
     void fetchEpisodesFor(slug, title, '', false);
   };
 
   const handleAudioFilterChange = (next: AudioFilter) => {
     setAudioFilter(next);
+    setOptAudio(next === 'sub' ? 'jpn' : next === 'dub' ? 'eng' : '');
     if (selectedAnime) {
       void fetchEpisodesFor(selectedAnime.slug, selectedAnime.title, next, false);
     }
