@@ -11,12 +11,14 @@
  * 3. Enables legacy native library packaging (`useLegacyPackaging = true` and
  *    `android:extractNativeLibs="true"`) so native `.so` libraries load cleanly
  *    on Android 15+ devices (16 KB page-size compatibility with NDK 26).
- * 4. Disables R8 minification in release builds so Kotlin/JNI bridge classes
- *    used by Tauri v2 and GeckoView are never stripped on startup.
- * 5. Embeds Mozilla GeckoView (`org.mozilla.geckoview:geckoview-omni`) with
- *    a built-in WebExtension (`assets/gecko-cf-ext/`), native `GeckoSolverActivity.kt`,
+ * 4. Re-enables R8 code shrinking + resource shrinking in release builds with
+ *    explicit keep rules in `proguard-paheflow.pro` for the Tauri v2 JNI bridge,
+ *    WebView `@JavascriptInterface`, and Mozilla GeckoView.
+ * 5. Targets `arm64-v8a` only (`abiFilters`) and embeds the per-ABI Mozilla
+ *    GeckoView artifact (`org.mozilla.geckoview:geckoview-arm64-v8a`) with a
+ *    built-in WebExtension (`assets/gecko-cf-ext/`), native `GeckoSolverActivity.kt`,
  *    and `window.AndroidBridge` in `MainActivity.kt` so Android users have a
- *    full inbuilt Firefox (Gecko) Cloudflare solver with zero external browsers required.
+ *    full inbuilt Firefox (Gecko) Cloudflare solver with a much smaller APK.
  */
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -39,8 +41,10 @@ const SETTINGS_GRADLE_KTS_PATH = path.join(ANDROID_DIR, 'settings.gradle.kts');
 const ICON_SOURCE = path.join(ROOT, 'src-tauri', 'icons', 'icon.png');
 const TAURI_CONF_PATH = path.join(ROOT, 'src-tauri', 'tauri.conf.json');
 
-// Universal multi-ABI GeckoView Omni release compatible with Kotlin 1.9+/2.x & compileSdk 35
-const GECKOVIEW_ARTIFACT = 'org.mozilla.geckoview:geckoview-omni:137.0.20250414091429';
+// Per-ABI arm64-v8a GeckoView release (~81 MB AAR vs ~296 MB 4-ABI geckoview-omni)
+const GECKOVIEW_ARTIFACT = 'org.mozilla.geckoview:geckoview-arm64-v8a:137.0.20250414091429';
+const TARGET_ABI = 'arm64-v8a';
+const PROGUARD_RULES_PATH = path.join(APP_DIR, 'proguard-paheflow.pro');
 const MOZILLA_MAVEN_URL = 'https://maven.mozilla.org/maven2/';
 
 if (!fs.existsSync(ANDROID_DIR)) {
@@ -818,7 +822,46 @@ function patchAndroidManifest() {
 }
 
 // ---------------------------------------------------------------------------
-// 6. Patch Gradle files (Mozilla Maven repo + GeckoView Omni + Java 17 + packaging)
+// 6. Write proguard-paheflow.pro keep rules for R8 + resource shrinking
+// ---------------------------------------------------------------------------
+function writeProguardRules() {
+  const rules = `# PaheFlow R8 / ProGuard keep rules
+# Keeps Tauri v2 JNI bridge, WebView @JavascriptInterface, and Mozilla GeckoView
+# intact while allowing R8 code shrinking and resource shrinking on release APKs.
+
+-keepattributes JavascriptInterface, *Annotation*, Signature, InnerClasses, EnclosingMethod, SourceFile, LineNumberTable
+
+# Keep PaheFlow activities, GeckoRuntimeHolder, and AndroidBridgeInterface
+-keep class ${APP_PACKAGE}.** { *; }
+
+# Keep all WebView @JavascriptInterface methods
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}
+
+# Keep Tauri v2 Android runtime & Rust JNI bridge classes
+-keep class app.tauri.** { *; }
+-dontwarn app.tauri.**
+
+# Keep Mozilla GeckoView classes & native JNI bindings called by libxul.so
+-keep class org.mozilla.gecko.** { *; }
+-keep class org.mozilla.geckoview.** { *; }
+-keep class org.mozilla.thirdparty.** { *; }
+-dontwarn org.mozilla.gecko.**
+-dontwarn org.mozilla.geckoview.**
+-dontwarn org.mozilla.thirdparty.**
+
+# Keep all native JNI method declarations
+-keepclasseswithmembernames,includedescriptorclasses class * {
+    native <methods>;
+}
+`;
+  fs.writeFileSync(PROGUARD_RULES_PATH, rules, 'utf8');
+  console.log(`[android-config] Wrote R8 keep rules to ${path.relative(ROOT, PROGUARD_RULES_PATH)}`);
+}
+
+// ---------------------------------------------------------------------------
+// 7. Patch Gradle files (Mozilla Maven repo + arm64-v8a GeckoView + R8 + packaging)
 // ---------------------------------------------------------------------------
 function addMozillaMavenToGradle(filePath, isKts) {
   if (!fs.existsSync(filePath)) return;
@@ -858,70 +901,62 @@ function patchBuildGradle() {
     );
   }
 
-  // Disable R8 minification in release so Tauri & GeckoView Kotlin/JNI bridge classes are preserved.
-  //
-  // Tauri v2.13's template does NOT use `isMinifyEnabled` in the release block — it
-  // enables shrinking through the newer `optimization { enable = true }` DSL plus a
-  // fileTree-based `proguardFiles(...)` include. Patching only `isMinifyEnabled`
-  // therefore never matched, so `minifyUniversalReleaseWithR8` still ran and failed
-  // on GeckoView's transitive SnakeYAML dependency, which references JDK-only
-  // `java.beans.*` classes that do not exist on Android:
-  //   R8: Missing class java.beans.BeanInfo (referenced from org.yaml.snakeyaml...)
-  //
-  // Strip every opt-in spelling and set the AGP flags directly inside the release
-  // block. Both replacements are deliberately brace-free so they cannot mis-nest
-  // on the `fileTree(".")` brackets that follow.
-  gradle = gradle.replace(
-    /optimization\s*\{\s*enable\s*=\s*true\s*\}/g,
-    'isMinifyEnabled = false\n            isShrinkResources = false',
-  );
-  gradle = gradle.replace(/isMinifyEnabled\s*=\s*true/g, 'isMinifyEnabled = false');
-  gradle = gradle.replace(/isShrinkResources\s*=\s*true/g, 'isShrinkResources = false');
-  if (!/getByName\("release"\)\s*\{\s*isMinifyEnabled = false/.test(gradle)) {
+  // Restrict native libraries strictly to arm64-v8a so no other ABI slips into the APK
+  if (!gradle.includes('abiFilters')) {
     gradle = gradle.replace(
-      /getByName\("release"\)\s*\{/,
-      'getByName("release") {\n            isMinifyEnabled = false\n            isShrinkResources = false',
+      /defaultConfig\s*\{/,
+      `defaultConfig {\n        ndk {\n            abiFilters += listOf("${TARGET_ABI}")\n        }`,
     );
   }
 
-  // Ensure Java 17 / Kotlin 17 compatibility required by Mozilla GeckoView.
-  //
-  // Tauri v2.13 emits the modern Kotlin Gradle DSL enum-constant spelling
-  //   `jvmTarget = JvmTarget.JVM_1_8`
-  // (with `import org.jetbrains.kotlin.gradle.dsl.JvmTarget` at the top), not the
-  // legacy string-literal `jvmTarget = "1.8"`. Only the Java constants were being
-  // rewritten, so the Kotlin task silently stayed on 1.8 while the Java task moved
-  // to 17 and Gradle aborted with:
-  //   "Inconsistent JVM Target Compatibility Between Java and Kotlin Tasks"
-  // Normalize every spelling so Java and Kotlin always agree.
+  // Re-enable R8 code shrinking + resource shrinking in the release buildType
+  // (works with both AGP 8.x `isMinifyEnabled` and AGP 9.3+ `optimization { enable = true }`)
+  const releaseMatch = /getByName\("release"\)\s*\{/.exec(gradle);
+  if (releaseMatch) {
+    const openBraceIdx = releaseMatch.index + releaseMatch[0].length - 1;
+    let depth = 0;
+    let closeBraceIdx = -1;
+    for (let i = openBraceIdx; i < gradle.length; i++) {
+      if (gradle[i] === '{') depth++;
+      else if (gradle[i] === '}') {
+        depth--;
+        if (depth === 0) {
+          closeBraceIdx = i;
+          break;
+        }
+      }
+    }
+    if (closeBraceIdx > openBraceIdx) {
+      let body = gradle.slice(openBraceIdx + 1, closeBraceIdx);
+      body = body.replace(/isMinifyEnabled\s*=\s*false/g, 'isMinifyEnabled = true');
+      const usesUnifiedOptimization = /optimization\s*\{/.test(body);
+      if (usesUnifiedOptimization) {
+        body = body.replace(/enable\s*=\s*false/g, 'enable = true');
+      } else {
+        if (!/isMinifyEnabled\s*=/.test(body)) {
+          body = `\n            isMinifyEnabled = true${body}`;
+        }
+        if (!/isShrinkResources\s*=/.test(body)) {
+          body = `\n            isShrinkResources = true${body}`;
+        }
+      }
+      if (!body.includes('proguard-paheflow.pro') && !body.includes('include("**/*.pro")')) {
+        body = `${body.trimEnd()}\n            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro", "proguard-paheflow.pro")\n        `;
+      }
+      gradle = gradle.slice(0, openBraceIdx + 1) + body + gradle.slice(closeBraceIdx);
+    }
+  }
+
+  // Ensure Java 17 compatibility required by Mozilla GeckoView
   gradle = gradle.replace(/JavaVersion\.VERSION_1_8/g, 'JavaVersion.VERSION_17');
   gradle = gradle.replace(/JavaVersion\.VERSION_11/g, 'JavaVersion.VERSION_17');
-  gradle = gradle.replace(
-    /jvmTarget\s*=\s*(?:org\.jetbrains\.kotlin\.gradle\.dsl\.)?JvmTarget\.JVM_1_8\b/g,
-    'jvmTarget = JvmTarget.JVM_17',
-  );
-  gradle = gradle.replace(
-    /jvmTarget\s*=\s*(?:org\.jetbrains\.kotlin\.gradle\.dsl\.)?JvmTarget\.JVM_11\b/g,
-    'jvmTarget = JvmTarget.JVM_17',
-  );
   gradle = gradle.replace(/jvmTarget\s*=\s*"1\.8"/g, 'jvmTarget = "17"');
   gradle = gradle.replace(/jvmTarget\s*=\s*"11"/g, 'jvmTarget = "17"');
-
   if (!gradle.includes('compileOptions')) {
     gradle = gradle.replace(
       /android\s*\{/,
       `android {\n    compileOptions {\n        sourceCompatibility = JavaVersion.VERSION_17\n        targetCompatibility = JavaVersion.VERSION_17\n    }`,
     );
-  }
-
-  // Safety net: some templates ship no Kotlin target block at all, which leaves
-  // the Kotlin plugin on its 1.8 default. Append one using the imported enum so
-  // it resolves regardless of the template's shape.
-  if (!/\bjvmTarget\b/.test(gradle)) {
-    if (!gradle.includes('import org.jetbrains.kotlin.gradle.dsl.JvmTarget')) {
-      gradle += `\n\nimport org.jetbrains.kotlin.gradle.dsl.JvmTarget\n`;
-    }
-    gradle += `\n\nkotlin {\n    compilerOptions {\n        jvmTarget = JvmTarget.JVM_17\n    }\n}\n`;
   }
 
   // Enable legacy JNI packaging for Android 15+ 16KB page compatibility with NDK 26
@@ -932,8 +967,13 @@ function patchBuildGradle() {
     );
   }
 
-  // Add Mozilla GeckoView universal Omni AAR dependency
-  if (!gradle.includes('org.mozilla.geckoview')) {
+  // Add per-ABI arm64-v8a Mozilla GeckoView AAR dependency (replacing any prior geckoview line)
+  if (gradle.includes('org.mozilla.geckoview:')) {
+    gradle = gradle.replace(
+      /implementation\("org\.mozilla\.geckoview:[^"]+"\)/g,
+      `implementation("${GECKOVIEW_ARTIFACT}")`,
+    );
+  } else {
     gradle = gradle.replace(
       /dependencies\s*\{/,
       `dependencies {\n    implementation("${GECKOVIEW_ARTIFACT}")`,
@@ -941,42 +981,18 @@ function patchBuildGradle() {
   }
 
   fs.writeFileSync(APP_GRADLE_PATH, gradle, 'utf8');
-  console.log(`[android-config] Patched ${path.relative(ROOT, APP_GRADLE_PATH)} with ${GECKOVIEW_ARTIFACT}`);
-}
-
-// Tauri's app template pulls in every `**/*.pro` file under the app directory via
-// `proguardFiles(*fileTree(".") { include("**/*.pro") })`, so simply dropping this
-// file next to `build.gradle.kts` is enough for Gradle to pick it up. GeckoView and
-// SnakeYAML reference JDK-only `java.beans.*` classes that do not exist on Android,
-// which R8 (in full mode) reports as "Missing classes detected while running R8".
-function writeProguardRules() {
-  const rulesPath = path.join(APP_DIR, 'proguard-paheflow.pro');
-  const rules = `# PaheFlow / GeckoView R8 keep rules.
-#
-# GeckoView 137 pulls SnakeYAML in transitively, and SnakeYAML's introspection code
-# references java.beans.* classes that are absent from the Android runtime. R8 in
-# full mode treats those as hard errors ("Missing classes detected"), not warnings.
-# They are never reached on Android, so silence them instead of failing the build.
-
--dontwarn java.beans.**
--dontwarn org.yaml.snakeyaml.**
-
-# Tauri's JNI bridge and plugin reflection rely on runtime annotation processing.
--keep class app.tauri.** { *; }
--keep class com.animepahe.paheflow.** { *; }
--keepclassmembers class * {
-    @android.webkit.JavascriptInterface <methods>;
-}
-`;
-  fs.writeFileSync(rulesPath, rules, 'utf8');
-  console.log(`[android-config] Wrote ${path.relative(ROOT, rulesPath)}`);
+  console.log(
+    `[android-config] Patched ${path.relative(ROOT, APP_GRADLE_PATH)} (${TARGET_ABI}, R8 + resource shrinking, ${GECKOVIEW_ARTIFACT})`,
+  );
 }
 
 configureAndroidIcons();
 writeNetworkSecurityConfig();
 writeGeckoWebExtension();
 writeKotlinSources();
-writeProguardRules();
 patchAndroidManifest();
+writeProguardRules();
 patchBuildGradle();
-console.log('[android-config] Android project configuration complete (with inbuilt GeckoView solver).');
+console.log(
+  `[android-config] Android project configuration complete (${TARGET_ABI} single-ABI GeckoView + R8 shrinking).`,
+);
