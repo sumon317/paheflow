@@ -1,4 +1,4 @@
-name: Build & Publish Android APK (Tauri v2)
+name: Build & Publish Android APKs (WebView + GeckoView arm64-v8a)
 
 on:
   push:
@@ -7,14 +7,24 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Optional GitHub Release tag to attach the APK to (blank = artifact-only test build)'
+        description: 'Optional GitHub Release tag to attach both APKs to (blank = artifact-only test build)'
         required: false
         default: ''
 
 jobs:
   build-release-apk:
-    name: Build & Release Signed Android APK
+    name: Build Signed Android APK (${{ matrix.label }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - solver: webview
+            label: WebView Lite arm64-v8a
+            suffix: arm64-v8a
+          - solver: gecko
+            label: GeckoView arm64-v8a
+            suffix: geckoview-arm64-v8a
     permissions:
       contents: write
 
@@ -67,8 +77,8 @@ jobs:
       - name: Initialize Tauri Android project
         run: npm run tauri -- android init --ci --skip-targets-install
 
-      - name: Configure Android icons, cleartext loopback, and native library packaging
-        run: node scripts/configure-android-project.mjs
+      - name: Configure Android project (${{ matrix.solver }} solver, arm64-v8a, R8 shrinking)
+        run: node scripts/configure-android-project.mjs --solver=${{ matrix.solver }}
 
       - name: Prepare Android signing keystore
         env:
@@ -83,14 +93,15 @@ jobs:
           fi
           echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/paheflow-release.jks"
 
-      - name: Build Android arm64-v8a APK with Tauri CLI
+      - name: Build Android ${{ matrix.label }} APK with Tauri CLI
         run: npm run tauri -- android build --apk --split-per-abi --target aarch64 --ci
 
-      - name: Align, sign and verify arm64-v8a APK
+      - name: Align, sign and verify ${{ matrix.label }} APK
         env:
           STORE_PASS: ${{ secrets.RELEASE_STORE_PASSWORD }}
           ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
           KEY_PASS: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          SOLVER: ${{ matrix.solver }}
         run: |
           set -euo pipefail
           mkdir -p release-assets
@@ -123,7 +134,7 @@ jobs:
             "$RUNNER_TEMP/aligned.apk"
           "$BUILD_TOOLS/apksigner" verify --print-certs release-assets/paheflow.apk
 
-          # Confirm only arm64-v8a native libraries are packaged (no bloated multi-ABI libs)
+          # Confirm only arm64-v8a native libraries are packaged
           echo "Packaged native ABI folders inside APK:"
           ABIS=$(unzip -Z1 release-assets/paheflow.apk | grep -oE '^lib/[^/]+' | sort -u || true)
           echo "$ABIS"
@@ -131,44 +142,75 @@ jobs:
             echo "Unexpected non-arm64-v8a ABI found in APK!" >&2
             exit 1
           fi
+
+          # Confirm GeckoView engine presence/absence matches the requested edition
+          HAS_XUL=$(unzip -Z1 release-assets/paheflow.apk | grep -c 'libxul\.so' || true)
+          if [ "$SOLVER" = "webview" ] && [ "$HAS_XUL" -gt 0 ]; then
+            echo "WebView Lite APK unexpectedly bundled GeckoView (libxul.so)!" >&2
+            exit 1
+          fi
+          if [ "$SOLVER" = "gecko" ] && [ "$HAS_XUL" -eq 0 ]; then
+            echo "GeckoView APK is missing libxul.so!" >&2
+            exit 1
+          fi
+
           ls -lh release-assets/paheflow.apk
 
       - name: Package release assets
         id: package
+        env:
+          SUFFIX: ${{ matrix.suffix }}
         run: |
           TAG="${{ github.event.inputs.tag }}"
           if [ -z "$TAG" ] && [[ "${{ github.ref }}" == refs/tags/* ]]; then
             TAG="${{ github.ref_name }}"
           fi
-          APK_NAME="paheflow${TAG:+-${TAG}}-arm64-v8a.apk"
           if [ -n "$TAG" ]; then
-            mv release-assets/paheflow.apk "release-assets/$APK_NAME"
-            (cd release-assets && sha256sum "$APK_NAME" > "$APK_NAME.sha256")
+            APK_NAME="paheflow-${TAG}-${SUFFIX}.apk"
           else
-            APK_NAME="paheflow-test-arm64-v8a.apk"
-            mv release-assets/paheflow.apk "release-assets/$APK_NAME"
-            (cd release-assets && sha256sum "$APK_NAME" > "$APK_NAME.sha256")
+            APK_NAME="paheflow-test-${SUFFIX}.apk"
           fi
+          mv release-assets/paheflow.apk "release-assets/$APK_NAME"
+          (cd release-assets && sha256sum "$APK_NAME" > "$APK_NAME.sha256")
           echo "tag=$TAG" >> $GITHUB_OUTPUT
           echo "apk_name=$APK_NAME" >> $GITHUB_OUTPUT
           ls -lh release-assets
 
-      - name: Upload APK workflow artifacts
+      - name: Upload APK workflow artifact (${{ matrix.solver }})
         uses: actions/upload-artifact@v4
         with:
-          name: paheflow-android-apk
+          name: paheflow-android-apk-${{ matrix.solver }}
           path: release-assets/*
 
-      - name: Upload signed APK to GitHub Release
-        if: steps.package.outputs.tag != ''
+  publish-release:
+    name: Publish Android APKs to GitHub Release
+    needs: build-release-apk
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    if: startsWith(github.ref, 'refs/tags/') || github.event.inputs.tag != ''
+
+    steps:
+      - name: Download built APK artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: paheflow-android-apk-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Upload both signed APKs and checksums to GitHub Release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="${{ steps.package.outputs.tag }}"
-          APK_NAME="${{ steps.package.outputs.apk_name }}"
+          set -euo pipefail
+          TAG="${{ github.event.inputs.tag }}"
+          if [ -z "$TAG" ] && [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            TAG="${{ github.ref_name }}"
+          fi
+          ls -lh release-assets
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "release-assets/$APK_NAME" "release-assets/$APK_NAME.sha256" --clobber
+            gh release upload "$TAG" release-assets/* --clobber
           else
-            gh release create "$TAG" "release-assets/$APK_NAME" "release-assets/$APK_NAME.sha256" \
+            gh release create "$TAG" release-assets/* \
               --title "$TAG" --generate-notes --prerelease
           fi
