@@ -2,10 +2,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-export const DEFAULT_FRAGMENTS = 16;
+export const DEFAULT_FRAGMENTS = 8;
 export const MIN_FRAGMENTS = 1;
 export const MAX_FRAGMENTS = 64;
-export const APP_VERSION = '2.0.8';
+export const DEFAULT_CONCURRENT_EPISODES = 1;
+export const MIN_CONCURRENT_EPISODES = 1;
+export const MAX_CONCURRENT_EPISODES = 5;
+export const APP_VERSION = '2.0.11';
 export const DEFAULT_UA =
   process.platform === 'win32'
     ? 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:158.0) Gecko/20100101 Firefox/158.0'
@@ -17,6 +20,7 @@ export interface AppConfig {
   cf: string;
   ua: string;
   concurrent_fragments: number;
+  concurrent_episodes: number;
   download_dir: string | null;
 }
 
@@ -35,6 +39,12 @@ export function clampFragments(val: unknown): number {
   const num = Number(val);
   if (!Number.isFinite(num)) return DEFAULT_FRAGMENTS;
   return Math.max(MIN_FRAGMENTS, Math.min(MAX_FRAGMENTS, Math.trunc(num)));
+}
+
+export function clampConcurrentEpisodes(val: unknown): number {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return DEFAULT_CONCURRENT_EPISODES;
+  return Math.max(MIN_CONCURRENT_EPISODES, Math.min(MAX_CONCURRENT_EPISODES, Math.trunc(num)));
 }
 
 export function resourceDir(): string {
@@ -80,6 +90,7 @@ export function readConfig(): AppConfig {
       cf: '',
       ua: DEFAULT_UA,
       concurrent_fragments: DEFAULT_FRAGMENTS,
+      concurrent_episodes: DEFAULT_CONCURRENT_EPISODES,
       download_dir: null,
     };
   }
@@ -89,13 +100,20 @@ export function readConfig(): AppConfig {
       cf: typeof raw.cf === 'string' ? raw.cf : '',
       ua: typeof raw.ua === 'string' && raw.ua.trim() ? raw.ua : DEFAULT_UA,
       concurrent_fragments: clampFragments(raw.concurrent_fragments ?? DEFAULT_FRAGMENTS),
-      download_dir: typeof raw.download_dir === 'string' && raw.download_dir.trim() ? raw.download_dir.trim() : null,
+      concurrent_episodes: clampConcurrentEpisodes(
+        raw.concurrent_episodes ?? DEFAULT_CONCURRENT_EPISODES,
+      ),
+      download_dir:
+        typeof raw.download_dir === 'string' && raw.download_dir.trim()
+          ? raw.download_dir.trim()
+          : null,
     };
   } catch {
     return {
       cf: '',
       ua: DEFAULT_UA,
       concurrent_fragments: DEFAULT_FRAGMENTS,
+      concurrent_episodes: DEFAULT_CONCURRENT_EPISODES,
       download_dir: null,
     };
   }
@@ -106,6 +124,7 @@ export function writeConfig(cfg: AppConfig): AppConfig {
     cf: (cfg.cf || '').trim(),
     ua: (cfg.ua || '').trim() || DEFAULT_UA,
     concurrent_fragments: clampFragments(cfg.concurrent_fragments),
+    concurrent_episodes: clampConcurrentEpisodes(cfg.concurrent_episodes),
     download_dir: cfg.download_dir && cfg.download_dir.trim() ? cfg.download_dir.trim() : null,
   };
   const p = configPath();
@@ -134,12 +153,13 @@ export function publicConfig(cfg: AppConfig): PublicConfig {
   const def = defaultDownloadDir();
   const downloadDir = resolveDownloadDir(cfg);
   const frags = clampFragments(cfg.concurrent_fragments);
+  const episodes = clampConcurrentEpisodes(cfg.concurrent_episodes);
   const cfTrimmed = (cfg.cf || '').trim();
   return {
     ua: cfg.ua || DEFAULT_UA,
     concurrentFragments: frags,
     concurrent_fragments: frags,
-    concurrentEpisodes: 1,
+    concurrentEpisodes: episodes,
     downloadDir,
     defaultDownloadDir: def,
     cfConfigured: cfTrimmed.length > 0,

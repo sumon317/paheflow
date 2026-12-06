@@ -167,6 +167,11 @@ app.post('/api/config', requireToken(), (req: Request, res: Response) => {
     } else if (body.concurrentFragments !== undefined) {
       current.concurrent_fragments = Number(body.concurrentFragments);
     }
+    if (body.concurrent_episodes !== undefined) {
+      current.concurrent_episodes = Number(body.concurrent_episodes);
+    } else if (body.concurrentEpisodes !== undefined) {
+      current.concurrent_episodes = Number(body.concurrentEpisodes);
+    }
     const dirVal =
       typeof body.download_dir === 'string'
         ? body.download_dir

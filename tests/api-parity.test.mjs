@@ -201,6 +201,7 @@ describe('Shared API Contract — Live Behavioral Parity', () => {
       body: JSON.stringify({
         ua: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:158.0) Gecko/20100101 Firefox/158.0',
         concurrent_fragments: 24,
+        concurrent_episodes: 3,
         cf: 'parity-test-clearance-value-12345',
       }),
     });
@@ -209,8 +210,19 @@ describe('Shared API Contract — Live Behavioral Parity', () => {
     assertHasKeys(saved, CONTRACT.schemas.PublicConfig, 'POST /api/config');
     assert.equal(saved.concurrentFragments, 24);
     assert.equal(saved.concurrent_fragments, 24);
+    assert.equal(saved.concurrentEpisodes, 3);
     assert.equal(saved.cfConfigured, true);
     assert.equal(saved.cfLength, 'parity-test-clearance-value-12345'.length);
+
+    // Ensure concurrent_episodes clamps at 5 max
+    const clampRes = await fetch(`${baseUrl}/api/config`, {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({ concurrent_episodes: 9 }),
+    });
+    assert.equal(clampRes.status, 200);
+    const clamped = await clampRes.json();
+    assert.equal(clamped.concurrentEpisodes, 5);
 
     const beforeSync = Date.now() - 5;
     const syncRes = await fetch(`${baseUrl}/api/sync-credentials`, {

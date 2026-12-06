@@ -59,8 +59,9 @@ const EMPTY_JOB: JobState = {
 
 const EMPTY_CONFIG: PublicConfig = {
   ua: '',
-  concurrentFragments: 16,
-  concurrent_fragments: 16,
+  concurrentFragments: 8,
+  concurrent_fragments: 8,
+  concurrentEpisodes: 1,
   downloadDir: '',
   defaultDownloadDir: '',
   cfConfigured: false,
@@ -228,7 +229,51 @@ export default function App() {
   const audioFilterRef = useRef(audioFilter);
   audioFilterRef.current = audioFilter;
 
-  // Handle in-app Android WebView verification completion (`animepahe-cookie-synced`)
+  const cfModalOpenRef = useRef(cfModalOpen);
+  cfModalOpenRef.current = cfModalOpen;
+
+  const refreshAfterCfVerified = useCallback(async (showToast = false) => {
+    try {
+      const init = await apiGet<InitialStateResponse>('/api/state');
+      setConfig(init.config);
+      if (init.job) setJob(init.job);
+      setCfBannerError('');
+      if (showToast) {
+        toast.success('Cloudflare verified — credentials auto-detected');
+      }
+
+      const currentQueue = init.job?.queue || [];
+      const hasCfPaused = currentQueue.some(
+        (e) =>
+          isCloudflareMessage(e.error) ||
+          (Array.isArray(e.episodeItems) &&
+            e.episodeItems.some((ep) => isCloudflareMessage(ep.error))),
+      );
+      if (hasCfPaused || (init.job?.queueHold && currentQueue.length > 0)) {
+        try {
+          const res = await apiPost<{ job?: JobState }>('/api/queue/resume', {});
+          if (res.job) setJob(res.job);
+          toast.success('Resuming queued downloads…');
+        } catch {
+          // Non-fatal
+        }
+      }
+
+      const currentAnime = selectedAnimeRef.current;
+      if (currentAnime) {
+        void fetchEpisodesForRef.current(
+          currentAnime.slug,
+          currentAnime.title,
+          audioFilterRef.current,
+          false,
+        );
+      }
+    } catch {
+      // Ignore transient refresh failure
+    }
+  }, []);
+
+  // Handle in-app WebView / Gecko verification completion (`animepahe-cookie-synced`)
   useEffect(() => {
     let handling = false;
     const onCookieSynced = () => {
@@ -236,39 +281,15 @@ export default function App() {
       handling = true;
       void (async () => {
         try {
-          const init = await apiGet<InitialStateResponse>('/api/state');
-          setConfig(init.config);
-          if (init.job) setJob(init.job);
-          setCfBannerError('');
-          setCfModalOpen(false);
-          toast.success('Cloudflare verified — credentials auto-detected');
-
-          const currentQueue = init.job?.queue || [];
-          const hasCfPaused = currentQueue.some(
-            (e) =>
-              isCloudflareMessage(e.error) ||
-              (Array.isArray(e.episodeItems) &&
-                e.episodeItems.some((ep) => isCloudflareMessage(ep.error))),
-          );
-          if (hasCfPaused || (init.job?.queueHold && currentQueue.length > 0)) {
-            try {
-              const res = await apiPost<{ job?: JobState }>('/api/queue/resume', {});
-              if (res.job) setJob(res.job);
-              toast.success('Resuming queued downloads…');
-            } catch {
-              // Non-fatal
-            }
+          if (cfModalOpenRef.current) {
+            // Let CloudflareModal complete its single /api/test-connection check
+            // before resuming queued downloads or refetching episodes.
+            const init = await apiGet<InitialStateResponse>('/api/state');
+            setConfig(init.config);
+            if (init.job) setJob(init.job);
+            return;
           }
-
-          const currentAnime = selectedAnimeRef.current;
-          if (currentAnime) {
-            void fetchEpisodesForRef.current(
-              currentAnime.slug,
-              currentAnime.title,
-              audioFilterRef.current,
-              false,
-            );
-          }
+          await refreshAfterCfVerified(true);
         } catch {
           // Ignore transient refresh failure
         } finally {
@@ -279,7 +300,7 @@ export default function App() {
 
     window.addEventListener('animepahe-cookie-synced', onCookieSynced);
     return () => window.removeEventListener('animepahe-cookie-synced', onCookieSynced);
-  }, []);
+  }, [refreshAfterCfVerified]);
 
   const handleSelectAnime = (slug: string, title: string) => {
     setSelectedAnime({ slug, title });
@@ -369,6 +390,7 @@ export default function App() {
       debug: debugMode,
       replace: replaceExisting,
       concurrent_fragments: config.concurrent_fragments,
+      concurrent_episodes: config.concurrentEpisodes || 1,
     };
   };
 
@@ -913,7 +935,10 @@ export default function App() {
           if (cfg.cfConfigured) setCfBannerError('');
         }}
         onSaveConfig={handleSaveConfig}
-        onVerified={() => setCfBannerError('')}
+        onVerified={() => {
+          setCfBannerError('');
+          void refreshAfterCfVerified(false);
+        }}
       />
     </div>
   );

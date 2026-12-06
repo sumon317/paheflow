@@ -75,7 +75,10 @@ export function SettingsView({
   const [showCf, setShowCf] = useState(false);
   const [uaInput, setUaInput] = useState(config.ua || '');
   const [downloadDir, setDownloadDir] = useState(config.downloadDir || config.defaultDownloadDir);
-  const [fragments, setFragments] = useState(config.concurrent_fragments || 16);
+  const [fragments, setFragments] = useState(config.concurrent_fragments || 8);
+  const [concurrentEpisodes, setConcurrentEpisodes] = useState(
+    Math.max(1, Math.min(5, config.concurrentEpisodes || 1)),
+  );
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
@@ -85,7 +88,8 @@ export function SettingsView({
   useEffect(() => {
     setUaInput(config.ua || '');
     setDownloadDir(config.downloadDir || config.defaultDownloadDir);
-    setFragments(config.concurrent_fragments || 16);
+    setFragments(config.concurrent_fragments || 8);
+    setConcurrentEpisodes(Math.max(1, Math.min(5, config.concurrentEpisodes || 1)));
   }, [config]);
 
   const handleSave = async () => {
@@ -94,6 +98,7 @@ export function SettingsView({
       const payload: Record<string, unknown> = {
         ua: uaInput.trim(),
         concurrent_fragments: Math.max(1, Math.min(64, fragments)),
+        concurrent_episodes: Math.max(1, Math.min(5, concurrentEpisodes)),
         download_dir: downloadDir.trim(),
       };
       if (cfInput.trim()) {
@@ -512,6 +517,34 @@ export function SettingsView({
                 type="button"
                 onClick={() => setFragments((f) => Math.min(64, f + 1))}
                 aria-label="Increase concurrent fragments"
+                className="flex h-9 w-9 items-center justify-center text-ink-muted hover:text-ink"
+              >
+                <Plus className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between gap-4 border-t border-border-subtle pt-4">
+            <div>
+              <p className="text-xs font-medium text-ink">Simultaneous episodes</p>
+              <p className="text-[11px] text-ink-faint">Download multiple episodes at once (1–5)</p>
+            </div>
+            <div className="inline-flex items-center rounded-lg border border-border-subtle bg-canvas">
+              <button
+                type="button"
+                onClick={() => setConcurrentEpisodes((n) => Math.max(1, n - 1))}
+                aria-label="Decrease simultaneous episodes"
+                className="flex h-9 w-9 items-center justify-center text-ink-muted hover:text-ink"
+              >
+                <Minus className="h-3.5 w-3.5" />
+              </button>
+              <span className="w-10 text-center font-mono text-sm font-semibold text-ink tabular-nums">
+                {concurrentEpisodes}
+              </span>
+              <button
+                type="button"
+                onClick={() => setConcurrentEpisodes((n) => Math.min(5, n + 1))}
+                aria-label="Increase simultaneous episodes"
                 className="flex h-9 w-9 items-center justify-center text-ink-muted hover:text-ink"
               >
                 <Plus className="h-3.5 w-3.5" />
