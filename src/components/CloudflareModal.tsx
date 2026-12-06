@@ -69,6 +69,7 @@ interface TestConnectionResponse {
   client?: string;
   impersonate?: string;
   ipFamily?: string;
+  ua?: string;
 }
 
 type SolverPhase = 'idle' | 'solving' | 'verifying' | 'verified' | 'error';
@@ -155,7 +156,12 @@ export function CloudflareModal({
           return true;
         }
         setPhase('error');
-        const diag = [testRes.client, testRes.impersonate, testRes.ipFamily && `ip:${testRes.ipFamily}`]
+        const diag = [
+          testRes.client,
+          testRes.impersonate,
+          testRes.ipFamily && `ip:${testRes.ipFamily}`,
+          testRes.ua && `ua:${testRes.ua}`,
+        ]
           .filter(Boolean)
           .join(' · ');
         setStatusMessage(

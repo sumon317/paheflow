@@ -2243,7 +2243,8 @@ async fn post_test_connection(
             "elapsed": (start.elapsed().as_millis() as f64) / 1000.0,
             "client": client_name,
             "impersonate": impersonate,
-            "ipFamily": ip_family
+            "ipFamily": ip_family,
+            "ua": cfg.ua
         }))),
         Err(e) => Ok(Json(serde_json::json!({
             "ok": false,
@@ -2251,7 +2252,8 @@ async fn post_test_connection(
             "elapsed": (start.elapsed().as_millis() as f64) / 1000.0,
             "client": client_name,
             "impersonate": impersonate,
-            "ipFamily": ip_family
+            "ipFamily": ip_family,
+            "ua": cfg.ua
         }))),
     }
 }
