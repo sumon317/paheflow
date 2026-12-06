@@ -1230,6 +1230,12 @@ function writeProguardRules() {
 -dontwarn org.mozilla.geckoview.**
 -dontwarn org.mozilla.thirdparty.**
 
+# GeckoView pulls SnakeYAML in transitively. Its introspection code references
+# JDK-only java.beans.* classes that don't exist on Android and are never reached
+# at runtime, but R8 in full mode treats them as hard errors.
+-dontwarn java.beans.**
+-dontwarn org.yaml.snakeyaml.**
+
 # Keep all native JNI method declarations
 -keepclasseswithmembernames,includedescriptorclasses class * {
     native <methods>;
