@@ -66,6 +66,9 @@ interface TestConnectionResponse {
   ok: boolean;
   message: string;
   elapsed: number;
+  client?: string;
+  impersonate?: string;
+  ipFamily?: string;
 }
 
 type SolverPhase = 'idle' | 'solving' | 'verifying' | 'verified' | 'error';
@@ -152,8 +155,11 @@ export function CloudflareModal({
           return true;
         }
         setPhase('error');
+        const diag = [testRes.client, testRes.impersonate, testRes.ipFamily && `ip:${testRes.ipFamily}`]
+          .filter(Boolean)
+          .join(' · ');
         setStatusMessage(
-          testRes.message || 'Cookie saved, but animepahe.pw still rejected the request.',
+          `${testRes.message || 'Cookie saved, but animepahe.pw still rejected the request.'}${diag ? ` [${diag}]` : ''}`,
         );
         return false;
       } catch (err) {
