@@ -45,7 +45,7 @@ jobs:
           npm install --no-package-lock
           npm run build
 
-      - name: Bundle Windows runtime binaries & Gecko engine (curl-impersonate, ffmpeg, mpv, firefox)
+      - name: Bundle slim Windows runtime binary (curl-impersonate)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: pwsh
@@ -53,34 +53,36 @@ jobs:
           $ErrorActionPreference = 'Stop'
           node scripts/ensure-windows-deps.mjs
           Get-ChildItem "src-tauri/bin" -File | Format-Table Name, Length
-          Get-ChildItem "src-tauri/firefox" -File | Select-Object -First 15 | Format-Table Name, Length
 
       - name: Build pure-Rust Tauri v2 Windows .exe (NSIS) and .msi (WiX) installers
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: npx --yes @tauri-apps/cli build --bundles nsis,msi
 
-      - name: Verify bundled dependencies were included in Windows installers
+      - name: Verify slim Windows installer bundle contents
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          foreach ($bin in @('curl-impersonate.exe', 'ffmpeg.exe', 'mpv.exe', 'firefox.exe')) {
-            $pattern = [regex]::Escape($bin)
-            $nsisHit = Get-ChildItem "src-tauri/target/release/nsis" -Recurse -File -ErrorAction SilentlyContinue | Select-String -Pattern $pattern
-            $wixHit = Get-ChildItem "src-tauri/target/release/wix" -Recurse -File -ErrorAction SilentlyContinue | Select-String -Pattern $pattern
-            if (-not $nsisHit) {
-              throw "$bin was NOT included in NSIS installer manifest!"
-            }
-            if (-not $wixHit) {
-              throw "$bin was NOT included in WiX installer manifest!"
-            }
-            Write-Host "Confirmed $bin bundled into both NSIS and WiX installers."
+          $requiredPattern = [regex]::Escape('curl-impersonate.exe')
+          $nsisHit = Get-ChildItem "src-tauri/target/release/nsis" -Recurse -File -ErrorAction SilentlyContinue | Select-String -Pattern $requiredPattern
+          $wixHit = Get-ChildItem "src-tauri/target/release/wix" -Recurse -File -ErrorAction SilentlyContinue | Select-String -Pattern $requiredPattern
+          if (-not $nsisHit) {
+            throw "curl-impersonate.exe was NOT included in NSIS installer manifest!"
           }
-          $wixBrowserHit = Get-ChildItem "src-tauri/target/release/wix" -Recurse -File -ErrorAction SilentlyContinue | Select-String -Pattern 'browser[\\/]omni\.ja'
-          if (-not $wixBrowserHit) {
-            throw "Firefox browser\omni.ja subdirectory was NOT preserved in WiX manifest!"
+          if (-not $wixHit) {
+            throw "curl-impersonate.exe was NOT included in WiX installer manifest!"
           }
-          Write-Host "Confirmed Firefox subdirectory structure preserved in WiX manifest."
+          Write-Host "Confirmed curl-impersonate.exe bundled into both NSIS and WiX installers."
+
+          foreach ($unwanted in @('ffmpeg.exe', 'mpv.exe', 'firefox.exe', 'xul.dll')) {
+            $badPattern = [regex]::Escape($unwanted)
+            $nsisBad = Get-ChildItem "src-tauri/target/release/nsis" -Recurse -File -ErrorAction SilentlyContinue | Select-String -Pattern $badPattern
+            $wixBad = Get-ChildItem "src-tauri/target/release/wix" -Recurse -File -ErrorAction SilentlyContinue | Select-String -Pattern $badPattern
+            if ($nsisBad -or $wixBad) {
+              throw "Unwanted heavy binary $unwanted was unexpectedly bundled into the Windows installer!"
+            }
+          }
+          Write-Host "Confirmed ffmpeg, mpv, and Firefox are NOT bundled (slim installer verified)."
 
       - name: Collect Windows installers & generate SHA256 checksums
         id: package

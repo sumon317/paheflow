@@ -272,7 +272,9 @@ export function CloudflareModal({
 
     stopPolling();
     setPhase('solving');
-    setStatusMessage('Launching PaheFlow’s built-in Gecko verification window…');
+    setStatusMessage(
+      'Preparing Firefox (Gecko) verification window… (first launch automatically downloads a portable Firefox runtime if none is installed)',
+    );
 
     const desktopBridge = getDesktopBridge();
     if (desktopBridge && typeof desktopBridge.openVerificationWindow === 'function') {
@@ -281,7 +283,7 @@ export function CloudflareModal({
         if (res?.opened) {
           setLaunchedExternally(true);
           setStatusMessage(
-            `Opened ${res.browser || 'Built-in Gecko'} verification window. Complete the human check — PaheFlow will capture cf_clearance and close the window automatically…`,
+            `Opened ${res.browser || 'Firefox (Gecko)'} verification window. Complete the human check — PaheFlow will capture cf_clearance and close the window automatically…`,
           );
           startCookiePolling();
           return;
@@ -290,7 +292,7 @@ export function CloudflareModal({
         setLaunchedExternally(false);
         setStatusMessage(
           res?.error ||
-            'Could not launch the built-in Gecko verification engine. Reinstall PaheFlow or paste cf_clearance below.',
+            'Could not launch the Firefox (Gecko) verification window. Install Mozilla Firefox or paste cf_clearance below.',
         );
         return;
       } catch (err) {
@@ -422,8 +424,8 @@ export function CloudflareModal({
                       </>
                     ) : (
                       <>
-                        Opens PaheFlow&apos;s built-in Firefox (Gecko) verification window — no
-                        separate browser installation needed. Complete the human check and{' '}
+                        Uses an installed Firefox-based browser or automatically downloads a
+                        portable Firefox (Gecko) runtime on first use. Complete the human check and{' '}
                         <code className="font-mono text-ink">cf_clearance</code> is captured
                         automatically.
                       </>

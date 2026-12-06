@@ -472,50 +472,29 @@ fn deps_payload() -> serde_json::Value {
 }
 
 #[cfg(not(target_os = "android"))]
-fn find_mpv() -> Option<std::path::PathBuf> {
-    let bin_name = if cfg!(target_os = "windows") {
-        "mpv.exe"
-    } else {
-        "mpv"
-    };
-
-    let mut candidates = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            candidates.push(exe_dir.join("app-bundle").join("bin").join(bin_name));
-            candidates.push(exe_dir.join("bin").join(bin_name));
-            candidates.push(exe_dir.join(bin_name));
-        }
-    }
-    let project = crate::config::resource_dir();
-    candidates.push(project.join("bin").join(bin_name));
-    candidates.push(project.join("app-bundle").join("bin").join(bin_name));
-
-    #[cfg(target_os = "windows")]
-    {
-        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-            candidates.push(
-                std::path::PathBuf::from(local)
-                    .join("PaheFlow")
-                    .join("bin")
-                    .join(bin_name),
-            );
-        }
-    }
-
-    if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
-        return Some(found);
-    }
-
-    which::which("mpv").ok()
-}
-
-#[cfg(not(target_os = "android"))]
 fn deps_payload() -> serde_json::Value {
     let ffmpeg_path = crate::hls::find_ffmpeg();
-    let mpv_path = find_mpv();
     let cf_client = HttpClient::find_cf_client();
     let firefox_bin = crate::firefox_solver::find_firefox_binary();
+
+    let (firefox_found, firefox_purpose, firefox_path) = match &firefox_bin {
+        Some((path, label)) => (
+            true,
+            format!("In-app Cloudflare verification ({label})"),
+            path.to_string_lossy().to_string(),
+        ),
+        None if cfg!(target_os = "windows") => (
+            true,
+            "In-app Cloudflare verification (auto-downloads portable Firefox on first use)"
+                .to_string(),
+            "on-demand".to_string(),
+        ),
+        None => (
+            false,
+            "In-app Cloudflare verification (install Mozilla Firefox)".to_string(),
+            String::new(),
+        ),
+    };
 
     serde_json::json!([
         {
@@ -530,13 +509,10 @@ fn deps_payload() -> serde_json::Value {
         },
         {
             "name": "Firefox Engine",
-            "purpose": "In-app Cloudflare verification (Gecko engine)",
+            "purpose": firefox_purpose,
             "required": true,
-            "found": firefox_bin.is_some(),
-            "path": firefox_bin
-                .as_ref()
-                .map(|(path, _)| path.to_string_lossy().to_string())
-                .unwrap_or_default()
+            "found": firefox_found,
+            "path": firefox_path
         },
         {
             "name": "Rust Engine",
@@ -558,16 +534,6 @@ fn deps_payload() -> serde_json::Value {
             "required": false,
             "found": ffmpeg_path.is_some(),
             "path": ffmpeg_path
-                .as_ref()
-                .map(|path| path.to_string_lossy().to_string())
-                .unwrap_or_default()
-        },
-        {
-            "name": "mpv",
-            "purpose": "Optional: play a playlist link",
-            "required": false,
-            "found": mpv_path.is_some(),
-            "path": mpv_path
                 .as_ref()
                 .map(|path| path.to_string_lossy().to_string())
                 .unwrap_or_default()
@@ -2618,7 +2584,7 @@ async fn post_open_cf_page(
     }
 
     let target_url = "https://animepahe.pw/";
-    let res = crate::firefox_solver::launch_firefox_verification(Arc::clone(&state), None);
+    let res = crate::firefox_solver::launch_firefox_verification(Arc::clone(&state), None).await;
 
     Ok(Json(serde_json::json!({
         "ok": true,

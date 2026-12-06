@@ -27,8 +27,7 @@
       "../static/icon.svg": "app-bundle/static/icon.svg",
       "../static/icon.png": "app-bundle/static/icon.png",
       "../anime.list": "app-bundle/anime.list",
-      "bin/": "app-bundle/bin/",
-      "firefox/": "app-bundle/firefox/"
+      "bin/": "app-bundle/bin/"
     },
     "windows": {
       "webviewInstallMode": {
