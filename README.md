@@ -5,51 +5,55 @@
 </p>
 
 <p align="center">
-  <strong>Fast, lightweight native AnimePahe stream extractor and concurrent downloader for Android & Linux.</strong>
+  <strong>Fast, lightweight AnimePahe stream extractor and concurrent downloader for Android, Windows &amp; Linux.</strong>
 </p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-blue.svg" alt="License: GPLv3" /></a>
-  <img src="https://img.shields.io/badge/Rust-1.75+-orange.svg?logo=rust" alt="Rust Version" />
-  <img src="https://img.shields.io/badge/Platform-Android%20%7C%20Linux-success.svg" alt="Platform" />
-  <img src="https://img.shields.io/badge/Architecture-ARM64%20%7C%20x86__64-informational.svg" alt="Architecture" />
+  <img src="https://img.shields.io/badge/Rust-stable-orange.svg?logo=rust" alt="Rust" />
+  <img src="https://img.shields.io/badge/Platform-Android%20%7C%20Windows%20%7C%20Linux-success.svg" alt="Platform" />
+  <img src="https://img.shields.io/badge/UI-React%2019%20%2B%20Vite-informational.svg" alt="UI" />
 </p>
 
 ---
 
 ## Overview
 
-**PaheFlow** is a modern, high-performance streaming client and batch downloader built specifically for AnimePahe. Designed from the ground up for speed, reliability, and cross-platform flexibility, PaheFlow pairs a native **Rust core** (using Tokio, Axum, and Reqwest) with a sleek, responsive Web interface and an Android native application.
+**PaheFlow** is a modern, high-performance streaming client and batch downloader built specifically for AnimePahe. It pairs a native **Rust core** (Tokio, Axum, Reqwest) with a **React 19 + Vite + Tailwind CSS** interface, packaged by **Tauri v2** for Android, Windows and Linux. A TypeScript/Express server mirrors the same API for browser-based development and contract-parity tests.
 
-Whether running as an APK on your phone or as a lightweight desktop service on Linux, PaheFlow eliminates the friction of streaming and downloading: it bypasses Cloudflare hurdles, extracts HLS playlists directly, and streams concurrent fragments with hardware-accelerated AES-128 decryption.
+Whether running as an APK on your phone or as a desktop app, PaheFlow removes the friction from streaming and downloading: it handles Cloudflare challenges, extracts HLS playlists directly, and streams concurrent fragments with hardware-accelerated AES-128 decryption.
 
 ---
 
 ## Key Features
 
-- ⚡ **High-Speed Multi-Fragment Downloader**: Download episodes using 1–64 concurrent HLS segment streams with automated chunk retries, exponential backoff, rate-limit throttling, and seamless MP4 remuxing.
-- 📱 **Native Android Application**:
-  - Embedded WebView UI bridged directly to the high-performance Rust core via JNI.
-  - **In-App Cloudflare Solver**: Solves Cloudflare Turnstile/clearance challenges seamlessly inside an in-app bottom sheet—no external browser or manual cookie copying needed.
-  - **Scoped Storage Resilient**: Automated POSIX writeability probes dynamically fall back from `Download/PaheFlow` to app-specific external or sandbox storage, completely eliminating `os error 1 (Operation not permitted)` crashes on Android 11+.
+- ⚡ **High-Speed Multi-Fragment Downloader**: 1–64 concurrent HLS segment streams with automated chunk retries, exponential backoff, rate-limit throttling, and seamless MP4 remuxing.
+- 🚀 **Concurrent Episode Downloads**: Download several episodes of the same anime in parallel (configurable via `concurrent_episodes`).
+- 📱 **Native Android Application** (arm64-v8a):
+  - WebView UI bridged to the high-performance Rust core.
+  - **In-App Cloudflare Verification**: Opens AnimePahe inside the app's WebView solver. The captured `cf_clearance` is only saved after the WebView itself can reach the AnimePahe API, so half-finished challenge cookies are never stored.
+  - **Scoped Storage Resilient**: Automated writeability probes fall back from `Download/PaheFlow` to app-specific external or sandbox storage, avoiding `os error 1` crashes on Android 11+.
   - In-app storage permission requests and status banners.
+- 🦊 **Cloudflare Handling on Desktop**:
+  - In-app **Firefox (Gecko)** verification window. Windows automatically downloads a portable Firefox runtime on first use if no Firefox-based browser is installed.
+  - Automatic `cf_clearance` detection from local Firefox profiles.
+  - TLS/HTTP2 impersonation through `curl-impersonate`.
 - 🎧 **Audio & Resolution Filtering**:
-  - Filter releases instantly by audio language: **Sub**, **Dub**, or **All**.
+  - Filter releases by audio language: **Sub**, **Dub**, or **All**.
   - Choose resolutions: 720p, 1080p, or 360p.
-  - View real-time **episode file sizes** (MB/GB) directly on episode badges.
+  - Real-time episode file sizes (MB/GB) on episode badges.
 - 🎨 **Modern Responsive UI**:
-  - Six refined colour themes: *Midnight* (default), *Daylight*, *Ink*, *Sepia*, *Nord*, and *Rose*.
-  - Real-time Server-Sent Events (SSE) log stream, progress bars, download speed, and ETA calculations.
+  - Six colour themes: *Midnight* (default), *Daylight*, *Ink*, *Sepia*, *Nord*, and *Rose*.
+  - Real-time Server-Sent Events (SSE) log stream, progress bars, download speed, and ETA.
   - One-tap episode range selectors (`1-12`, `13-24`, select all, invert).
 - 🛡️ **Robust Networking & Security**:
-  - Loopback-only binding (`127.0.0.1`), strict `Host` header enforcement to prevent DNS-rebinding attacks, and per-session security token authorization (`X-App-Token`).
-  - Automated DNS resolution fallbacks for AnimePahe and video CDN endpoints.
-  - Companion browser extension (`tools/extension`) for 1-click Cloudflare cookie synchronization on desktop.
-- 📚 **Library & File Manager**:
-  - Built-in video library with safe deletion guards, folder organization, and direct playback launching.
+  - Loopback-only binding (`127.0.0.1`), strict `Host` header enforcement against DNS rebinding, and per-session token authorization (`X-App-Token`).
+  - Smart DNS resolution with IPv4/IPv6 fallbacks for AnimePahe and video CDNs.
+- 📚 **Library & File Manager**: Built-in video library with safe deletion guards, folder organization, and direct playback launching.
+- 📊 **Download Statistics**: Persistent per-anime/episode download counters and sizes.
 - 📥 **Download Queue**:
-  - Queue anime from Browse (whole series) or queue the current episode selection with its options from the Episodes tab.
-  - A background pump downloads queued anime one after another; the queue pauses on manual stop or after repeated failures and resumes from the Queue tab.
+  - Queue anime from Browse (whole series) or the current episode selection from the Episodes tab.
+  - A background pump downloads queued anime one after another; the queue pauses on manual stop or repeated failures and resumes from the Queue tab.
   - Persists across restarts in `queue.json`.
 
 ---
@@ -58,30 +62,32 @@ Whether running as an APK on your phone or as a lightweight desktop service on L
 
 ```
                   ┌───────────────────────────────────────────┐
-                  │            PaheFlow UI Layer              │
-                  │  (Vanilla JS, SSE, Modern CSS Themes)     │
-                  └──────────────┬────────────────────────────┘
-                                 │ HTTP / SSE / REST API
-                                 ▼
+                  │          PaheFlow UI (React 19)           │
+                  │     Vite · Tailwind · SSE · REST          │
+                  └──────────────────┬────────────────────────┘
+                                     │ HTTP / SSE
+                                     ▼
 ┌─────────────────────────────────────────────────────────────┐
-│                      Rust Native Core                       │
+│                    Rust Native Core (src-tauri)             │
 │  ┌───────────────────────┐       ┌───────────────────────┐  │
-│  │   Axum / Tokio API    │◄─────►│    Runner & Engine    │  │
+│  │   Axum / Tokio API    │◄─────►│    Runner & Queue     │  │
 │  └───────────────────────┘       └───────────┬───────────┘  │
 │                                              ▼              │
 │  ┌───────────────────────┐       ┌───────────────────────┐  │
-│  │ Kwik / M3U8 Extractor │       │  HLS Fragment Engine  │  │
-│  │   & Dean Edwards      │       │ (AES-128 In-Flight)   │  │
+│  │ AnimePahe / Kwik API  │       │  HLS Fragment Engine  │  │
+│  │  & Cloudflare cookies │       │ (AES-128 In-Flight)   │  │
 │  └───────────────────────┘       └───────────────────────┘  │
-└──────────────────────────────┬──────────────────────────────┘
-                               │ JNI Interface (android.rs)
-                               ▼
-┌─────────────────────────────────────────────────────────────┐
-│                     Android App (Kotlin)                    │
-│  • Cloudflare BottomSheet Solver  • Scoped Storage Bridge   │
-│  • Foreground Service Watcher     • App Sandbox Manager     │
-└─────────────────────────────────────────────────────────────┘
+└───────────────┬──────────────────────────────┬──────────────┘
+                │ Tauri IPC                    │ JNI
+                ▼                              ▼
+┌───────────────────────────────┐  ┌───────────────────────────┐
+│  Tauri desktop shell          │  │  Kotlin Android app       │
+│  Windows / Linux              │  │  WebView CF solver,       │
+│                               │  │  storage bridge           │
+└───────────────────────────────┘  └───────────────────────────┘
 ```
+
+For browser-based development, `server.ts` (Express) mirrors the Rust API and serves the same React frontend; CI runs the API parity suite against both backends.
 
 ---
 
@@ -89,64 +95,60 @@ Whether running as an APK on your phone or as a lightweight desktop service on L
 
 ### Android (APK)
 
-1. Grab the latest `paheflow-vX.Y.Z.apk` from the Releases page or build from source below.
-   > **Release status:** the latest stable release is **v2.0.6**. Everything after it (v2.0.7 and up) is published as a **prerelease**.
+1. Grab the latest `paheflow-vX.Y.Z-arm64-v8a.apk` from the Releases page or build from source below.
 2. Install the APK on your device (Android 8.0+ / API 26+).
-3. Grant storage permissions when prompted so downloads can be saved directly to `Download/PaheFlow`.
-4. If prompted with a Cloudflare notice, tap **"Solve Cloudflare"**, solve the challenge in the sheet, and resume downloading immediately.
+3. Grant storage permissions when prompted so downloads can be saved to `Download/PaheFlow`.
+4. If Cloudflare is challenging requests, tap the in-app verification button, complete the challenge, and PaheFlow captures `cf_clearance` automatically once the session is verified.
 
-**In-app updates:** the update checker downloads the latest APK to `Downloads/PaheFlow` and hands it to your file
-manager or package installer with an **Open with…** dialog — the app never installs anything itself, so it holds no
-install-packages permission. You confirm the install in the installer that pops up.
+**In-app updates:** the update checker downloads the latest APK to `Downloads/PaheFlow` and hands it to your file manager or package installer with an **Open with…** dialog. The app never installs anything itself, so it holds no install-packages permission.
 
-> **Play Protect warning on install:** Google may show *"Harmful app blocked — this app may be harmful"* for sideloaded
-> APKs with no verdict history. This is a heuristic false positive for new apps — tap **Install anyway** if you trust the
-> source, and verify the APK's SHA-256 and signing certificate against the values in
-> [docs/play-protect.md](docs/play-protect.md). That document also contains the developer appeal procedure.
+> **Play Protect warning on install:** Google may show *"Harmful app blocked"* for sideloaded APKs with no verdict history. This is a heuristic false positive for new apps. Tap **Install anyway** if you trust the source, and verify the APK's SHA-256 against the checksum published with the release.
 
-### Linux Desktop
+### Windows Desktop
 
-#### Prerequisites
-- **Rust 1.75+** (`cargo` and `rustup`)
-- **ffmpeg** (for remuxing streams into standard MP4)
+Download the installer from Releases:
 
-#### 1. Quick Launch
-```bash
-# Clone the repository
-git clone <repository-url>
-cd animepahe_gui
+- `PaheFlow_X.Y.Z_x64-setup.exe` (NSIS)
+- `PaheFlow_X.Y.Z_x64_en-US.msi` (WiX)
 
-# Run dependency check / setup
-./requirements.sh
+Or run from source with the bundled PowerShell helpers:
 
-# Build release and launch
-./animepahe-gui
-```
-The launcher starts the local server on `http://127.0.0.1:8765/` and opens your default browser.
+```powershell
+# Check/install dependencies (ffmpeg, curl-impersonate, Rust, optional mpv)
+.\requirements.ps1
 
-#### 2. System Desktop Integration
-To install PaheFlow into your desktop application menu (`~/.local/share/applications`):
-```bash
-./install-desktop.sh
+# Build if needed and launch in the native Tauri window
+.\paheflow.ps1
 ```
 
-#### 3. Tauri Desktop Shell (Optional)
-If you prefer a standalone desktop window without launching an external browser:
+`paheflow.ps1 -Port 8765 -NoBrowser` runs the server only, without opening a browser.
+
+### Linux / Development
+
+Prerequisites: **Node.js 22+**, **npm**, **Rust stable**, and the usual Tauri Linux packages (`libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`, `libssl-dev`, `pkg-config`).
+
 ```bash
-cargo run --manifest-path src-tauri/Cargo.toml --release
+npm ci
+
+# Browser UI + TypeScript backend on http://localhost:3000
+npm run dev
+
+# Native Tauri desktop shell (Rust backend)
+npm run tauri:dev
 ```
 
 ---
 
 ## Configuration & Storage
 
-Settings are saved in `config.json` (created automatically with restricted `0600` permissions):
+Settings are saved in `config.json` (created with restricted `0600` permissions):
 
 ```json
 {
   "cf": "cf_clearance_cookie_value",
   "ua": "Mozilla/5.0 ...",
   "concurrent_fragments": 8,
+  "concurrent_episodes": 2,
   "download_dir": "/path/to/downloads"
 }
 ```
@@ -154,63 +156,91 @@ Settings are saved in `config.json` (created automatically with restricted `0600
 The download queue is stored next to it in `queue.json`; remove it to reset the queue.
 
 ### Storage Fallback Hierarchy (Android)
-On Android 11+, system Scoped Storage can prevent arbitrary file creation under `/storage/emulated/0/Download`. PaheFlow utilizes a 3-tier fallback strategy:
-1. **Primary**: `/storage/emulated/0/Download/PaheFlow` (Standard user Downloads folder).
-2. **App-Specific External**: `/storage/emulated/0/Android/data/com.animepahe.app/files/Download` (Accessible by file managers, unrestricted write access).
-3. **App Sandbox**: Internal app data directory.
+
+On Android 11+, Scoped Storage can prevent arbitrary file creation under `/storage/emulated/0/Download`. PaheFlow uses a 3-tier fallback:
+
+1. **Primary**: `/storage/emulated/0/Download/PaheFlow` (standard Downloads folder).
+2. **App-Specific External**: `/storage/emulated/0/Android/data/com.animepahe.paheflow/files/Download` (visible to file managers, unrestricted writes).
+3. **App Sandbox**: internal app data directory.
 
 ### Environment Variables
 
 | Variable | Description | Default |
 |---|---|---|
-| `ANIMEPAHE_GUI_PORT` | Custom port for local HTTP server | `8765` |
-| `ANIMEPAHE_GUI_NO_BROWSER` | Set to `1` to prevent auto-opening browser | `0` |
-| `ANIMEPAHE_GUI_RESOURCES` | Path to static assets (`static/` and `anime.list`) | Current dir / App dir |
-| `ANIMEPAHE_GUI_DATA_DIR` | Path to store writeable cache and `config.json` | Local app directory |
+| `PORT` / `ANIMEPAHE_GUI_PORT` | Port for the local HTTP server | `3000` (TS dev server), `3001` (headless Rust server) |
+| `ANIMEPAHE_GUI_HOST` | Bind host for the TS dev server | `0.0.0.0` |
+| `ANIMEPAHE_GUI_NO_BROWSER` | Set to `1` to prevent auto-opening a browser | `0` |
+| `ANIMEPAHE_GUI_RESOURCES` | Path to static assets (`static/`, `anime.list`, frontend dist) | Current dir / app dir |
+| `ANIMEPAHE_GUI_DATA_DIR` | Path for writable cache and `config.json` | Local app directory |
 
 ---
 
 ## Building from Source
 
-### Compiling Rust Engine & Android JNI Libraries
-Make sure the Android NDK and `cargo-ndk` are installed:
-```bash
-cargo install cargo-ndk
-rustup target add aarch64-linux-android x86_64-linux-android
+### Prerequisites
 
-# Build native libraries with symbol stripping
-RUSTFLAGS="--remap-path-prefix=$HOME=/workspace" cargo ndk \
-  -t arm64-v8a -t x86_64 \
-  -o android/app/src/main/jniLibs \
-  build --release
+- **Node.js 22+** and npm
+- **Rust stable** (`rustup`)
+- **Tauri v2 system dependencies** for your platform
+- For Android: **Java 17**, Android SDK 35, NDK 26.3, and the `aarch64-linux-android` Rust target
+
+### Frontend
+
+```bash
+npm ci
+npm run build   # vite build && tsc --noEmit
 ```
 
-### Assembling the Release APK
+### Desktop App (Tauri)
+
 ```bash
-cd android
-./gradlew assembleRelease
-# The release APK will be generated at android/app/build/outputs/apk/release/app-release.apk
+npm run tauri:dev
+
+# Windows installers (NSIS + MSI)
+npm run dist:win
 ```
+
+Windows builds bundle the runtime binaries from `src-tauri/bin/` (curl-impersonate, ffmpeg, mpv) via `scripts/ensure-windows-deps.mjs`.
+
+### Android APK
+
+```bash
+rustup target add aarch64-linux-android
+
+# Generate the Android project once
+npm run tauri -- android init --ci --skip-targets-install
+
+# Patch icons, cleartext loopback, R8 rules, WebView solver, etc.
+node scripts/configure-android-project.mjs
+
+# Build a signed arm64-v8a APK (arm64-v8a only)
+npm run tauri -- android build --apk --split-per-abi --target aarch64 --ci
+```
+
+Signed release APKs are produced by `.github/workflows/release.yml`, and the Windows installers by `.github/workflows/windows-release.yml`.
 
 ---
 
 ## Testing & CI/CD
 
-PaheFlow includes automated test suites covering all layers of the application:
-
 ```bash
-# 1. Rust unit & integration tests
-cargo test
+# TypeScript type-check and frontend build
+npm run lint
+npm run build
 
-# 2. Rust formatting & clippy linter
-cargo fmt --all --check
-cargo clippy -- -D warnings
+# API contract / TS-Rust parity tests
+npm run test:parity
 
-# 3. Python backend regression tests
-python3 -m unittest discover -s tests -v
+# Rust checks and unit tests
+cargo check --manifest-path src-tauri/Cargo.toml --all-targets
+cargo test --manifest-path src-tauri/Cargo.toml --lib
+
+# Run the parity suite against the headless Rust backend
+cargo build --manifest-path src-tauri/Cargo.toml --bin paheflow_server
+PARITY_BASE_URL=http://127.0.0.1:3001 npm run test:parity
 ```
 
-GitHub Actions automatically runs the full test matrix on every push and pull request via `.github/workflows/ci.yml`.
+GitHub Actions runs the full matrix on every push and pull request via `.github/workflows/ci.yml`, plus a Betterleaks secret scan over history and the working tree.
 
 ---
 
@@ -219,4 +249,5 @@ GitHub Actions automatically runs the full test matrix on every push and pull re
 This project is licensed under the **GNU General Public License v3.0 (GPL-3.0)**. See the [LICENSE](LICENSE) file for the full text.
 
 ### Third-Party Attributions
+
 - The legacy helper script `animepahe-dl.sh` is based on [KevCui/animepahe-dl](https://github.com/KevCui/animepahe-dl) and remains under its original WTFPL license.
