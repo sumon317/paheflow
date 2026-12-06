@@ -287,6 +287,72 @@ describe('Shared API Contract — Live Behavioral Parity', () => {
     const cleared = await clearRes.json();
     assert.equal(cleared.job.queue.length, 0);
 
+    const resumeRes = await fetch(`${baseUrl}/api/queue/resume`, {
+      method: 'POST',
+      headers: authHeaders(),
+      body: '{}',
+    });
+    assert.equal(resumeRes.status, 200);
+    const resumed = await resumeRes.json();
+    assert.equal(resumed.job.queueHold, false);
+    assert.equal(resumed.job.stopped, false);
+  });
+
+  test('queue group/episode pause and stop -> resume clear paused and stopped flags', async () => {
+    await fetch(`${baseUrl}/api/queue/pause`, {
+      method: 'POST',
+      headers: authHeaders(),
+      body: '{}',
+    });
+    const addRes = await fetch(`${baseUrl}/api/queue`, {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({ slug: 'resume-test-slug', title: 'Resume Test Anime', episodes: '1-2' }),
+    });
+    assert.equal(addRes.status, 200);
+    const added = await addRes.json();
+    const entry = added.job.queue.find((q) => q.slug === 'resume-test-slug');
+    assert.ok(entry, 'resume-test-slug must be queued');
+
+    // Pause group, then verify queue/resume unpauses it and clears hold
+    const grpPauseRes = await fetch(`${baseUrl}/api/queue/group/pause`, {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({ queueId: entry.id }),
+    });
+    assert.equal(grpPauseRes.status, 200);
+    const grpPaused = await grpPauseRes.json();
+    assert.equal(grpPaused.job.queue.find((q) => q.id === entry.id)?.status, 'paused');
+
+    // Also simulate stop while held, then pause-queue again so resume doesn't hit network
+    await fetch(`${baseUrl}/api/stop`, {
+      method: 'POST',
+      headers: authHeaders(),
+      body: '{}',
+    });
+    const epResumeRes = await fetch(`${baseUrl}/api/queue/ep/resume`, {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({ queueId: entry.id, epId: '1' }),
+    });
+    assert.equal(epResumeRes.status, 200);
+    const epResumed = await epResumeRes.json();
+    assert.equal(epResumed.job.queueHold, false);
+    assert.equal(epResumed.job.stopped, false);
+    const resumedEntry = epResumed.job.queue.find((q) => q.id === entry.id);
+    assert.ok(resumedEntry && resumedEntry.status !== 'paused');
+
+    // Clean up
+    await fetch(`${baseUrl}/api/queue/pause`, {
+      method: 'POST',
+      headers: authHeaders(),
+      body: '{}',
+    });
+    await fetch(`${baseUrl}/api/queue/clear`, {
+      method: 'POST',
+      headers: authHeaders(),
+      body: '{}',
+    });
     await fetch(`${baseUrl}/api/queue/resume`, {
       method: 'POST',
       headers: authHeaders(),

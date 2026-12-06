@@ -666,12 +666,20 @@ impl Runner {
                 return true;
             }
             if !st.running {
+                st.stopped = false;
+                self.stop_signal.store(false, Ordering::Relaxed);
                 self.job_pause_signal.store(false, Ordering::Relaxed);
                 self.ep_cancel_signal.store(false, Ordering::Relaxed);
+            } else if self.stop_signal.load(Ordering::Relaxed) {
+                self.suppress_hold_on_stop.store(true, Ordering::Relaxed);
             }
             st.paused = false;
             st.anime.slug.clone()
         };
+        self.cancelled_eps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
 
         let resumed_title = {
             let mut q = self.queue.lock().await;
@@ -760,39 +768,67 @@ impl Runner {
     }
 
     /// Global queue resume used by the Downloads tab "Resume downloads" controls.
-    /// Clears any queue hold and, when nothing runnable is queued yet, unpauses
-    /// all paused queue entries and episodes so downloads resume immediately.
+    /// Clears any queue hold / stop flag, unpauses all paused queue entries and
+    /// episodes, and retries failed entries if nothing else is runnable.
     pub async fn queue_resume_all(&self) -> bool {
         {
             let mut st = self.state.lock().await;
             if !st.running {
+                st.stopped = false;
+                self.stop_signal.store(false, Ordering::Relaxed);
                 self.job_pause_signal.store(false, Ordering::Relaxed);
                 self.ep_cancel_signal.store(false, Ordering::Relaxed);
+            } else if self.stop_signal.load(Ordering::Relaxed) {
+                self.suppress_hold_on_stop.store(true, Ordering::Relaxed);
             }
             st.paused = false;
         }
+        self.cancelled_eps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
 
         let was_held = self.queue_hold.swap(false, Ordering::Relaxed);
         let (unpaused_count, has_runnable) = {
             let mut q = self.queue.lock().await;
-            let already_runnable = q.iter().any(|e| {
+            let mut touched = 0usize;
+            for entry in q.iter_mut() {
+                let mut entry_changed = false;
+                for item in &mut entry.episode_items {
+                    if item.status == "paused" {
+                        item.status = "queued".to_string();
+                        item.error.clear();
+                        entry_changed = true;
+                    }
+                }
+                if entry.status == "paused" {
+                    entry.status = "queued".to_string();
+                    entry.error.clear();
+                    entry_changed = true;
+                }
+                if entry_changed {
+                    touched += 1;
+                }
+            }
+            let mut runnable_now = q.iter().any(|e| {
                 e.status == "downloading"
                     || (e.status == "queued"
                         && (e.episode_items.is_empty()
                             || e.episode_items.iter().any(|i| i.status == "queued")))
             });
-            let mut touched = 0usize;
-            if !already_runnable {
+            // If nothing is runnable after unpausing, retry any failed entries/episodes
+            // so Resume Queue never appears to do nothing when only failed items remain.
+            if !runnable_now {
                 for entry in q.iter_mut() {
                     let mut entry_changed = false;
                     for item in &mut entry.episode_items {
-                        if item.status == "paused" {
+                        if item.status == "failed" {
                             item.status = "queued".to_string();
                             item.error.clear();
                             entry_changed = true;
                         }
                     }
-                    if entry.status == "paused" {
+                    if entry.status == "failed" {
                         entry.status = "queued".to_string();
                         entry.error.clear();
                         entry_changed = true;
@@ -801,17 +837,17 @@ impl Runner {
                         touched += 1;
                     }
                 }
+                runnable_now = q.iter().any(|e| {
+                    e.status == "downloading"
+                        || (e.status == "queued"
+                            && (e.episode_items.is_empty()
+                                || e.episode_items.iter().any(|i| i.status == "queued")))
+                });
             }
-            let runnable_now = q.iter().any(|e| {
-                e.status == "downloading"
-                    || (e.status == "queued"
-                        && (e.episode_items.is_empty()
-                            || e.episode_items.iter().any(|i| i.status == "queued")))
-            });
             (touched, runnable_now)
         };
 
-        if was_held || unpaused_count > 0 {
+        if was_held || unpaused_count > 0 || has_runnable {
             self.queue_failures.store(0, Ordering::Relaxed);
             if has_runnable {
                 self.pump_notify.notify_one();
@@ -1595,8 +1631,12 @@ impl Runner {
             let mut st = self.state.lock().await;
             st.paused = false;
             if !st.running {
+                st.stopped = false;
+                self.stop_signal.store(false, Ordering::Relaxed);
                 self.job_pause_signal.store(false, Ordering::Relaxed);
                 self.ep_cancel_signal.store(false, Ordering::Relaxed);
+            } else if self.stop_signal.load(Ordering::Relaxed) {
+                self.suppress_hold_on_stop.store(true, Ordering::Relaxed);
             }
         }
 
@@ -1972,12 +2012,20 @@ impl Runner {
 
         if status == "queued" {
             // Unpausing an episode indicates intent to resume downloading
+            self.cancelled_eps
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|(s, e)| !(s == &entry_slug && e == ep_id));
             {
                 let mut st = self.state.lock().await;
                 st.paused = false;
                 if !st.running {
+                    st.stopped = false;
+                    self.stop_signal.store(false, Ordering::Relaxed);
                     self.job_pause_signal.store(false, Ordering::Relaxed);
                     self.ep_cancel_signal.store(false, Ordering::Relaxed);
+                } else if self.stop_signal.load(Ordering::Relaxed) {
+                    self.suppress_hold_on_stop.store(true, Ordering::Relaxed);
                 }
             }
             self.queue_hold.store(false, Ordering::Relaxed);
@@ -2043,12 +2091,13 @@ impl Runner {
             )
         };
 
-        let (was_active, has_other_queued) = {
+        let (was_active, entry_slug, has_other_queued) = {
             let mut q = self.queue.lock().await;
             let entry = q
                 .iter_mut()
                 .find(|e| e.id == queue_id)
                 .ok_or_else(|| format!("Queue entry {} not found.", queue_id))?;
+            let entry_slug = entry.slug.clone();
             let is_active_entry =
                 entry.status == "downloading" || (is_running && entry.slug == active_slug);
             for item in &mut entry.episode_items {
@@ -2091,16 +2140,24 @@ impl Runner {
                     && (e.episode_items.is_empty()
                         || e.episode_items.iter().any(|i| i.status == "queued"))
             });
-            (is_active_entry, has_other)
+            (is_active_entry, entry_slug, has_other)
         };
 
         if status == "queued" {
+            self.cancelled_eps
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|(s, _)| s != &entry_slug);
             {
                 let mut st = self.state.lock().await;
                 st.paused = false;
                 if !st.running {
+                    st.stopped = false;
+                    self.stop_signal.store(false, Ordering::Relaxed);
                     self.job_pause_signal.store(false, Ordering::Relaxed);
                     self.ep_cancel_signal.store(false, Ordering::Relaxed);
+                } else if self.stop_signal.load(Ordering::Relaxed) {
+                    self.suppress_hold_on_stop.store(true, Ordering::Relaxed);
                 }
             }
             self.queue_hold.store(false, Ordering::Relaxed);
@@ -2998,9 +3055,14 @@ impl RunnerHelper {
         {
             let mut q = self.queue.lock().await;
             if let Some(entry) = q.iter_mut().find(|e| e.slug == slug) {
+                let fallback_status = if entry.status == "queued" {
+                    "queued"
+                } else {
+                    "paused"
+                };
                 if let Some(item) = entry.episode_items.iter_mut().find(|i| i.ep_id == ep_num) {
                     if item.status == "downloading" {
-                        item.status = "paused".to_string();
+                        item.status = fallback_status.to_string();
                     }
                     if item.status == "paused" || item.status == "queued" {
                         if cur_pct > item.percent {
@@ -4647,9 +4709,14 @@ impl RunnerHelper {
                         entry.status = if has_queued { "queued" } else { "paused" }.to_string();
                         changed = true;
                     }
+                    let fallback_item_status = if entry.status == "paused" {
+                        "paused"
+                    } else {
+                        "queued"
+                    };
                     for item in &mut entry.episode_items {
                         if item.status == "downloading" {
-                            item.status = "paused".to_string();
+                            item.status = fallback_item_status.to_string();
                             item.speed.clear();
                             item.eta.clear();
                             changed = true;
@@ -6717,5 +6784,42 @@ mod tests {
 
         release_data_dir(&dir);
     }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // env-var guard intentionally spans the test
+    async fn test_resume_after_stop_clears_stopped_so_pump_starts() {
+        let (_env_guard, dir) = with_data_dir("resume_after_stop");
+        let entry = queue_entry(1, "stopped-show", "downloading");
+        let runner = runner_with(vec![entry], false, true, Some(1), "stopped-show").await;
+
+        // First pump tick requeues and holds the queue after manual stop.
+        runner.queue_tick(HttpClient::new()).await;
+        let held = runner.snapshot(false).await;
+        assert!(held.queue_hold);
+        assert!(held.stopped);
+
+        // Resuming the queue must clear both queue_hold AND stopped so the next
+        // pump_decision returns Start instead of trapping in HoldAfterStop.
+        assert!(runner.queue_resume_all().await);
+        let resumed = runner.snapshot(false).await;
+        assert!(!resumed.queue_hold);
+        assert!(!resumed.stopped);
+        assert_eq!(
+            pump_decision(
+                resumed.running,
+                resumed.stopped,
+                resumed.exit_code,
+                &resumed.anime.slug,
+                resumed.queue_hold,
+                &resumed.queue,
+            ),
+            PumpDecision::Start {
+                id: resumed.queue[0].id
+            }
+        );
+
+        release_data_dir(&dir);
+    }
 }
+
 

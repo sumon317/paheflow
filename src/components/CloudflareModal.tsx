@@ -17,10 +17,7 @@ import { apiPost, getAppToken } from '../lib/api.ts';
 import type { PublicConfig } from '../types.ts';
 
 interface AndroidBridgeLike {
-  hasInbuiltGecko?: () => boolean;
   solverEngine?: () => string;
-  openGeckoViewSolver?: () => void;
-  openGeckoViewSolverWithAuth?: (apiBase: string, appToken: string) => void;
   openCloudflareSolver?: () => void;
   openCloudflareSolverWithAuth?: (apiBase: string, appToken: string) => void;
 }
@@ -107,24 +104,7 @@ export function CloudflareModal({
   const androidBridgeNow = getAndroidBridge();
   const hasAndroidInAppSolver =
     typeof androidBridgeNow?.openCloudflareSolverWithAuth === 'function' ||
-    typeof androidBridgeNow?.openGeckoViewSolverWithAuth === 'function' ||
-    typeof androidBridgeNow?.openGeckoViewSolver === 'function' ||
     typeof androidBridgeNow?.openCloudflareSolver === 'function';
-  const androidSolverEngine: 'gecko' | 'webview' = (() => {
-    if (!androidBridgeNow) return 'gecko';
-    try {
-      const eng = androidBridgeNow.solverEngine?.();
-      if (eng === 'webview') return 'webview';
-      if (eng === 'gecko') return 'gecko';
-      if (typeof androidBridgeNow.hasInbuiltGecko === 'function') {
-        return androidBridgeNow.hasInbuiltGecko() ? 'gecko' : 'webview';
-      }
-    } catch {
-      // Fallback below
-    }
-    return 'gecko';
-  })();
-  const isAndroidWebView = hasAndroidInAppSolver && androidSolverEngine === 'webview';
 
   const stopPolling = useCallback(() => {
     if (pollTimerRef.current !== null) {
@@ -205,17 +185,15 @@ export function CloudflareModal({
     const onSynced = () => {
       stopPolling();
       void finishVerification(
-        isAndroidWebView ? 'In-App WebView Verification' : 'Built-in Gecko Verification',
+        hasAndroidInAppSolver ? 'In-App WebView Verification' : 'Built-in Gecko Verification',
       );
     };
     const onClosed = () => {
       stopPolling();
       setPhase((cur) => (cur === 'solving' ? 'idle' : cur));
       setStatusMessage((cur) =>
-        cur.includes('GeckoView') || cur.includes('WebView')
-          ? `Verification window closed before clearance was captured. Tap ${
-              isAndroidWebView ? 'In-App Verification' : 'In-App Gecko Verification'
-            } to try again.`
+        cur.includes('WebView')
+          ? 'Verification window closed before clearance was captured. Tap In-App Verification to try again.'
           : cur,
       );
     };
@@ -225,7 +203,7 @@ export function CloudflareModal({
       window.removeEventListener('animepahe-cookie-synced', onSynced);
       window.removeEventListener('animepahe-solver-closed', onClosed);
     };
-  }, [open, stopPolling, finishVerification, isAndroidWebView]);
+  }, [open, stopPolling, finishVerification, hasAndroidInAppSolver]);
 
   const startCookiePolling = useCallback(() => {
     pollStartedAtRef.current = Date.now();
@@ -269,17 +247,11 @@ export function CloudflareModal({
       setPhase('solving');
       setLaunchedExternally(true);
       setStatusMessage(
-        isAndroidWebView
-          ? 'Opening PaheFlow’s built-in Android WebView solver. Complete the human check — cf_clearance will sync automatically…'
-          : 'Opening PaheFlow’s built-in Firefox (GeckoView) engine. Complete the human check — cf_clearance will sync automatically…',
+        'Opening PaheFlow’s built-in Android WebView solver. Complete the human check — cf_clearance will sync automatically…',
       );
       startCookiePolling();
       if (typeof androidBridge.openCloudflareSolverWithAuth === 'function') {
         androidBridge.openCloudflareSolverWithAuth(window.location.origin, getAppToken());
-      } else if (typeof androidBridge.openGeckoViewSolverWithAuth === 'function') {
-        androidBridge.openGeckoViewSolverWithAuth(window.location.origin, getAppToken());
-      } else if (typeof androidBridge.openGeckoViewSolver === 'function') {
-        androidBridge.openGeckoViewSolver();
       } else if (typeof androidBridge.openCloudflareSolver === 'function') {
         androidBridge.openCloudflareSolver();
       }
@@ -424,20 +396,15 @@ export function CloudflareModal({
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="space-y-0.5">
                   <h3 className="text-sm font-semibold text-ink">
-                    {isAndroidWebView ? 'In-App Cloudflare Verification' : 'In-App Gecko Verification'}
+                    {hasAndroidInAppSolver
+                      ? 'In-App Cloudflare Verification'
+                      : 'In-App Gecko Verification'}
                   </h3>
                   <p className="text-xs text-ink-muted">
-                    {isAndroidWebView ? (
+                    {hasAndroidInAppSolver ? (
                       <>
                         Opens animepahe.pw inside PaheFlow&apos;s built-in Android WebView solver —
                         complete the human check and{' '}
-                        <code className="font-mono text-ink">cf_clearance</code> is captured
-                        automatically.
-                      </>
-                    ) : hasAndroidInAppSolver ? (
-                      <>
-                        Opens animepahe.pw inside PaheFlow&apos;s built-in Firefox (GeckoView)
-                        engine — no external browser required. Complete the human check and{' '}
                         <code className="font-mono text-ink">cf_clearance</code> is captured
                         automatically.
                       </>
@@ -469,7 +436,7 @@ export function CloudflareModal({
                     ? 'Waiting for Verification…'
                     : phase === 'verifying'
                       ? 'Verifying…'
-                      : isAndroidWebView
+                      : hasAndroidInAppSolver
                         ? 'In-App Verification'
                         : 'In-App Gecko Verification'}
                 </button>

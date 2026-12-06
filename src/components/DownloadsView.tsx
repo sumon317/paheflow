@@ -76,7 +76,11 @@ export function DownloadsView({
   const hasPausedEntries = job.queue.some(
     (e) => e.status === 'paused' || e.episodeItems.some((i) => i.status === 'paused'),
   );
-  const showResumeQueue = job.queueHold || (!hasRunnableQueued && hasPausedEntries);
+  const hasFailedEntries = job.queue.some(
+    (e) => e.status === 'failed' || e.episodeItems.some((i) => i.status === 'failed'),
+  );
+  const showResumeQueue =
+    job.queueHold || (!hasRunnableQueued && (hasPausedEntries || hasFailedEntries));
 
   return (
     <div className="space-y-6 pb-10">
@@ -283,7 +287,18 @@ export function DownloadsView({
           ) : (
             job.queue.map((entry) => {
               const isOpen = expandedGroups[entry.id] ?? true;
-              const canResumeGroup = entry.status === 'paused' || entry.status === 'failed';
+              const canResumeGroup =
+                entry.status === 'paused' ||
+                entry.status === 'failed' ||
+                (job.queueHold && entry.status === 'queued') ||
+                (entry.status === 'queued' &&
+                  entry.episodeItems.length > 0 &&
+                  !entry.episodeItems.some(
+                    (i) => i.status === 'queued' || i.status === 'downloading',
+                  ) &&
+                  entry.episodeItems.some(
+                    (i) => i.status === 'paused' || i.status === 'failed',
+                  ));
               const isDoneGroup = entry.status === 'done';
               const doneCount = entry.episodeItems.filter(
                 (i) => i.status === 'done' || i.status === 'skipped',
@@ -411,7 +426,9 @@ export function DownloadsView({
                                     <ArrowUp className="h-3 w-3" />
                                   </button>
                                 )}
-                                {ep.status === 'paused' || ep.status === 'failed' ? (
+                                {ep.status === 'paused' ||
+                                ep.status === 'failed' ||
+                                (job.queueHold && ep.status === 'queued') ? (
                                   <button
                                     type="button"
                                     onClick={() => void onResumeEp(entry.id, ep.epId)}
