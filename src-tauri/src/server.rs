@@ -17,7 +17,7 @@ use std::convert::Infallible;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tower_http::cors::{AllowOrigin, CorsLayer};
@@ -33,6 +33,10 @@ pub struct AppState {
     pub runner: Arc<Runner>,
     pub token: String,
     pub last_credential_sync_at: Arc<AtomicU64>,
+    /// HTTP status the Android solver WebView got when it fetched AnimePahe's
+    /// API itself (-1 = not reported). Used to tell a bad cookie apart from a
+    /// client-fingerprint rejection.
+    pub webview_api_status: AtomicI64,
 }
 
 impl AppState {
@@ -643,6 +647,10 @@ async fn post_sync_credentials(
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({ "ok": false, "error": "Invalid or missing session token" })),
         ));
+    }
+
+    if let Some(wv) = body.get("wv").and_then(|v| v.as_i64()) {
+        state.webview_api_status.store(wv, Ordering::SeqCst);
     }
 
     let mut current = read_config();
@@ -2244,7 +2252,8 @@ async fn post_test_connection(
             "client": client_name,
             "impersonate": impersonate,
             "ipFamily": ip_family,
-            "ua": cfg.ua
+            "ua": cfg.ua,
+            "webviewStatus": state.webview_api_status.load(Ordering::SeqCst)
         }))),
         Err(e) => Ok(Json(serde_json::json!({
             "ok": false,
@@ -2253,7 +2262,8 @@ async fn post_test_connection(
             "client": client_name,
             "impersonate": impersonate,
             "ipFamily": ip_family,
-            "ua": cfg.ua
+            "ua": cfg.ua,
+            "webviewStatus": state.webview_api_status.load(Ordering::SeqCst)
         }))),
     }
 }
@@ -2697,6 +2707,7 @@ pub fn build_app_state(runner: Arc<Runner>, client: HttpClient, token: Option<St
         runner,
         token: token.unwrap_or_else(generate_token),
         last_credential_sync_at: Arc::new(AtomicU64::new(0)),
+        webview_api_status: AtomicI64::new(-1),
     })
 }
 
