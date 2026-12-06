@@ -46,9 +46,47 @@ mod desktop {
         data_dir().join("firefox-solver-profile")
     }
 
+    #[cfg(target_os = "windows")]
+    const FIREFOX_WIN64_DOWNLOAD_URL: &str =
+        "https://download.mozilla.org/?product=firefox-latest-ssl&os=win64&lang=en-US";
+
+    #[cfg(target_os = "windows")]
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    #[cfg(target_os = "windows")]
+    static PORTABLE_INSTALL_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+    #[cfg(target_os = "windows")]
+    const PORTABLE_SKIP_ENTRIES: &[&str] = &[
+        "updater.exe",
+        "updater.ini",
+        "crashreporter.exe",
+        "crashreporter.ini",
+        "minidump-analyzer.exe",
+        "maintenanceservice.exe",
+        "maintenanceservice_installer.exe",
+        "pingsender.exe",
+        "default-browser-agent.exe",
+        "update-settings.ini",
+        "uninstall",
+    ];
+
+    #[cfg(target_os = "windows")]
+    fn portable_firefox_dir() -> PathBuf {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            return PathBuf::from(local).join("PaheFlow").join("firefox");
+        }
+        data_dir().join("firefox")
+    }
+
+    #[cfg(target_os = "windows")]
+    fn is_valid_portable_firefox_dir(dir: &Path) -> bool {
+        dir.join("firefox.exe").is_file() && dir.join("xul.dll").is_file()
+    }
+
     /// Locate a genuine Firefox / Gecko engine binary across bundled portable
-    /// folders, standard OS install locations, Microsoft Store AppX packages,
-    /// and `PATH`.
+    /// folders, PaheFlow's on-demand portable runtime, standard OS install
+    /// locations, Microsoft Store AppX packages, and `PATH`.
     pub fn find_firefox_binary() -> Option<(PathBuf, String)> {
         let mut candidates: Vec<(PathBuf, &'static str)> = Vec::new();
 
@@ -76,12 +114,20 @@ mod desktop {
 
         #[cfg(target_os = "windows")]
         {
+            let portable = portable_firefox_dir();
+            if is_valid_portable_firefox_dir(&portable) {
+                return Some((portable.join("firefox.exe"), "Firefox (Portable)".to_string()));
+            }
+            let fallback_portable = data_dir().join("firefox");
+            if fallback_portable != portable && is_valid_portable_firefox_dir(&fallback_portable) {
+                return Some((
+                    fallback_portable.join("firefox.exe"),
+                    "Firefox (Portable)".to_string(),
+                ));
+            }
+
             if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
                 let local_path = PathBuf::from(&local);
-                candidates.push((
-                    local_path.join("PaheFlow").join("firefox").join("firefox.exe"),
-                    "Firefox (Portable)",
-                ));
                 candidates.push((
                     local_path
                         .join("Microsoft")
@@ -160,6 +206,280 @@ mod desktop {
         }
 
         None
+    }
+
+    #[cfg(target_os = "windows")]
+    struct TempDirGuard(PathBuf);
+
+    #[cfg(target_os = "windows")]
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn find_7z_binary() -> Option<PathBuf> {
+        for bin in ["7z", "7za"] {
+            if let Ok(path) = which::which(bin) {
+                return Some(path);
+            }
+        }
+        for env_key in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(base) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
+                let candidate = PathBuf::from(base).join("7-Zip").join("7z.exe");
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "windows")]
+    fn copy_dir_filtered(src: &Path, dst: &Path) -> Result<(), String> {
+        fs::create_dir_all(dst)
+            .map_err(|e| format!("Failed creating portable Firefox directory: {e}"))?;
+        let entries = fs::read_dir(src)
+            .map_err(|e| format!("Failed reading extracted Firefox files: {e}"))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("Failed reading directory entry: {e}"))?;
+            let file_name = entry.file_name();
+            let lower = file_name.to_string_lossy().to_ascii_lowercase();
+            if PORTABLE_SKIP_ENTRIES.contains(&lower.as_str()) {
+                continue;
+            }
+            let src_path = entry.path();
+            let dst_path = dst.join(&file_name);
+            let file_type = entry
+                .file_type()
+                .map_err(|e| format!("Failed inspecting extracted file: {e}"))?;
+            if file_type.is_dir() {
+                copy_dir_filtered(&src_path, &dst_path)?;
+            } else if file_type.is_file() {
+                fs::copy(&src_path, &dst_path)
+                    .map_err(|e| format!("Failed copying {}: {e}", file_name.to_string_lossy()))?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    fn prune_unneeded_firefox_helpers(dir: &Path) {
+        for name in PORTABLE_SKIP_ENTRIES {
+            let target = dir.join(name);
+            if target.is_dir() {
+                let _ = fs::remove_dir_all(&target);
+            } else if target.is_file() {
+                let _ = fs::remove_file(&target);
+            }
+        }
+    }
+
+    /// Download and extract a self-contained portable Firefox (Gecko) runtime into
+    /// `%LOCALAPPDATA%\PaheFlow\firefox` on Windows when no Firefox-based browser is
+    /// installed. Works without administrator privileges or bundled 7-Zip.
+    #[cfg(target_os = "windows")]
+    async fn ensure_portable_firefox_windows() -> Result<(PathBuf, String), String> {
+        use futures_util::StreamExt;
+        use std::os::windows::process::CommandExt;
+        use tokio::io::AsyncWriteExt;
+
+        let lock = PORTABLE_INSTALL_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
+        let _guard = lock.lock().await;
+
+        if let Some(found) = find_firefox_binary() {
+            return Ok(found);
+        }
+
+        let work_dir =
+            std::env::temp_dir().join(format!("paheflow-firefox-setup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&work_dir);
+        fs::create_dir_all(&work_dir)
+            .map_err(|e| format!("Failed creating temporary setup directory: {e}"))?;
+        let _cleanup = TempDirGuard(work_dir.clone());
+
+        let installer_path = work_dir.join("firefox-setup.exe");
+        println!(
+            "[Firefox-Solver] No local Firefox found; downloading portable Mozilla Firefox runtime..."
+        );
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::limited(10))
+            .connect_timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(300))
+            .user_agent("PaheFlow/2.0")
+            .build()
+            .map_err(|e| format!("Failed initializing Firefox downloader: {e}"))?;
+
+        let response = client
+            .get(FIREFOX_WIN64_DOWNLOAD_URL)
+            .send()
+            .await
+            .map_err(|e| {
+                format!(
+                    "Failed downloading portable Firefox from Mozilla ({e}). Install Mozilla Firefox manually and try again."
+                )
+            })?;
+
+        if !response.status().is_success() {
+            return Err(format!(
+                "Mozilla download server returned HTTP {}. Install Mozilla Firefox manually and try again.",
+                response.status().as_u16()
+            ));
+        }
+
+        let mut stream = response.bytes_stream();
+        let mut out_file = tokio::fs::File::create(&installer_path)
+            .await
+            .map_err(|e| format!("Failed creating temporary Firefox installer file: {e}"))?;
+        let mut downloaded_bytes: u64 = 0;
+
+        while let Some(chunk_res) = stream.next().await {
+            let chunk = chunk_res.map_err(|e| {
+                format!(
+                    "Interrupted while downloading portable Firefox ({e}). Check your connection and try again."
+                )
+            })?;
+            out_file
+                .write_all(&chunk)
+                .await
+                .map_err(|e| format!("Failed writing portable Firefox installer: {e}"))?;
+            downloaded_bytes += chunk.len() as u64;
+        }
+        out_file
+            .flush()
+            .await
+            .map_err(|e| format!("Failed flushing portable Firefox installer: {e}"))?;
+        drop(out_file);
+
+        if downloaded_bytes < 5 * 1024 * 1024 {
+            return Err(format!(
+                "Downloaded Firefox installer looks incomplete ({downloaded_bytes} bytes). Install Mozilla Firefox manually and try again."
+            ));
+        }
+
+        let target_dir = portable_firefox_dir();
+        if let Some(parent) = target_dir.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed creating PaheFlow local data directory: {e}"))?;
+        }
+
+        // Stage 1: If 7-Zip is available, unpack directly with zero Windows registry writes.
+        if let Some(seven_zip) = find_7z_binary() {
+            println!("[Firefox-Solver] Extracting portable Firefox via 7-Zip...");
+            let extract_dir = work_dir.join("extracted");
+            let mut std_cmd = std::process::Command::new(&seven_zip);
+            std_cmd
+                .arg("x")
+                .arg("-y")
+                .arg(format!("-o{}", extract_dir.display()))
+                .arg(&installer_path)
+                .creation_flags(CREATE_NO_WINDOW);
+
+            let extract_ok = tokio::time::timeout(
+                Duration::from_secs(180),
+                tokio::process::Command::from(std_cmd).output(),
+            )
+            .await
+            .ok()
+            .and_then(|res| res.ok())
+            .map(|out| out.status.success())
+            .unwrap_or(false);
+
+            let core_dir = extract_dir.join("core");
+            if extract_ok && is_valid_portable_firefox_dir(&core_dir) {
+                let staging_dir = target_dir.with_file_name("firefox-staging");
+                let _ = fs::remove_dir_all(&staging_dir);
+                let copy_res = tokio::task::spawn_blocking(move || {
+                    copy_dir_filtered(&core_dir, &staging_dir)?;
+                    let _ = fs::remove_dir_all(&target_dir);
+                    fs::rename(&staging_dir, &target_dir)
+                        .map_err(|e| format!("Failed finalizing portable Firefox folder: {e}"))?;
+                    Ok::<(), String>(())
+                })
+                .await
+                .map_err(|e| format!("Portable Firefox extraction task failed: {e}"))?;
+
+                if let Err(err) = copy_res {
+                    println!("[Firefox-Solver] 7-Zip copy fallback ({err}); trying silent INI installer...");
+                }
+            }
+        }
+
+        // Stage 2: Official Mozilla silent INI extraction into user-local %LOCALAPPDATA%
+        // with __COMPAT_LAYER=RunAsInvoker (no UAC admin prompt, no shortcuts, no 7-Zip required).
+        let target_dir = portable_firefox_dir();
+        if !is_valid_portable_firefox_dir(&target_dir) {
+            println!(
+                "[Firefox-Solver] Installing portable Firefox into {}...",
+                target_dir.display()
+            );
+            let _ = fs::remove_dir_all(&target_dir);
+            let ini_path = work_dir.join("install.ini");
+            let ini_content = format!(
+                "[Install]\r\nInstallDirectoryPath={}\r\nCloseAppNoPrompt=true\r\nQuickLaunchShortcut=false\r\nDesktopShortcut=false\r\nStartMenuShortcuts=false\r\nTaskbarShortcut=false\r\nMaintenanceService=false\r\nOptionalExtensions=false\r\nRegisterDefaultAgent=false\r\n",
+                target_dir.display()
+            );
+            fs::write(&ini_path, ini_content)
+                .map_err(|e| format!("Failed writing Firefox installer config: {e}"))?;
+
+            let mut std_cmd = std::process::Command::new(&installer_path);
+            std_cmd
+                .env("__COMPAT_LAYER", "RunAsInvoker")
+                .creation_flags(CREATE_NO_WINDOW)
+                .raw_arg(format!("/INI=\"{}\"", ini_path.display()));
+
+            let install_output = tokio::time::timeout(
+                Duration::from_secs(180),
+                tokio::process::Command::from(std_cmd).output(),
+            )
+            .await
+            .map_err(|_| {
+                "Timed out while extracting portable Firefox. Install Mozilla Firefox manually and try again."
+                    .to_string()
+            })?
+            .map_err(|e| {
+                format!(
+                    "Failed running Mozilla Firefox portable installer ({e}). Install Mozilla Firefox manually and try again."
+                )
+            })?;
+
+            if !is_valid_portable_firefox_dir(&target_dir) {
+                for _ in 0..20 {
+                    if is_valid_portable_firefox_dir(&target_dir) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            }
+
+            if !is_valid_portable_firefox_dir(&target_dir) {
+                return Err(format!(
+                    "Portable Firefox setup exited with status {} without producing firefox.exe. Install Mozilla Firefox manually and try again.",
+                    install_output
+                        .status
+                        .code()
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "unknown".to_string())
+                ));
+            }
+
+            prune_unneeded_firefox_helpers(&target_dir);
+        }
+
+        if is_valid_portable_firefox_dir(&target_dir) {
+            println!(
+                "[Firefox-Solver] Portable Firefox ready at {}",
+                target_dir.display()
+            );
+            Ok((target_dir.join("firefox.exe"), "Firefox (Portable)".to_string()))
+        } else {
+            Err(
+                "Could not prepare portable Firefox runtime. Install Mozilla Firefox manually and try again."
+                    .to_string(),
+            )
+        }
     }
 
     fn prepare_solver_profile(profile_dir: &Path) -> Result<(), String> {
@@ -264,20 +584,40 @@ user_pref("privacy.clearOnShutdown.cookies", false);
         true
     }
 
-    pub fn launch_firefox_verification(
+    pub async fn launch_firefox_verification(
         backend: Arc<AppState>,
         on_synced: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> FirefoxLaunchResult {
-        let Some((bin_path, browser_label)) = find_firefox_binary() else {
-            return FirefoxLaunchResult {
-                launched: false,
-                browser: None,
-                engine: "firefox-gecko",
-                error: Some(
-                    "Firefox (Gecko) is required for AnimePahe verification, but no Firefox-based browser was found. Install Mozilla Firefox (or LibreWolf, Waterfox, Floorp, or Zen Browser) and try again."
-                        .to_string(),
-                ),
-            };
+        let (bin_path, browser_label) = match find_firefox_binary() {
+            Some(found) => found,
+            None => {
+                #[cfg(target_os = "windows")]
+                {
+                    match ensure_portable_firefox_windows().await {
+                        Ok(found) => found,
+                        Err(err) => {
+                            return FirefoxLaunchResult {
+                                launched: false,
+                                browser: None,
+                                engine: "firefox-gecko",
+                                error: Some(err),
+                            };
+                        }
+                    }
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    return FirefoxLaunchResult {
+                        launched: false,
+                        browser: None,
+                        engine: "firefox-gecko",
+                        error: Some(
+                            "Firefox (Gecko) is required for AnimePahe verification, but no Firefox-based browser was found. Install Mozilla Firefox (or LibreWolf, Waterfox, Floorp, or Zen Browser) and try again."
+                                .to_string(),
+                        ),
+                    };
+                }
+            }
         };
 
         // Close any previous PaheFlow solver window before spawning a fresh one.
@@ -424,13 +764,13 @@ pub fn solver_profile_dir() -> std::path::PathBuf {
     desktop::solver_profile_dir()
 }
 
-pub fn launch_firefox_verification(
+pub async fn launch_firefox_verification(
     backend: Arc<AppState>,
     on_synced: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> FirefoxLaunchResult {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        desktop::launch_firefox_verification(backend, on_synced)
+        desktop::launch_firefox_verification(backend, on_synced).await
     }
 
     #[cfg(any(target_os = "android", target_os = "ios"))]
