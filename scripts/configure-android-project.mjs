@@ -365,6 +365,7 @@ class WebViewSolverActivity : AppCompatActivity() {
     private val observedUrls = Collections.synchronizedSet(LinkedHashSet<String>())
     private var lastFailedCookie: String = ""
     private var lastFailedAt: Long = 0L
+    private var lastFailedHard: Boolean = false
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -658,8 +659,9 @@ class WebViewSolverActivity : AppCompatActivity() {
         if (!found.isNullOrEmpty() && found != initialCookie) {
             // Don't retest the same rejected clearance more than once every 5s;
             // Cloudflare may rotate it or only make it valid once the challenge
-            // has fully settled.
-            if (found == lastFailedCookie && System.currentTimeMillis() - lastFailedAt < 5000L) return
+            // has fully settled. Unknown/in-flight results retry much sooner.
+            val waitMs = if (lastFailedHard) 5000L else 1500L
+            if (found == lastFailedCookie && System.currentTimeMillis() - lastFailedAt < waitMs) return
             try {
                 CookieManager.getInstance().flush()
             } catch (_err: Throwable) {
@@ -707,20 +709,28 @@ class WebViewSolverActivity : AppCompatActivity() {
 
     private fun readWebViewStatus(attempt: Int, cf: String, ua: String) {
         handler.postDelayed({
-            webView.evaluateJavascript("window.__pfStatus") { raw ->
-                val wvStatus = (raw ?: "").trim().trim('"').toIntOrNull() ?: -1
-                if (wvStatus == -2 && attempt < 4) {
+            webView.evaluateJavascript(
+                "(function(){var s=window.__pfStatus;return (typeof s==='number')?s:-2;})()"
+            ) { raw ->
+                val wvStatus = (raw ?: "").trim().trim('"').toIntOrNull() ?: -2
+                if (wvStatus == -2 && attempt < 8) {
+                    // Page navigated or fetch still in flight - keep waiting.
                     readWebViewStatus(attempt + 1, cf, ua)
                 } else if (wvStatus in 200..299) {
                     persistClearance(cf, ua, wvStatus)
                 } else {
                     lastFailedCookie = cf
                     lastFailedAt = System.currentTimeMillis()
+                    lastFailedHard = wvStatus != -2
                     synced.set(false)
-                    statusView.text = "Cloudflare API still returned $wvStatus - waiting for a fresh clearance…"
+                    statusView.text = if (wvStatus == -2) {
+                        "Page still settling - retrying verification…"
+                    } else {
+                        "Cloudflare API still returned $wvStatus - waiting for a fresh clearance…"
+                    }
                 }
             }
-        }, 800L)
+        }, 700L)
     }
 
     private fun persistClearance(cf: String, ua: String, wvStatus: Int) {
