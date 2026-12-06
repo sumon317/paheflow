@@ -70,6 +70,7 @@ interface TestConnectionResponse {
   impersonate?: string;
   ipFamily?: string;
   ua?: string;
+  webviewStatus?: number;
 }
 
 type SolverPhase = 'idle' | 'solving' | 'verifying' | 'verified' | 'error';
@@ -160,6 +161,7 @@ export function CloudflareModal({
           testRes.client,
           testRes.impersonate,
           testRes.ipFamily && `ip:${testRes.ipFamily}`,
+          typeof testRes.webviewStatus === 'number' && `wv:${testRes.webviewStatus}`,
           testRes.ua && `ua:${testRes.ua}`,
         ]
           .filter(Boolean)

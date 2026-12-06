@@ -678,7 +678,7 @@ class WebViewSolverActivity : AppCompatActivity() {
     private fun syncAndFinish(cf: String, ua: String) {
         if (!synced.compareAndSet(false, true)) return
         runOnUiThread {
-            statusView.text = "Cloudflare verified! Saving clearance to PaheFlow…"
+            statusView.text = "Cloudflare verified! Checking session…"
         }
 
         if (apiBase.isEmpty()) {
@@ -690,11 +690,23 @@ class WebViewSolverActivity : AppCompatActivity() {
             return
         }
 
+        runOnUiThread {
+            webView.evaluateJavascript(
+                "(function(){try{var x=new XMLHttpRequest();x.open('GET','https://animepahe.pw/api?m=search&q=test',false);x.send();return x.status;}catch(e){return -1;}})()"
+            ) { raw ->
+                val wvStatus = (raw ?: "").trim().trim('"').toIntOrNull() ?: -1
+                persistClearance(cf, ua, wvStatus)
+            }
+        }
+    }
+
+    private fun persistClearance(cf: String, ua: String, wvStatus: Int) {
         Thread {
             var ok = false
             val payload = JSONObject().apply {
                 put("cf", cf)
                 if (ua.isNotEmpty()) put("ua", ua)
+                put("wv", wvStatus)
             }.toString()
 
             for (attempt in 1..4) {
