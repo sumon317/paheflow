@@ -201,6 +201,7 @@ jobs:
       - name: Upload both signed APKs and checksums to GitHub Release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           TAG="${{ github.event.inputs.tag }}"
