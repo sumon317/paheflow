@@ -785,10 +785,27 @@ function patchBuildGradle() {
   }
 
   // Ensure Java 17 compatibility
+  //
+  // Tauri v2.13 emits the modern Kotlin Gradle DSL enum-constant spelling
+  //   `jvmTarget = JvmTarget.JVM_1_8`
+  // (with `import org.jetbrains.kotlin.gradle.dsl.JvmTarget` at the top), not the
+  // legacy string-literal `jvmTarget = "1.8"`. Normalize every spelling so Java
+  // and Kotlin always agree.
   gradle = gradle.replace(/JavaVersion\.VERSION_1_8/g, 'JavaVersion.VERSION_17');
   gradle = gradle.replace(/JavaVersion\.VERSION_11/g, 'JavaVersion.VERSION_17');
+  gradle = gradle.replace(
+    /jvmTarget\s*=\s*(?:org\.jetbrains\.kotlin\.gradle\.dsl\.)?JvmTarget\.JVM_1_8\b/g,
+    'jvmTarget = JvmTarget.JVM_17',
+  );
+  gradle = gradle.replace(
+    /jvmTarget\s*=\s*(?:org\.jetbrains\.kotlin\.gradle\.dsl\.)?JvmTarget\.JVM_11\b/g,
+    'jvmTarget = JvmTarget.JVM_17',
+  );
   gradle = gradle.replace(/jvmTarget\s*=\s*"1\.8"/g, 'jvmTarget = "17"');
   gradle = gradle.replace(/jvmTarget\s*=\s*"11"/g, 'jvmTarget = "17"');
+  if (/JvmTarget\.JVM_1_8\b|jvmTarget\s*=\s*"1\.8"/.test(gradle)) {
+    throw new Error('Failed to normalize Kotlin jvmTarget to 17');
+  }
   if (!gradle.includes('compileOptions')) {
     gradle = gradle.replace(
       /android\s*\{/,
