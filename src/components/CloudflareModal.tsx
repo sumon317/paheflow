@@ -96,6 +96,7 @@ export function CloudflareModal({
   const pollTimerRef = useRef<number | null>(null);
   const pollAttemptsRef = useRef(0);
   const pollStartedAtRef = useRef(0);
+  const verifyingRef = useRef(false);
 
   const getAndroidBridge = () =>
     (window as unknown as { AndroidBridge?: AndroidBridgeLike }).AndroidBridge;
@@ -117,6 +118,7 @@ export function CloudflareModal({
   useEffect(() => {
     if (!open) {
       stopPolling();
+      verifyingRef.current = false;
       setPhase('idle');
       setStatusMessage('');
       setLaunchedExternally(false);
@@ -127,10 +129,18 @@ export function CloudflareModal({
 
   const finishVerification = useCallback(
     async (sourceLabel: string) => {
+      if (verifyingRef.current) return false;
+      verifyingRef.current = true;
+      stopPolling();
       setPhase('verifying');
       setStatusMessage(`Detected cookie from ${sourceLabel} — verifying connection…`);
       try {
-        const testRes = await apiPost<TestConnectionResponse>('/api/test-connection', {});
+        let testRes = await apiPost<TestConnectionResponse>('/api/test-connection', {});
+        if (!testRes.ok) {
+          // Brief propagation pause in case Cloudflare edge or CookieManager flush is still settling
+          await new Promise((resolve) => window.setTimeout(resolve, 700));
+          testRes = await apiPost<TestConnectionResponse>('/api/test-connection', {});
+        }
         if (testRes.ok) {
           setPhase('verified');
           setStatusMessage(`Cloudflare verified via ${sourceLabel} (${testRes.elapsed}s).`);
@@ -150,9 +160,11 @@ export function CloudflareModal({
         setPhase('error');
         setStatusMessage(err instanceof Error ? err.message : 'Verification check failed.');
         return false;
+      } finally {
+        verifyingRef.current = false;
       }
     },
-    [onClose, onVerified],
+    [onClose, onVerified, stopPolling],
   );
 
   const handleAutoDetect = async () => {

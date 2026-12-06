@@ -7,6 +7,7 @@ export interface PublicConfig {
   ua: string;
   concurrentFragments: number;
   concurrent_fragments: number;
+  concurrentEpisodes: number;
   downloadDir: string;
   defaultDownloadDir: string;
   cfConfigured: boolean;

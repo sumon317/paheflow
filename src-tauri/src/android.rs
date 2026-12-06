@@ -14,15 +14,7 @@ fn build_android_client() -> Result<reqwest::Client, String> {
 }
 
 fn format_cookie_header(cf_cookie: &str) -> String {
-    let trimmed = cf_cookie.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    if trimmed.contains('=') {
-        trimmed.to_string()
-    } else {
-        format!("cf_clearance={trimmed}")
-    }
+    crate::client::format_cf_cookie(cf_cookie)
 }
 
 pub async fn android_webview_fetch(
@@ -35,13 +27,41 @@ pub async fn android_webview_fetch(
     let mut req = client.get(url);
 
     let effective_ua = if ua.trim().is_empty() {
-        "Mozilla/5.0 (Android 14; Mobile; rv:137.0) Gecko/137.0 Firefox/137.0"
+        "Mozilla/5.0 (Linux; Android 14; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Mobile Safari/537.36"
     } else {
         ua.trim()
     };
     req = req
         .header(reqwest::header::USER_AGENT, effective_ua)
         .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9");
+
+    if let Some(major) = crate::client::extract_chrome_major(effective_ua) {
+        let sec_ch_ua = format!(
+            r#""Not A(Brand";v="99", "Google Chrome";v="{0}", "Chromium";v="{0}""#,
+            major
+        );
+        let is_mobile = if effective_ua.contains("Mobile") {
+            "?1"
+        } else {
+            "?0"
+        };
+        let platform = if effective_ua.contains("Android") {
+            r#""Android""#
+        } else {
+            r#""Linux""#
+        };
+        req = req
+            .header("sec-ch-ua", sec_ch_ua)
+            .header("sec-ch-ua-mobile", is_mobile)
+            .header("sec-ch-ua-platform", platform);
+    }
+
+    let is_animepahe = crate::client::is_animepahe_url(url);
+    let fetch_site = if is_animepahe {
+        "same-origin"
+    } else {
+        "cross-site"
+    };
 
     if url.contains("/api") {
         req = req
@@ -52,16 +72,17 @@ pub async fn android_webview_fetch(
             .header("X-Requested-With", "XMLHttpRequest")
             .header("Sec-Fetch-Dest", "empty")
             .header("Sec-Fetch-Mode", "cors")
-            .header("Sec-Fetch-Site", "same-origin");
+            .header("Sec-Fetch-Site", fetch_site);
     } else {
         req = req
             .header(
                 reqwest::header::ACCEPT,
-                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
             )
+            .header("Upgrade-Insecure-Requests", "1")
             .header("Sec-Fetch-Dest", "document")
             .header("Sec-Fetch-Mode", "navigate")
-            .header("Sec-Fetch-Site", "none")
+            .header("Sec-Fetch-Site", fetch_site)
             .header("Sec-Fetch-User", "?1");
     }
 
@@ -69,7 +90,12 @@ pub async fn android_webview_fetch(
     if !cookie_hdr.is_empty() {
         req = req.header(reqwest::header::COOKIE, cookie_hdr);
     }
-    if let Some(ref_url) = referer.filter(|r| !r.is_empty()) {
+    let effective_ref = referer.filter(|r| !r.is_empty()).or(if is_animepahe {
+        Some("https://animepahe.pw/")
+    } else {
+        None
+    });
+    if let Some(ref_url) = effective_ref {
         req = req.header(reqwest::header::REFERER, ref_url);
     }
 

@@ -21,7 +21,9 @@ pub struct FirefoxLaunchResult {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod desktop {
     use super::FirefoxLaunchResult;
-    use crate::autocookie::{detect_from_firefox, detect_from_profile_dir};
+    use crate::autocookie::{
+        detect_from_firefox, detect_from_profile_dir_with_fallback, read_major_from_binary,
+    };
     use crate::config::{data_dir, read_config, resource_dir, write_config};
     use crate::server::AppState;
     use std::fs;
@@ -182,6 +184,7 @@ user_pref("browser.warnOnQuit", false);
 user_pref("browser.download.panel.shown", true);
 user_pref("browser.rights.3.shown", true);
 user_pref("trailhead.firstrun.didSeeAboutWelcome", true);
+user_pref("privacy.clearOnShutdown.cookies", false);
 "#;
         let _ = fs::write(profile_dir.join("user.js"), user_js.trim_start());
 
@@ -207,16 +210,20 @@ user_pref("trailhead.firstrun.didSeeAboutWelcome", true);
             let _ = fs::write(&xulstore, initial_store);
         }
 
-        // Remove any stale animepahe cf_clearance rows from the dedicated solver
-        // profile so Firefox is guaranteed to run a fresh Cloudflare check.
+        // Remove ALL stale animepahe cookies (cf_clearance, __cf_bm, etc.) and
+        // checkpoint/remove dirty WAL/SHM files left by prior killed runs so
+        // Firefox starts a 100% clean Cloudflare session on the first solve.
         let cookies_db = profile_dir.join("cookies.sqlite");
         if cookies_db.is_file() {
             if let Ok(conn) = rusqlite::Connection::open(&cookies_db) {
                 let _ = conn.execute(
-                    "DELETE FROM moz_cookies WHERE name = 'cf_clearance' AND host LIKE '%animepahe%'",
+                    "DELETE FROM moz_cookies WHERE host LIKE '%animepahe%'",
                     [],
                 );
+                let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
             }
+            let _ = fs::remove_file(profile_dir.join("cookies.sqlite-wal"));
+            let _ = fs::remove_file(profile_dir.join("cookies.sqlite-shm"));
         }
 
         Ok(())
@@ -286,10 +293,12 @@ user_pref("trailhead.firstrun.didSeeAboutWelcome", true);
             };
         }
 
+        let binary_major = read_major_from_binary(&bin_path);
         let prev_cf = read_config().cf.trim().to_string();
-        let initial_profile_cf = detect_from_profile_dir(&profile_dir)
-            .map(|d| d.cf)
-            .unwrap_or_default();
+        let initial_profile_cf =
+            detect_from_profile_dir_with_fallback(&profile_dir, binary_major.as_deref())
+                .map(|d| d.cf)
+                .unwrap_or_default();
         let initial_global_cf = detect_from_firefox().map(|d| d.cf).unwrap_or_default();
 
         let child = match Command::new(&bin_path)
@@ -318,13 +327,14 @@ user_pref("trailhead.firstrun.didSeeAboutWelcome", true);
 
         let watcher_profile = profile_dir.clone();
         let watcher_browser = browser_label.clone();
+        let watcher_major = binary_major;
 
         if let Ok(rt_handle) = tokio::runtime::Handle::try_current() {
             rt_handle.spawn(async move {
                 // Brief grace period while Firefox boots and loads animepahe.pw
-                tokio::time::sleep(Duration::from_millis(1200)).await;
+                tokio::time::sleep(Duration::from_millis(700)).await;
 
-                for _ in 0..300 {
+                for _ in 0..700 {
                     if SOLVER_GENERATION.load(Ordering::SeqCst) != generation {
                         break;
                     }
@@ -332,8 +342,12 @@ user_pref("trailhead.firstrun.didSeeAboutWelcome", true);
                     let exited = is_child_exited(generation);
 
                     let profile_for_task = watcher_profile.clone();
+                    let major_for_task = watcher_major.clone();
                     let profile_hit = tokio::task::spawn_blocking(move || {
-                        detect_from_profile_dir(&profile_for_task)
+                        detect_from_profile_dir_with_fallback(
+                            &profile_for_task,
+                            major_for_task.as_deref(),
+                        )
                     })
                     .await
                     .ok()
@@ -386,7 +400,7 @@ user_pref("trailhead.firstrun.didSeeAboutWelcome", true);
                         break;
                     }
 
-                    tokio::time::sleep(Duration::from_millis(800)).await;
+                    tokio::time::sleep(Duration::from_millis(350)).await;
                 }
             });
         }

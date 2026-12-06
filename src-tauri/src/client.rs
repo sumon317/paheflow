@@ -1,9 +1,7 @@
-use std::path::PathBuf;
 #[cfg(target_os = "android")]
-use std::sync::atomic::AtomicBool;
-#[cfg(not(target_os = "android"))]
-use std::sync::atomic::AtomicU8;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 #[cfg(not(target_os = "android"))]
@@ -11,11 +9,6 @@ use tokio::process::Command;
 use tokio::sync::Mutex;
 
 use crate::config::{resource_dir, AppConfig};
-
-#[cfg(target_os = "android")]
-static PREFER_WEBVIEW_FOR_ANIMEPAHE: AtomicBool = AtomicBool::new(false);
-#[cfg(target_os = "android")]
-static PREFER_WEBVIEW_FOR_STREAM_HOST: AtomicBool = AtomicBool::new(false);
 
 pub const MIN_INTERVAL_MS: u64 = 350;
 pub const TIMEOUT_SECS: u64 = 30;
@@ -156,7 +149,7 @@ fn is_cloudflare_challenge_body(is_success_status: Option<bool>, lower_body: &st
             || lower_body.contains("/cdn-cgi/challenge-platform"))
 }
 
-fn extract_chrome_major(ua: &str) -> Option<&str> {
+pub(crate) fn extract_chrome_major(ua: &str) -> Option<&str> {
     let idx = ua.find("Chrome/").or_else(|| ua.find("Chromium/"))?;
     let after = &ua[idx..];
     let slash = after.find('/')? + 1;
@@ -184,7 +177,10 @@ pub struct HttpClient {
     last_request: Arc<AtomicU64>,
     lock: Arc<Mutex<()>>,
     http: reqwest::Client,
-    #[cfg(not(target_os = "android"))]
+    #[cfg(target_os = "android")]
+    http_v4: reqwest::Client,
+    #[cfg(target_os = "android")]
+    http_v6: reqwest::Client,
     preferred_ip_family: Arc<AtomicU8>,
 }
 
@@ -196,32 +192,56 @@ impl Default for HttpClient {
 
 impl HttpClient {
     pub fn new() -> Self {
+        let dns = Arc::new(crate::dns::SmartDnsResolver::new());
         let http = reqwest::Client::builder()
-            .dns_resolver(Arc::new(crate::dns::SmartDnsResolver::new()))
+            .dns_resolver(dns.clone())
             .timeout(Duration::from_secs(60))
             .read_timeout(Duration::from_secs(25))
             .connect_timeout(Duration::from_secs(12))
             .build()
             .unwrap_or_default();
 
+        #[cfg(target_os = "android")]
+        let http_v4 = reqwest::Client::builder()
+            .dns_resolver(dns)
+            .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+            .timeout(Duration::from_secs(60))
+            .read_timeout(Duration::from_secs(25))
+            .connect_timeout(Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|_| http.clone());
+
+        // On dual-stack Android networks (4G/5G & modern Wi-Fi), System WebView
+        // often solves Cloudflare over IPv6 while SmartDnsResolver prefers IPv4.
+        // Keep an IPv6-bound client backed by Android's OS resolver so AAAA
+        // records match WebView's exact outbound IP address.
+        #[cfg(target_os = "android")]
+        let http_v6 = reqwest::Client::builder()
+            .local_address(IpAddr::V6(Ipv6Addr::UNSPECIFIED))
+            .timeout(Duration::from_secs(60))
+            .read_timeout(Duration::from_secs(25))
+            .connect_timeout(Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|_| http.clone());
+
         Self {
             last_request: Arc::new(AtomicU64::new(0)),
             lock: Arc::new(Mutex::new(())),
             http,
-            #[cfg(not(target_os = "android"))]
+            #[cfg(target_os = "android")]
+            http_v4,
+            #[cfg(target_os = "android")]
+            http_v6,
             preferred_ip_family: Arc::new(AtomicU8::new(0)),
         }
     }
 
     pub fn preferred_ip_family(&self) -> u8 {
-        #[cfg(not(target_os = "android"))]
-        {
-            self.preferred_ip_family.load(Ordering::Relaxed)
-        }
-        #[cfg(target_os = "android")]
-        {
-            0
-        }
+        self.preferred_ip_family.load(Ordering::Relaxed)
+    }
+
+    pub fn reset_cf_session_hints(&self) {
+        self.preferred_ip_family.store(0, Ordering::Relaxed);
     }
 
     /// Locate a Cloudflare-capable HTTP client. Bundled `curl-impersonate` is
@@ -347,80 +367,78 @@ impl HttpClient {
         {
             let is_animepahe = is_animepahe_url(url);
             let cf_cookie = if is_animepahe { cfg.cf.as_str() } else { "" };
-            let prefer_flag = if is_animepahe {
-                &PREFER_WEBVIEW_FOR_ANIMEPAHE
+            let has_cf = !cf_cookie.trim().is_empty();
+
+            // Cloudflare binds cf_clearance to the exact client IP address.
+            // On dual-stack Android networks (4G/5G / Wi-Fi), System WebView
+            // frequently solves over IPv6 while SmartDnsResolver prefers IPv4.
+            // Probe the alternate IP family automatically and cache the winner.
+            let ip_modes: &[u8] = if is_animepahe && has_cf {
+                match self.preferred_ip_family.load(Ordering::Relaxed) {
+                    4 => &[4, 6],
+                    6 => &[6, 4],
+                    _ => &[0, 6, 4],
+                }
             } else {
-                &PREFER_WEBVIEW_FOR_STREAM_HOST
+                &[0]
             };
 
-            if prefer_flag.load(Ordering::Relaxed) {
-                let mut last_err = String::from("WebView request failed");
-                for attempt in 1..=4 {
-                    self.throttle().await;
-                    match crate::android::android_webview_fetch(url, referer, cf_cookie, &cfg.ua)
-                        .await
-                    {
-                        Ok(body) => return Ok(body),
-                        Err(err) => {
-                            let lower = err.to_ascii_lowercase();
-                            let is_429 = err.contains("429")
-                                || lower.contains("rate-limit")
-                                || lower.contains("rate limit")
-                                || lower.contains("too many requests");
-                            if is_429 {
-                                let backoff_ms = (2000 * (1u64 << attempt)).min(16_000);
-                                self.enforce_backoff(backoff_ms);
-                                last_err = err;
-                                if attempt < 4 {
-                                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                                    continue;
-                                }
-                                return Err(last_err);
-                            }
-                            if !is_cloudflare_error(&err) && !err.contains("403") {
-                                if lower.contains("timed out") || lower.contains("network error") {
-                                    last_err = err.clone();
-                                    if attempt < 3 {
-                                        tokio::time::sleep(Duration::from_millis(
-                                            600 * attempt as u64,
-                                        ))
-                                        .await;
-                                        continue;
-                                    }
-                                }
-                                prefer_flag.store(false, Ordering::Relaxed);
-                            }
+            let mut last_cf_err: Option<String> = None;
+            let mut last_err = String::from("Request to animepahe failed.");
+
+            for (idx, &ip_mode) in ip_modes.iter().enumerate() {
+                let client = match ip_mode {
+                    4 => &self.http_v4,
+                    6 => &self.http_v6,
+                    _ => &self.http,
+                };
+                let max_attempts = if ip_modes.len() == 1 {
+                    5
+                } else if ip_mode == 0 {
+                    2
+                } else {
+                    1
+                };
+                match self
+                    .fetch_reqwest_with_client(client, url, referer, cfg, max_attempts)
+                    .await
+                {
+                    Ok(body) => {
+                        if ip_mode == 4 || ip_mode == 6 {
+                            self.preferred_ip_family.store(ip_mode, Ordering::Relaxed);
+                        }
+                        return Ok(body);
+                    }
+                    Err(err) => {
+                        let is_cf = is_cloudflare_error(&err) || err.contains("403");
+                        if is_cf {
+                            last_cf_err = Some(err.clone());
+                        }
+                        last_err = err;
+                        let has_next = idx + 1 < ip_modes.len();
+                        if has_next && (is_cf || ip_mode != 0) {
+                            continue;
+                        }
+                        if !is_cf {
                             return Err(last_err);
                         }
                     }
                 }
-                return Err(last_err);
             }
 
-            match self.fetch_reqwest(url, referer, cfg).await {
-                Ok(body) => return Ok(body),
-                Err(req_err) => {
-                    if is_cloudflare_error(&req_err) || req_err.contains("403") {
-                        eprintln!(
-                            "[HttpClient] reqwest hit Cloudflare/403 ({}), trying Android WebView bridge for {}",
-                            req_err, url
-                        );
-                        self.throttle().await;
-                        match crate::android::android_webview_fetch(
-                            url, referer, cf_cookie, &cfg.ua,
-                        )
-                        .await
-                        {
-                            Ok(body) => {
-                                prefer_flag.store(true, Ordering::Relaxed);
-                                return Ok(body);
-                            }
-                            Err(wv_err) => return Err(wv_err),
-                        }
-                    }
-                    return Err(req_err);
+            if last_cf_err.is_some() {
+                self.throttle().await;
+                if let Ok(body) =
+                    crate::android::android_webview_fetch(url, referer, cf_cookie, &cfg.ua).await
+                {
+                    return Ok(body);
+                }
+                if let Some(cf_err) = last_cf_err {
+                    return Err(cf_err);
                 }
             }
+
+            return Err(last_err);
         }
 
         #[cfg(not(target_os = "android"))]
@@ -803,13 +821,26 @@ impl HttpClient {
         referer: Option<&str>,
         cfg: &AppConfig,
     ) -> Result<String, String> {
+        self.fetch_reqwest_with_client(&self.http, url, referer, cfg, 5)
+            .await
+    }
+
+    async fn fetch_reqwest_with_client(
+        &self,
+        http_client: &reqwest::Client,
+        url: &str,
+        referer: Option<&str>,
+        cfg: &AppConfig,
+        max_attempts: u64,
+    ) -> Result<String, String> {
         let is_animepahe = is_animepahe_url(url);
         let mut last_error = String::from("Request to animepahe failed.");
+        let attempts = max_attempts.max(1);
 
-        for attempt in 1..=5 {
+        for attempt in 1..=attempts {
             self.throttle().await;
 
-            let mut req = self.http.get(url);
+            let mut req = http_client.get(url);
 
             let ua = if !cfg.ua.trim().is_empty() {
                 cfg.ua.trim()
@@ -981,7 +1012,9 @@ impl HttpClient {
                 }
             }
 
-            tokio::time::sleep(Duration::from_millis(600 * attempt)).await;
+            if attempt < attempts {
+                tokio::time::sleep(Duration::from_millis(600 * attempt)).await;
+            }
         }
 
         Err(last_error)

@@ -2,13 +2,13 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const DEFAULT_FRAGMENTS: usize = 16;
+pub const DEFAULT_FRAGMENTS: usize = 8;
 pub const MIN_FRAGMENTS: usize = 1;
 pub const MAX_FRAGMENTS: usize = 64;
 
 pub const DEFAULT_CONCURRENT_EPISODES: usize = 1;
 pub const MIN_CONCURRENT_EPISODES: usize = 1;
-pub const MAX_CONCURRENT_EPISODES: usize = 8;
+pub const MAX_CONCURRENT_EPISODES: usize = 5;
 
 const RESOURCES_ENV: &str = "ANIMEPAHE_GUI_RESOURCES";
 const DATA_ENV: &str = "ANIMEPAHE_GUI_DATA_DIR";

@@ -37,6 +37,7 @@ pub struct AppState {
 
 impl AppState {
     pub fn mark_credential_sync(&self) {
+        self.client.reset_cf_session_hints();
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -609,11 +610,17 @@ async fn post_config(
 
     let mut current = read_config();
     let previous_download_dir = current.download_dir.clone();
+    let mut creds_changed = false;
     if let Some(cf) = body.get("cf").and_then(|v| v.as_str()) {
         current.cf = cf.trim().to_string();
+        creds_changed = true;
     }
     if let Some(ua) = body.get("ua").and_then(|v| v.as_str()) {
         current.ua = ua.trim().to_string();
+        creds_changed = true;
+    }
+    if creds_changed {
+        state.client.reset_cf_session_hints();
     }
     if let Some(frags) = body
         .get("concurrent_fragments")

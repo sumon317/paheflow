@@ -41,6 +41,28 @@ mod desktop {
         None
     }
 
+    pub fn read_major_from_binary(bin_path: &Path) -> Option<String> {
+        let parent = bin_path.parent()?;
+        let mut candidates = vec![parent.join("application.ini")];
+        if let Some(grandparent) = parent.parent() {
+            candidates.push(grandparent.join("Resources").join("application.ini"));
+        }
+        for ini_path in candidates {
+            let Ok(content) = fs::read_to_string(&ini_path) else {
+                continue;
+            };
+            for line in content.lines() {
+                if let Some(rest) = line.strip_prefix("Version=") {
+                    let major = rest.trim().split('.').next().unwrap_or("");
+                    if !major.is_empty() && major.chars().all(|c| c.is_ascii_digit()) {
+                        return Some(major.to_string());
+                    }
+                }
+            }
+        }
+        None
+    }
+
     fn build_firefox_ua(major: &str) -> String {
         #[cfg(target_os = "windows")]
         {
@@ -236,20 +258,14 @@ mod desktop {
             return None;
         }
 
-        // Copy WAL/SHM sidecars if present so freshly-written cookies from a
-        // currently running Firefox instance are replayed by SQLite cleanly.
+        // Copy the WAL sidecar WITHOUT `-shm` so SQLite rebuilds the WAL index
+        // fresh from all committed frames in `-wal` (copying a live `-shm` from
+        // a running Firefox process can hide newly appended cf_clearance rows).
         let mut wal_os = db_path.as_os_str().to_os_string();
         wal_os.push("-wal");
         let src_wal = PathBuf::from(wal_os);
         if src_wal.is_file() {
             let _ = fs::copy(&src_wal, tmp_dir.join("cookies.sqlite-wal"));
-        }
-
-        let mut shm_os = db_path.as_os_str().to_os_string();
-        shm_os.push("-shm");
-        let src_shm = PathBuf::from(shm_os);
-        if src_shm.is_file() {
-            let _ = fs::copy(&src_shm, tmp_dir.join("cookies.sqlite-shm"));
         }
 
         let result = (|| -> Option<CandidateRow> {
@@ -259,7 +275,7 @@ mod desktop {
                     "SELECT value, COALESCE(lastAccessed, 0), COALESCE(expiry, 0), COALESCE(creationTime, 0) \
                      FROM moz_cookies \
                      WHERE name = 'cf_clearance' AND host LIKE '%animepahe%' \
-                     ORDER BY lastAccessed DESC, creationTime DESC",
+                     ORDER BY creationTime DESC, lastAccessed DESC",
                 )
                 .ok()?;
 
@@ -302,13 +318,21 @@ mod desktop {
         result
     }
 
-    pub fn detect_from_profile_dir(profile_dir: &Path) -> Option<DetectedCookie> {
+    pub fn detect_from_profile_dir_with_fallback(
+        profile_dir: &Path,
+        fallback_major: Option<&str>,
+    ) -> Option<DetectedCookie> {
         let db = profile_dir.join("cookies.sqlite");
         if !db.is_file() {
             return None;
         }
         let winning = query_profile_db(&db)?;
         let major = read_major_from_compat(&winning.profile_dir)
+            .or_else(|| fallback_major.map(|s| s.to_string()))
+            .or_else(|| {
+                crate::firefox_solver::find_firefox_binary()
+                    .and_then(|(p, _)| read_major_from_binary(&p))
+            })
             .unwrap_or_else(|| "155".to_string());
         let ua = build_firefox_ua(&major);
 
@@ -317,6 +341,10 @@ mod desktop {
             ua,
             source: winning.source.to_string_lossy().to_string(),
         })
+    }
+
+    pub fn detect_from_profile_dir(profile_dir: &Path) -> Option<DetectedCookie> {
+        detect_from_profile_dir_with_fallback(profile_dir, None)
     }
 
     pub fn detect_from_firefox() -> Option<DetectedCookie> {
@@ -335,6 +363,10 @@ mod desktop {
 
         let winning = best?;
         let major = read_major_from_compat(&winning.profile_dir)
+            .or_else(|| {
+                crate::firefox_solver::find_firefox_binary()
+                    .and_then(|(p, _)| read_major_from_binary(&p))
+            })
             .unwrap_or_else(|| "155".to_string());
         let ua = build_firefox_ua(&major);
 
@@ -343,6 +375,33 @@ mod desktop {
             ua,
             source: winning.source.to_string_lossy().to_string(),
         })
+    }
+}
+
+pub fn read_major_from_binary(bin_path: &std::path::Path) -> Option<String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        desktop::read_major_from_binary(bin_path)
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = bin_path;
+        None
+    }
+}
+
+pub fn detect_from_profile_dir_with_fallback(
+    profile_dir: &std::path::Path,
+    fallback_major: Option<&str>,
+) -> Option<DetectedCookie> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        desktop::detect_from_profile_dir_with_fallback(profile_dir, fallback_major)
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (profile_dir, fallback_major);
+        None
     }
 }
 

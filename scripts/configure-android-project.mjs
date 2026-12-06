@@ -240,14 +240,32 @@ class MainActivity : TauriActivity() {
             val resolvedBase = apiBaseArg?.trim().takeIf { !it.isNullOrEmpty() } ?: baseFromUrl
             val explicitToken = appTokenArg?.trim().orEmpty()
 
-            if (explicitToken.isNotEmpty() || wv == null) {
+            if ((resolvedBase.isNotEmpty() && explicitToken.isNotEmpty()) || wv == null) {
                 startSolverActivity(resolvedBase, explicitToken)
             } else {
                 wv.evaluateJavascript(
-                    "(document.querySelector('meta[name=app-token]')||{}).content||''"
+                    "(function(){var t=(document.querySelector('meta[name=app-token]')||{}).content||'';var o=(window.location&&window.location.origin)||'';return JSON.stringify({origin:o,token:t});})()"
                 ) { raw ->
-                    val token = (raw ?: "").trim().trim('"')
-                    startSolverActivity(resolvedBase, token)
+                    var finalBase = resolvedBase
+                    var finalToken = explicitToken
+                    try {
+                        val cleaned = (raw ?: "").trim()
+                        if (cleaned.startsWith('"') && cleaned.endsWith('"') && cleaned.length >= 2) {
+                            val unescaped = org.json.JSONTokener(cleaned).nextValue()?.toString().orEmpty()
+                            val obj = org.json.JSONObject(unescaped)
+                            if (finalBase.isEmpty()) {
+                                val origin = obj.optString("origin", "").trim()
+                                if (origin.startsWith("http://") || origin.startsWith("https://")) {
+                                    finalBase = origin
+                                }
+                            }
+                            if (finalToken.isEmpty()) {
+                                finalToken = obj.optString("token", "").trim()
+                            }
+                        }
+                    } catch (_err: Throwable) {
+                    }
+                    startSolverActivity(finalBase, finalToken)
                 }
             }
         }
@@ -282,6 +300,7 @@ class MainActivity : TauriActivity() {
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
 import android.os.Bundle
@@ -293,6 +312,9 @@ import android.view.Gravity
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
@@ -308,6 +330,8 @@ import org.json.JSONObject
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Collections
+import java.util.LinkedHashSet
 import java.util.concurrent.atomic.AtomicBoolean
 
 class WebViewSolverActivity : AppCompatActivity() {
@@ -317,8 +341,11 @@ class WebViewSolverActivity : AppCompatActivity() {
         const val EXTRA_API_BASE = "api_base"
         const val EXTRA_APP_TOKEN = "app_token"
         private const val TARGET_URL = "https://animepahe.pw/"
+        private const val MIN_CF_CLEARANCE_LEN = 16
         private val COOKIE_URLS = listOf(
             "https://animepahe.pw/",
+            "https://www.animepahe.pw/",
+            "https://animepahe.si/",
             "https://animepahe.ru/",
             "https://animepahe.org/",
             "https://animepahe.com/"
@@ -332,8 +359,10 @@ class WebViewSolverActivity : AppCompatActivity() {
     private var initialCookie: String = ""
     private var cleanUserAgent: String = ""
     private val synced = AtomicBoolean(false)
+    private val sessionReady = AtomicBoolean(false)
     private val handler = Handler(Looper.getMainLooper())
     private var pollRunnable: Runnable? = null
+    private val observedUrls = Collections.synchronizedSet(LinkedHashSet<String>())
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -394,7 +423,7 @@ class WebViewSolverActivity : AppCompatActivity() {
         }
 
         statusView = TextView(this).apply {
-            text = "Complete the Cloudflare check below — closes automatically once verified."
+            text = "Preparing clean Cloudflare session…"
             setTextColor(Color.parseColor("#B4AFCE"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
         }
@@ -410,8 +439,11 @@ class WebViewSolverActivity : AppCompatActivity() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setPadding(dp(10), dp(4), dp(10), dp(4))
             setOnClickListener {
-                statusView.text = "Reloading animepahe.pw…"
-                webView.loadUrl(TARGET_URL)
+                checkForClearance(webView.url)
+                if (!synced.get()) {
+                    statusView.text = "Reloading animepahe.pw…"
+                    webView.loadUrl(TARGET_URL)
+                }
             }
         }
 
@@ -473,19 +505,53 @@ class WebViewSolverActivity : AppCompatActivity() {
         cookieManager.setAcceptCookie(true)
         cookieManager.setAcceptThirdPartyCookies(webView, true)
 
-        initialCookie = readCfClearanceCookie().orEmpty()
-        try {
-            cookieManager.setCookie(TARGET_URL, "cf_clearance=; Max-Age=0; Path=/")
-            cookieManager.flush()
-        } catch (err: Throwable) {
-            Log.w(TAG, "Could not expire previous cf_clearance", err)
-        }
-
         webView.webChromeClient = WebChromeClient()
         webView.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): Boolean {
+                val url = request?.url?.toString()
+                recordObservedUrl(url)
+                return false
+            }
+
+            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                recordObservedUrl(url)
+                checkForClearance(url)
+            }
+
+            override fun onPageCommitVisible(view: WebView?, url: String?) {
+                super.onPageCommitVisible(view, url)
+                recordObservedUrl(url)
+                checkForClearance(url)
+            }
+
+            override fun onLoadResource(view: WebView?, url: String?) {
+                super.onLoadResource(view, url)
+                if (!url.isNullOrEmpty() && (url.contains("animepahe", ignoreCase = true) || url.contains("cdn-cgi", ignoreCase = true))) {
+                    recordObservedUrl(url)
+                    checkForClearance(view?.url ?: url)
+                }
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
-                checkForClearance()
+                recordObservedUrl(url)
+                checkForClearance(url)
+            }
+
+            override fun shouldInterceptRequest(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): WebResourceResponse? {
+                val reqUrl = request?.url?.toString()
+                if (!reqUrl.isNullOrEmpty() && reqUrl.contains("animepahe", ignoreCase = true)) {
+                    recordObservedUrl(reqUrl)
+                    handler.post { checkForClearance(reqUrl) }
+                }
+                return super.shouldInterceptRequest(view, request)
             }
         }
 
@@ -493,28 +559,98 @@ class WebViewSolverActivity : AppCompatActivity() {
         root.addView(webView)
         setContentView(root)
 
-        webView.loadUrl(TARGET_URL)
-        startCookiePoller()
+        clearSessionAndLoad()
     }
 
-    private fun readCfClearanceCookie(): String? {
+    private fun recordObservedUrl(url: String?) {
+        if (url.isNullOrEmpty()) return
+        if (!url.startsWith("https://") && !url.startsWith("http://")) return
+        if (url.contains("animepahe", ignoreCase = true)) {
+            observedUrls.add(url)
+        }
+    }
+
+    private fun clearSessionAndLoad() {
         val cm = CookieManager.getInstance()
-        for (url in COOKIE_URLS) {
-            val raw = cm.getCookie(url) ?: continue
+        try {
+            webView.clearCache(true)
+            WebStorage.getInstance().deleteAllData()
+        } catch (_err: Throwable) {
+        }
+
+        val beginLoading = {
+            if (!isFinishing && !isDestroyed) {
+                sessionReady.set(true)
+                statusView.text = "Complete the Cloudflare check below — closes automatically once verified."
+                webView.loadUrl(TARGET_URL)
+                startCookiePoller()
+            }
+        }
+
+        try {
+            cm.removeSessionCookies(null)
+            cm.removeAllCookies { _ ->
+                try {
+                    cm.flush()
+                } catch (_err: Throwable) {
+                }
+                initialCookie = ""
+                handler.post { beginLoading() }
+            }
+        } catch (err: Throwable) {
+            Log.w(TAG, "removeAllCookies failed, expiring target cookies directly", err)
+            for (u in COOKIE_URLS) {
+                try {
+                    cm.setCookie(u, "cf_clearance=; Max-Age=0; Path=/; Secure")
+                    cm.setCookie(u, "__cf_bm=; Max-Age=0; Path=/; Secure")
+                } catch (_e: Throwable) {
+                }
+            }
+            try {
+                cm.flush()
+            } catch (_e: Throwable) {
+            }
+            initialCookie = readCfClearanceCookie(null).orEmpty()
+            beginLoading()
+        }
+    }
+
+    private fun readCfClearanceCookie(currentUrl: String?): String? {
+        val cm = CookieManager.getInstance()
+        val urls = LinkedHashSet<String>()
+        if (!currentUrl.isNullOrEmpty() && (currentUrl.startsWith("https://") || currentUrl.startsWith("http://"))) {
+            urls.add(currentUrl)
+        }
+        synchronized(observedUrls) {
+            urls.addAll(observedUrls)
+        }
+        urls.addAll(COOKIE_URLS)
+
+        var bestMatch: String? = null
+        for (url in urls) {
+            val raw = try {
+                cm.getCookie(url)
+            } catch (_err: Throwable) {
+                null
+            } ?: continue
             for (part in raw.split(";")) {
                 val trimmed = part.trim()
                 if (trimmed.startsWith("cf_clearance=")) {
-                    val value = trimmed.substringAfter("cf_clearance=").trim()
-                    if (value.isNotEmpty()) return value
+                    val value = trimmed.substringAfter("cf_clearance=").trim().trim('"')
+                    if (value.length >= MIN_CF_CLEARANCE_LEN && value != initialCookie) {
+                        if (bestMatch == null || value.length >= bestMatch.length) {
+                            bestMatch = value
+                        }
+                    }
                 }
             }
         }
-        return null
+        return bestMatch
     }
 
-    private fun checkForClearance() {
-        if (synced.get() || isFinishing || isDestroyed) return
-        val found = readCfClearanceCookie()
+    private fun checkForClearance(currentUrl: String? = null) {
+        if (!sessionReady.get() || synced.get() || isFinishing || isDestroyed) return
+        val found = readCfClearanceCookie(currentUrl ?: webView.url)
         if (!found.isNullOrEmpty() && found != initialCookie) {
             try {
                 CookieManager.getInstance().flush()
@@ -525,15 +661,16 @@ class WebViewSolverActivity : AppCompatActivity() {
     }
 
     private fun startCookiePoller() {
+        pollRunnable?.let { handler.removeCallbacks(it) }
         val task = object : Runnable {
             override fun run() {
                 if (synced.get() || isFinishing || isDestroyed) return
-                checkForClearance()
-                handler.postDelayed(this, 1000L)
+                checkForClearance(webView.url)
+                handler.postDelayed(this, 300L)
             }
         }
         pollRunnable = task
-        handler.postDelayed(task, 1200L)
+        handler.postDelayed(task, 400L)
     }
 
     private fun syncAndFinish(cf: String, ua: String) {
@@ -543,39 +680,51 @@ class WebViewSolverActivity : AppCompatActivity() {
         }
 
         if (apiBase.isEmpty()) {
+            Log.e(TAG, "Cannot sync cf_clearance: local apiBase is empty")
             runOnUiThread {
-                setResult(Activity.RESULT_OK)
-                finish()
+                synced.set(false)
+                statusView.text = "Captured cookie, but local server address was missing. Close and try again."
             }
             return
         }
 
         Thread {
             var ok = false
-            try {
-                val url = URL("$apiBase/api/sync-credentials")
-                val conn = (url.openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"
-                    connectTimeout = 8000
-                    readTimeout = 8000
-                    doOutput = true
-                    setRequestProperty("Content-Type", "application/json")
-                    if (appToken.isNotEmpty()) {
-                        setRequestProperty("X-App-Token", appToken)
+            val payload = JSONObject().apply {
+                put("cf", cf)
+                if (ua.isNotEmpty()) put("ua", ua)
+            }.toString()
+
+            for (attempt in 1..4) {
+                try {
+                    val url = URL("$apiBase/api/sync-credentials")
+                    val conn = (url.openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        connectTimeout = 8000
+                        readTimeout = 8000
+                        doOutput = true
+                        setRequestProperty("Content-Type", "application/json")
+                        if (appToken.isNotEmpty()) {
+                            setRequestProperty("X-App-Token", appToken)
+                        }
+                    }
+                    OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
+                        writer.write(payload)
+                        writer.flush()
+                    }
+                    ok = conn.responseCode in 200..299
+                    conn.disconnect()
+                    if (ok) break
+                } catch (err: Throwable) {
+                    Log.e(TAG, "Failed syncing cf_clearance to local backend (attempt $attempt/4)", err)
+                }
+                if (attempt < 4) {
+                    try {
+                        Thread.sleep(250L * attempt)
+                    } catch (_ie: InterruptedException) {
+                        break
                     }
                 }
-                val payload = JSONObject().apply {
-                    put("cf", cf)
-                    if (ua.isNotEmpty()) put("ua", ua)
-                }.toString()
-                OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
-                    writer.write(payload)
-                    writer.flush()
-                }
-                ok = conn.responseCode in 200..299
-                conn.disconnect()
-            } catch (err: Throwable) {
-                Log.e(TAG, "Failed syncing cf_clearance to local backend", err)
             }
 
             runOnUiThread {

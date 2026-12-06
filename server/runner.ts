@@ -12,7 +12,13 @@ import {
   loadReleaseCache,
   titleForSlug,
 } from './api.ts';
-import { clampFragments, dataDir, readConfig, resolveDownloadDir } from './config.ts';
+import {
+  clampConcurrentEpisodes,
+  clampFragments,
+  dataDir,
+  readConfig,
+  resolveDownloadDir,
+} from './config.ts';
 import { extractM3u8FromKwik } from './kwik.ts';
 import { humanSize } from './library.ts';
 import { recordDownloadStat } from './stats.ts';
@@ -733,10 +739,12 @@ export class Runner extends EventEmitter {
       }
 
       const concurrency = clampFragments(cfg.concurrent_fragments);
+      const epConcurrency = entry.listOnly ? 1 : clampConcurrentEpisodes(cfg.concurrent_episodes);
 
-      while (!this.stopRequested && !this.pauseRequested && this.pausedGroupSlug !== entry.slug) {
-        const epItem = entry.episodeItems.find((i) => i.status === 'queued');
-        if (!epItem) break;
+      const episodeWorker = async (): Promise<void> => {
+        while (!this.stopRequested && !this.pauseRequested && this.pausedGroupSlug !== entry.slug) {
+          const epItem = entry.episodeItems.find((i) => i.status === 'queued');
+          if (!epItem) break;
         const epKey = `${entry.slug}::${epItem.epId}`;
         if (this.cancelledEpKey === epKey) {
           this.cancelledEpKey = null;
@@ -1060,6 +1068,10 @@ export class Runner extends EventEmitter {
           this.emitState();
         }
       }
+      };
+
+      const epWorkers = Array.from({ length: epConcurrency }, () => episodeWorker());
+      await Promise.all(epWorkers);
 
       const wasGroupPaused = this.pausedGroupSlug === entry.slug;
       if (wasGroupPaused) this.pausedGroupSlug = null;
