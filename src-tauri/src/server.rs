@@ -447,11 +447,11 @@ fn deps_payload() -> serde_json::Value {
             "path": "native-rust"
         },
         {
-            "name": "GeckoView Engine",
-            "purpose": "Built-in Firefox (GeckoView) Cloudflare verification (no external browser needed)",
+            "name": "Android WebView Solver",
+            "purpose": "Built-in Android WebView Cloudflare verification",
             "required": true,
             "found": true,
-            "path": "geckoview-omni"
+            "path": "android-webview"
         },
         {
             "name": "Rust Engine",

@@ -154,6 +154,7 @@ export class Runner extends EventEmitter {
   private cancelledEpKey: string | null = null;
   private pausedGroupSlug: string | null = null;
   private pumpActive = false;
+  private pumpPending = false;
 
   constructor() {
     super();
@@ -405,21 +406,37 @@ export class Runner extends EventEmitter {
         }
       }
     } else {
-      const alreadyRunnable = this.state.queue.some(
+      this.stopRequested = false;
+      this.state.stopped = false;
+      this.pausedGroupSlug = null;
+      this.cancelledEpKey = null;
+      for (const entry of this.state.queue) {
+        for (const item of entry.episodeItems) {
+          if (item.status === 'paused') {
+            item.status = 'queued';
+            item.error = '';
+          }
+        }
+        if (entry.status === 'paused') {
+          entry.status = 'queued';
+          entry.error = '';
+        }
+      }
+      const runnableNow = this.state.queue.some(
         (e) =>
           e.status === 'downloading' ||
           (e.status === 'queued' &&
             (e.episodeItems.length === 0 || e.episodeItems.some((i) => i.status === 'queued'))),
       );
-      if (!alreadyRunnable) {
+      if (!runnableNow) {
         for (const entry of this.state.queue) {
           for (const item of entry.episodeItems) {
-            if (item.status === 'paused') {
+            if (item.status === 'failed') {
               item.status = 'queued';
               item.error = '';
             }
           }
-          if (entry.status === 'paused') {
+          if (entry.status === 'failed') {
             entry.status = 'queued';
             entry.error = '';
           }
@@ -459,8 +476,17 @@ export class Runner extends EventEmitter {
         entry.status = 'queued';
         entry.error = '';
       }
+      if (this.cancelledEpKey === `${entry.slug}::${epId}`) {
+        this.cancelledEpKey = null;
+      }
+      if (this.pausedGroupSlug === entry.slug) {
+        this.pausedGroupSlug = null;
+      }
       this.state.queueHold = false;
       this.pauseRequested = false;
+      this.stopRequested = false;
+      this.state.stopped = false;
+      this.state.paused = false;
     }
     this.saveQueue();
     this.emitState();
@@ -550,8 +576,17 @@ export class Runner extends EventEmitter {
         entry.status = 'queued';
       }
       entry.error = '';
+      if (this.pausedGroupSlug === entry.slug) {
+        this.pausedGroupSlug = null;
+      }
+      if (this.cancelledEpKey?.startsWith(`${entry.slug}::`)) {
+        this.cancelledEpKey = null;
+      }
       this.state.queueHold = false;
       this.pauseRequested = false;
+      this.stopRequested = false;
+      this.state.stopped = false;
+      this.state.paused = false;
     }
     this.saveQueue();
     this.emitState();
@@ -562,6 +597,9 @@ export class Runner extends EventEmitter {
     const res = this.queueAdd(spec);
     this.state.queueHold = false;
     this.pauseRequested = false;
+    this.stopRequested = false;
+    this.state.stopped = false;
+    this.state.paused = false;
     this.saveQueue();
     this.kickPump();
     return {
@@ -605,10 +643,19 @@ export class Runner extends EventEmitter {
   }
 
   private kickPump(): void {
-    if (this.pumpActive || this.state.queueHold) return;
+    if (this.state.queueHold) return;
+    if (this.pumpActive) {
+      this.pumpPending = true;
+      return;
+    }
     this.pumpActive = true;
+    this.pumpPending = false;
     void this.runPump().finally(() => {
       this.pumpActive = false;
+      if (this.pumpPending && !this.state.queueHold) {
+        this.pumpPending = false;
+        this.kickPump();
+      }
     });
   }
 
@@ -621,7 +668,7 @@ export class Runner extends EventEmitter {
       );
       if (!nextEntry) break;
       await this.executeEntry(nextEntry);
-      if (this.stopRequested || this.state.queueHold) break;
+      if (this.state.queueHold) break;
     }
   }
 

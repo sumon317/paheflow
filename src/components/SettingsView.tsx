@@ -55,7 +55,7 @@ const UA_PRESETS = [
     value: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:158.0) Gecko/20100101 Firefox/158.0',
   },
   {
-    label: 'Firefox Android (GeckoView)',
+    label: 'Firefox Android',
     value: 'Mozilla/5.0 (Android 14; Mobile; rv:158.0) Gecko/158.0 Firefox/158.0',
   },
 ];

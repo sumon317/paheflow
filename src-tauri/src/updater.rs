@@ -213,7 +213,6 @@ pub fn select_release_asset(assets: &[serde_json::Value]) -> SelectedReleaseAsse
 }
 
 fn find_preferred_apk<'a>(assets: &'a [serde_json::Value]) -> Option<(&'a str, &'a str)> {
-    let mut fallback: Option<(&'a str, &'a str)> = None;
     for asset in assets {
         let Some(name) = asset.get("name").and_then(|v| v.as_str()) else {
             continue;
@@ -224,14 +223,9 @@ fn find_preferred_apk<'a>(assets: &'a [serde_json::Value]) -> Option<(&'a str, &
         let Some(url) = asset.get("browser_download_url").and_then(|v| v.as_str()) else {
             continue;
         };
-        if !name.to_ascii_lowercase().contains("geckoview") {
-            return Some((name, url));
-        }
-        if fallback.is_none() {
-            fallback = Some((name, url));
-        }
+        return Some((name, url));
     }
-    fallback
+    None
 }
 
 pub fn select_release_asset_for_platform(

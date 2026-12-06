@@ -522,8 +522,8 @@ app.post('/api/queue/pause', requireToken(), (_req: Request, res: Response) => {
 });
 
 app.post('/api/queue/resume', requireToken(), (_req: Request, res: Response) => {
-  runner.resume();
-  res.json(queuePayload());
+  const resumed = runner.resume();
+  res.json(queuePayload({ resumed }));
 });
 
 function parseEpAction(body: Record<string, unknown>): { queueId: number; epId: string } {
@@ -712,11 +712,8 @@ app.get('/api/check-update', requireToken(), async (_req: Request, res: Response
     };
     const tag = (release.tag_name || '').replace(/^v/, '');
     const apk =
-      release.assets?.find(
-        (a) => a.name?.endsWith('.apk') && !a.name.toLowerCase().includes('geckoview'),
-      )?.browser_download_url ??
-      release.assets?.find((a) => a.name?.endsWith('.apk'))?.browser_download_url ??
-      null;
+      release.assets?.find((a) => a.name?.endsWith('.apk') && !a.name.endsWith('.sha256'))
+        ?.browser_download_url ?? null;
     res.json({
       ok: true,
       update_available: Boolean(tag && tag !== APP_VERSION),

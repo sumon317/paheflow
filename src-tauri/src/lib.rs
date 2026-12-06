@@ -143,8 +143,8 @@ async fn open_verification_window(
         Ok(OpenSolverResult {
             opened: false,
             browser: None,
-            engine: "geckoview",
-            error: Some("Use built-in GeckoView verification on Android.".to_string()),
+            engine: "webview",
+            error: Some("Use built-in WebView verification on Android.".to_string()),
         })
     }
 }

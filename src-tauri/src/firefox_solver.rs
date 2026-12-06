@@ -425,8 +425,8 @@ pub fn launch_firefox_verification(
         FirefoxLaunchResult {
             launched: false,
             browser: None,
-            engine: "geckoview",
-            error: Some("Use Android GeckoView solver on mobile.".to_string()),
+            engine: "webview",
+            error: Some("Use Android WebView verification on mobile.".to_string()),
         }
     }
 }
