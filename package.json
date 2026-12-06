@@ -1,6 +1,6 @@
 {
   "name": "paheflow",
-  "version": "2.0.10",
+  "version": "2.0.11",
   "private": true,
   "type": "module",
   "description": "Fast, lightweight AnimePahe stream extractor, catalog browser, and concurrent downloader.",
