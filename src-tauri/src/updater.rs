@@ -212,12 +212,34 @@ pub fn select_release_asset(assets: &[serde_json::Value]) -> SelectedReleaseAsse
     )
 }
 
+fn find_preferred_apk<'a>(assets: &'a [serde_json::Value]) -> Option<(&'a str, &'a str)> {
+    let mut fallback: Option<(&'a str, &'a str)> = None;
+    for asset in assets {
+        let Some(name) = asset.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if !name.ends_with(".apk") || name.ends_with(".sha256") {
+            continue;
+        }
+        let Some(url) = asset.get("browser_download_url").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if !name.to_ascii_lowercase().contains("geckoview") {
+            return Some((name, url));
+        }
+        if fallback.is_none() {
+            fallback = Some((name, url));
+        }
+    }
+    fallback
+}
+
 pub fn select_release_asset_for_platform(
     assets: &[serde_json::Value],
     platform: &'static str,
     prefer_windows_msi: bool,
 ) -> SelectedReleaseAsset {
-    let apk_pair = find_asset_by_suffix(assets, ".apk");
+    let apk_pair = find_preferred_apk(assets);
     let apk_url = apk_pair.map(|(_, url)| url.to_string());
 
     match platform {

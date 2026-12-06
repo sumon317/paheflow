@@ -711,7 +711,12 @@ app.get('/api/check-update', requireToken(), async (_req: Request, res: Response
       assets?: Array<{ name?: string; browser_download_url?: string }>;
     };
     const tag = (release.tag_name || '').replace(/^v/, '');
-    const apk = release.assets?.find((a) => a.name?.endsWith('.apk'))?.browser_download_url ?? null;
+    const apk =
+      release.assets?.find(
+        (a) => a.name?.endsWith('.apk') && !a.name.toLowerCase().includes('geckoview'),
+      )?.browser_download_url ??
+      release.assets?.find((a) => a.name?.endsWith('.apk'))?.browser_download_url ??
+      null;
     res.json({
       ok: true,
       update_available: Boolean(tag && tag !== APP_VERSION),
