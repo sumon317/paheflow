@@ -617,7 +617,10 @@ class WebViewSolverActivity : AppCompatActivity() {
 
     private fun readCfClearanceCookie(currentUrl: String?): String? {
         val cm = CookieManager.getInstance()
+        // Priority order matters: the Rust client only talks to animepahe.pw, so a
+        // clearance captured for www./another mirror must never win over the target's.
         val urls = LinkedHashSet<String>()
+        urls.add(TARGET_URL)
         if (!currentUrl.isNullOrEmpty() && (currentUrl.startsWith("https://") || currentUrl.startsWith("http://"))) {
             urls.add(currentUrl)
         }
@@ -626,26 +629,25 @@ class WebViewSolverActivity : AppCompatActivity() {
         }
         urls.addAll(COOKIE_URLS)
 
-        var bestMatch: String? = null
         for (url in urls) {
             val raw = try {
                 cm.getCookie(url)
             } catch (_err: Throwable) {
                 null
             } ?: continue
+            var candidate: String? = null
             for (part in raw.split(";")) {
                 val trimmed = part.trim()
                 if (trimmed.startsWith("cf_clearance=")) {
                     val value = trimmed.substringAfter("cf_clearance=").trim().trim('"')
                     if (value.length >= MIN_CF_CLEARANCE_LEN && value != initialCookie) {
-                        if (bestMatch == null || value.length >= bestMatch.length) {
-                            bestMatch = value
-                        }
+                        candidate = value
                     }
                 }
             }
+            if (!candidate.isNullOrEmpty()) return candidate
         }
-        return bestMatch
+        return null
     }
 
     private fun checkForClearance(currentUrl: String? = null) {
