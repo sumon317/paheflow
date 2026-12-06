@@ -363,6 +363,8 @@ class WebViewSolverActivity : AppCompatActivity() {
     private val handler = Handler(Looper.getMainLooper())
     private var pollRunnable: Runnable? = null
     private val observedUrls = Collections.synchronizedSet(LinkedHashSet<String>())
+    private var lastFailedCookie: String = ""
+    private var lastFailedAt: Long = 0L
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -654,6 +656,10 @@ class WebViewSolverActivity : AppCompatActivity() {
         if (!sessionReady.get() || synced.get() || isFinishing || isDestroyed) return
         val found = readCfClearanceCookie(currentUrl ?: webView.url)
         if (!found.isNullOrEmpty() && found != initialCookie) {
+            // Don't retest the same rejected clearance more than once every 5s;
+            // Cloudflare may rotate it or only make it valid once the challenge
+            // has fully settled.
+            if (found == lastFailedCookie && System.currentTimeMillis() - lastFailedAt < 5000L) return
             try {
                 CookieManager.getInstance().flush()
             } catch (_err: Throwable) {
@@ -692,12 +698,29 @@ class WebViewSolverActivity : AppCompatActivity() {
 
         runOnUiThread {
             webView.evaluateJavascript(
-                "(function(){try{var x=new XMLHttpRequest();x.open('GET','https://animepahe.pw/api?m=search&q=test',false);x.send();return x.status;}catch(e){return -1;}})()"
-            ) { raw ->
-                val wvStatus = (raw ?: "").trim().trim('"').toIntOrNull() ?: -1
-                persistClearance(cf, ua, wvStatus)
+                "(function(){window.__pfStatus=-2;fetch('https://animepahe.pw/api?m=search&q=test',{credentials:'include'}).then(function(r){window.__pfStatus=r.status;}).catch(function(){window.__pfStatus=-1;});return 0;})()"
+            ) { _ ->
+                readWebViewStatus(0, cf, ua)
             }
         }
+    }
+
+    private fun readWebViewStatus(attempt: Int, cf: String, ua: String) {
+        handler.postDelayed({
+            webView.evaluateJavascript("window.__pfStatus") { raw ->
+                val wvStatus = (raw ?: "").trim().trim('"').toIntOrNull() ?: -1
+                if (wvStatus == -2 && attempt < 4) {
+                    readWebViewStatus(attempt + 1, cf, ua)
+                } else if (wvStatus in 200..299) {
+                    persistClearance(cf, ua, wvStatus)
+                } else {
+                    lastFailedCookie = cf
+                    lastFailedAt = System.currentTimeMillis()
+                    synced.set(false)
+                    statusView.text = "Cloudflare API still returned $wvStatus - waiting for a fresh clearance…"
+                }
+            }
+        }, 800L)
     }
 
     private fun persistClearance(cf: String, ua: String, wvStatus: Int) {
