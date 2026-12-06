@@ -34,10 +34,10 @@ jobs:
           node-version: '22'
           cache: npm
 
-      - name: Set up Rust with Android targets
+      - name: Set up Rust with Android arm64-v8a target
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android, armv7-linux-androideabi, i686-linux-android, x86_64-linux-android
+          targets: aarch64-linux-android
 
       - name: Cache Cargo dependencies
         uses: swatinem/rust-cache@v2
@@ -83,10 +83,10 @@ jobs:
           fi
           echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/paheflow-release.jks"
 
-      - name: Build Android APK with Tauri CLI
-        run: npm run tauri -- android build --apk --ci
+      - name: Build Android arm64-v8a APK with Tauri CLI
+        run: npm run tauri -- android build --apk --split-per-abi --target aarch64 --ci
 
-      - name: Align, sign and verify APK
+      - name: Align, sign and verify arm64-v8a APK
         env:
           STORE_PASS: ${{ secrets.RELEASE_STORE_PASSWORD }}
           ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
@@ -98,9 +98,9 @@ jobs:
           APK_ROOT="src-tauri/gen/android/app/build/outputs/apk"
           echo "Discovered APK outputs:"
           find "$APK_ROOT" -type f -name '*.apk' || true
-          UNSIGNED=$(find "$APK_ROOT" -type f -path '*/universal/release/*-unsigned.apk' | head -n 1 || true)
+          UNSIGNED=$(find "$APK_ROOT" -type f -path '*/arm64*/release/*-unsigned.apk' | head -n 1 || true)
           if [ -z "$UNSIGNED" ]; then
-            UNSIGNED=$(find "$APK_ROOT" -type f -path '*/universal/release/*.apk' | head -n 1 || true)
+            UNSIGNED=$(find "$APK_ROOT" -type f -path '*/arm64*/release/*.apk' | head -n 1 || true)
           fi
           if [ -z "$UNSIGNED" ]; then
             UNSIGNED=$(find "$APK_ROOT" -type f -name '*-unsigned.apk' | head -n 1 || true)
@@ -112,7 +112,7 @@ jobs:
             echo "No built APK found under $APK_ROOT" >&2
             exit 1
           fi
-          echo "Unsigned APK: $UNSIGNED"
+          echo "Unsigned arm64-v8a APK: $UNSIGNED"
           "$BUILD_TOOLS/zipalign" -p -f 4 "$UNSIGNED" "$RUNNER_TEMP/aligned.apk"
           "$BUILD_TOOLS/apksigner" sign \
             --ks "$RUNNER_TEMP/paheflow-release.jks" \
@@ -123,6 +123,16 @@ jobs:
             "$RUNNER_TEMP/aligned.apk"
           "$BUILD_TOOLS/apksigner" verify --print-certs release-assets/paheflow.apk
 
+          # Confirm only arm64-v8a native libraries are packaged (no bloated multi-ABI libs)
+          echo "Packaged native ABI folders inside APK:"
+          ABIS=$(unzip -Z1 release-assets/paheflow.apk | grep -oE '^lib/[^/]+' | sort -u || true)
+          echo "$ABIS"
+          if echo "$ABIS" | grep -qv '^lib/arm64-v8a$'; then
+            echo "Unexpected non-arm64-v8a ABI found in APK!" >&2
+            exit 1
+          fi
+          ls -lh release-assets/paheflow.apk
+
       - name: Package release assets
         id: package
         run: |
@@ -130,12 +140,12 @@ jobs:
           if [ -z "$TAG" ] && [[ "${{ github.ref }}" == refs/tags/* ]]; then
             TAG="${{ github.ref_name }}"
           fi
-          APK_NAME="paheflow${TAG:+-${TAG}}.apk"
+          APK_NAME="paheflow${TAG:+-${TAG}}-arm64-v8a.apk"
           if [ -n "$TAG" ]; then
             mv release-assets/paheflow.apk "release-assets/$APK_NAME"
             (cd release-assets && sha256sum "$APK_NAME" > "$APK_NAME.sha256")
           else
-            APK_NAME="paheflow-test.apk"
+            APK_NAME="paheflow-test-arm64-v8a.apk"
             mv release-assets/paheflow.apk "release-assets/$APK_NAME"
             (cd release-assets && sha256sum "$APK_NAME" > "$APK_NAME.sha256")
           fi
