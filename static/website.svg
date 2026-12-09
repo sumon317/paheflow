@@ -1,14 +1,39 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Website">
-  <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#FF5C7A" />
-      <stop offset="1" stop-color="#6E4AFF" />
-    </linearGradient>
-  </defs>
-  <rect width="64" height="64" rx="14" fill="url(#bg)" />
-  <circle cx="32" cy="32" r="17" fill="none" stroke="#FFFFFF" stroke-width="3" />
-  <ellipse cx="32" cy="32" rx="8" ry="17" fill="none" stroke="#FFFFFF" stroke-width="3" />
-  <path d="M15 32h34" fill="none" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round" />
-  <path d="M17.5 23h29" fill="none" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round" />
-  <path d="M17.5 41h29" fill="none" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round" />
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 216 64" width="216" height="64" role="img" aria-label="Visit the PaheFlow Website">
+  <rect x="1" y="1" width="214" height="62" rx="11" fill="#0B0E15" stroke="#2D364A" stroke-width="1.5" />
+  <!-- Crisp globe icon in PaheFlow crimson accent -->
+  <g transform="translate(18, 16)" fill="none" stroke="#E5484D" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="16" cy="16" r="13.5" />
+    <ellipse cx="16" cy="16" rx="6.2" ry="13.5" />
+    <path d="M2.8 16h26.4" />
+    <path d="M5.2 9.4h21.6" />
+    <path d="M5.2 22.6h21.6" />
+  </g>
+  <!-- Store-style two-line typography matching Obtainium badge -->
+  <text
+    x="64"
+    y="24"
+    fill="#98A2B8"
+    font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif"
+    font-size="10.5"
+    font-weight="600"
+    letter-spacing="1.1"
+  >VISIT THE</text>
+  <text
+    x="64"
+    y="46"
+    fill="#EEF1F7"
+    font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif"
+    font-size="21"
+    font-weight="700"
+    letter-spacing="-0.3"
+  >Website</text>
+  <!-- Subtle external arrow -->
+  <path
+    d="M190 27l5 5-5 5M195 32h-11"
+    fill="none"
+    stroke="#667085"
+    stroke-width="2"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
 </svg>

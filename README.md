@@ -1,28 +1,39 @@
-# PaheFlow
-
 <p align="center">
-  <img src="static/icon.png" width="128" height="128" alt="PaheFlow Icon" />
+  <img src="static/icon.png" width="112" height="112" alt="PaheFlow Icon" />
 </p>
+
+<h1 align="center">PaheFlow</h1>
 
 <p align="center">
   <strong>Fast, lightweight AnimePahe stream extractor and concurrent downloader for Android, Windows &amp; Linux.</strong>
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-blue.svg" alt="License: GPLv3" /></a>
-  <img src="https://img.shields.io/badge/Rust-stable-orange.svg?logo=rust" alt="Rust" />
-  <img src="https://img.shields.io/badge/Platform-Android%20%7C%20Windows%20%7C%20Linux-success.svg" alt="Platform" />
-  <img src="https://img.shields.io/badge/UI-React%2019%20%2B%20Vite-informational.svg" alt="UI" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-blue.svg?style=flat-square" alt="License: GPLv3" /></a>
+  <img src="https://img.shields.io/badge/Rust-stable-orange.svg?style=flat-square&logo=rust" alt="Rust" />
+  <img src="https://img.shields.io/badge/Platform-Android%20%7C%20Windows%20%7C%20Linux-success.svg?style=flat-square" alt="Platform" />
+  <img src="https://img.shields.io/badge/UI-React%2019%20%2B%20Vite-informational.svg?style=flat-square" alt="UI" />
 </p>
 
 <p align="center">
+  <a href="https://sumon317.github.io/paheflow/">
+    <img src="static/website.svg" alt="Visit the Website" height="56" />
+  </a>
+  &nbsp;&nbsp;
   <a href="https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/sumon317/paheflow">
     <img src="https://raw.githubusercontent.com/ImranR98/Obtainium/main/assets/graphics/badge_obtainium.png"
-         alt="Get it on Obtainium" height="60" />
+         alt="Get it on Obtainium" height="56" />
   </a>
-  <a href="https://sumon317.github.io/paheflow/">
-    <img src="static/website.svg" alt="Website" height="60" />
-  </a>
+</p>
+
+<p align="center">
+  <a href="https://sumon317.github.io/paheflow/">Website</a>
+  &nbsp;&middot;&nbsp;
+  <a href="https://github.com/sumon317/paheflow/releases/latest">Latest Release</a>
+  &nbsp;&middot;&nbsp;
+  <a href="#screenshots">Screenshots</a>
+  &nbsp;&middot;&nbsp;
+  <a href="#getting-started">Getting Started</a>
 </p>
 
 ---
@@ -232,7 +243,7 @@ npm run tauri:dev
 npm run dist:win
 ```
 
-Windows builds bundle the runtime binaries from `src-tauri/bin/` (curl-impersonate, ffmpeg, mpv) via `scripts/ensure-windows-deps.mjs`.
+Windows builds bundle only `curl-impersonate.exe` into `src-tauri/bin/` via `scripts/ensure-windows-deps.mjs` (MP4 muxing is built in natively, and a portable Firefox runtime is downloaded on first use if no Firefox-based browser is installed).
 
 ### Android APK
 
