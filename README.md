@@ -23,6 +23,28 @@
 
 Whether running as an APK on your phone or as a desktop app, PaheFlow removes the friction from streaming and downloading: it handles Cloudflare challenges, extracts HLS playlists directly, and streams concurrent fragments with hardware-accelerated AES-128 decryption.
 
+> **Disclaimer:** This project is not affiliated with AnimePahe. This project and its owner are not responsible for anything.
+
+---
+
+## Screenshots
+
+<p align="center">
+  <img src="docs/screenshots/screenshot-01.jpg" width="220" alt="PaheFlow screenshot 1" />
+  <img src="docs/screenshots/screenshot-02.jpg" width="220" alt="PaheFlow screenshot 2" />
+  <img src="docs/screenshots/screenshot-03.jpg" width="220" alt="PaheFlow screenshot 3" />
+  <img src="docs/screenshots/screenshot-04.jpg" width="220" alt="PaheFlow screenshot 4" />
+  <img src="docs/screenshots/screenshot-05.jpg" width="220" alt="PaheFlow screenshot 5" />
+  <img src="docs/screenshots/screenshot-06.jpg" width="220" alt="PaheFlow screenshot 6" />
+  <img src="docs/screenshots/screenshot-07.jpg" width="220" alt="PaheFlow screenshot 7" />
+  <img src="docs/screenshots/screenshot-08.jpg" width="220" alt="PaheFlow screenshot 8" />
+  <img src="docs/screenshots/screenshot-09.jpg" width="220" alt="PaheFlow screenshot 9" />
+  <img src="docs/screenshots/screenshot-10.jpg" width="220" alt="PaheFlow screenshot 10" />
+  <img src="docs/screenshots/screenshot-11.jpg" width="220" alt="PaheFlow screenshot 11" />
+  <img src="docs/screenshots/screenshot-12.jpg" width="220" alt="PaheFlow screenshot 12" />
+  <img src="docs/screenshots/screenshot-13.jpg" width="220" alt="PaheFlow screenshot 13" />
+</p>
+
 ---
 
 ## Key Features
