@@ -131,6 +131,14 @@ app.use(
   }),
 );
 
+app.use(
+  '/site',
+  express.static(path.join(resourceDir(), 'docs'), {
+    etag: true,
+    maxAge: 0,
+  }),
+);
+
 // ------------------------------------------------------------------ Core State & Config
 
 app.get('/api/state', requireToken(), (_req: Request, res: Response) => {
