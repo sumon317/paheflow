@@ -15,6 +15,13 @@
   <img src="https://img.shields.io/badge/UI-React%2019%20%2B%20Vite-informational.svg" alt="UI" />
 </p>
 
+<p align="center">
+  <a href="https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/sumon317/paheflow">
+    <img src="https://raw.githubusercontent.com/ImranR98/Obtainium/main/assets/graphics/badge_obtainium.png"
+         alt="Get it on Obtainium" height="60" />
+  </a>
+</p>
+
 ---
 
 ## Overview
@@ -116,13 +123,6 @@ For browser-based development, `server.ts` (Express) mirrors the Rust API and se
 ## Getting Started
 
 ### Android (APK)
-
-<p>
-  <a href="https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/sumon317/paheflow">
-    <img src="https://raw.githubusercontent.com/ImranR98/Obtainium/main/assets/graphics/badge_obtainium.png"
-         alt="Get it on Obtainium" height="60" />
-  </a>
-</p>
 
 1. Grab the latest `paheflow-vX.Y.Z-arm64-v8a.apk` from the Releases page or build from source below.
 2. Install the APK on your device (Android 8.0+ / API 26+).
