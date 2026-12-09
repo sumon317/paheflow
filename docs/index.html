@@ -1,0 +1,688 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="midnight">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>PaheFlow — Native Rust AnimePahe Downloader for Android, Windows &amp; Linux</title>
+    <meta
+      name="description"
+      content="Fast, lightweight AnimePahe stream extractor, offline catalog browser, and multi-fragment HLS downloader built in Rust for Android, Windows, and Linux."
+    />
+    <meta property="og:title" content="PaheFlow — Fast AnimePahe Downloader in Rust" />
+    <meta
+      property="og:description"
+      content="Extract HLS streams, decrypt AES-128 segments in flight across up to 64 parallel streams, and mux MP4 files natively on Android, Windows, and Linux."
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:image" content="assets/icon.png" />
+    <link rel="icon" type="image/png" href="assets/icon.png" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Outfit:wght@500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="styles.css" />
+    <script defer src="vendor/anime.min.js"></script>
+    <script defer src="app.js"></script>
+  </head>
+  <body id="top">
+    <!-- Top Bar Contract: 3 zones separated by gap-8 -->
+    <header class="site-header">
+      <div class="container header-inner">
+        <a href="#top" class="brand-wordmark">PaheFlow</a>
+
+        <nav class="site-nav" aria-label="Primary navigation">
+          <a href="#capabilities" class="nav-link">Features</a>
+          <a href="#screenshots" class="nav-link">Screenshots</a>
+          <a href="#themes" class="nav-link">Themes</a>
+          <a href="#download" class="nav-link">Downloads</a>
+        </nav>
+
+        <div class="header-action">
+          <a href="#download" class="btn-primary btn-sm">Get PaheFlow</a>
+        </div>
+      </div>
+    </header>
+
+    <main>
+      <!-- Section 1: Hero Proposition & Layered Device Showcase -->
+      <section class="hero-section">
+        <svg class="hero-stream-svg" viewBox="0 0 1200 520" fill="none" aria-hidden="true">
+          <path
+            class="stream-line"
+            d="M -40 420 C 220 390, 380 260, 620 245 C 860 230, 1020 120, 1240 90"
+            stroke="url(#streamGradA)"
+            stroke-width="1.25"
+          />
+          <path
+            class="stream-line"
+            d="M -40 465 C 240 430, 420 315, 650 295 C 880 275, 1040 185, 1240 160"
+            stroke="url(#streamGradB)"
+            stroke-width="1"
+          />
+          <path
+            class="stream-line"
+            d="M 120 510 C 360 440, 560 365, 790 340 C 980 320, 1100 250, 1250 230"
+            stroke="url(#streamGradB)"
+            stroke-width="0.9"
+          />
+          <defs>
+            <linearGradient id="streamGradA" x1="0" y1="0" x2="1200" y2="0" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="var(--pf-accent)" stop-opacity="0" />
+              <stop offset="50%" stop-color="var(--pf-accent)" stop-opacity="0.45" />
+              <stop offset="100%" stop-color="var(--pf-accent)" stop-opacity="0" />
+            </linearGradient>
+            <linearGradient id="streamGradB" x1="0" y1="0" x2="1200" y2="0" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="var(--pf-border-strong)" stop-opacity="0" />
+              <stop offset="55%" stop-color="var(--pf-border-strong)" stop-opacity="0.65" />
+              <stop offset="100%" stop-color="var(--pf-border-strong)" stop-opacity="0" />
+            </linearGradient>
+          </defs>
+        </svg>
+
+        <div class="container hero-grid">
+          <div class="hero-copy">
+            <div class="meta-line hero-stagger">
+              <span id="heroVersionText">v2.1.0</span>
+              <span aria-hidden="true">&middot;</span>
+              <span>GPL-3.0 Open Source</span>
+              <span aria-hidden="true">&middot;</span>
+              <span>Android, Windows &amp; Linux</span>
+            </div>
+
+            <h1 class="hero-title hero-stagger">
+              <span class="title-line">Fast AnimePahe downloads,</span>
+              <span class="title-line">built natively in Rust.</span>
+            </h1>
+
+            <p class="hero-lead hero-stagger">
+              Browse 6,623 indexed titles offline, solve Cloudflare inside the app, pull up to 64
+              parallel HLS segments with AES-128 decryption in flight, and mux clean MP4 files with
+              zero bundled FFmpeg bloat.
+            </p>
+
+            <div class="hero-actions hero-stagger">
+              <a href="#download" id="heroPrimaryCta" class="btn-primary">Download PaheFlow</a>
+              <a
+                href="https://github.com/sumon317/paheflow"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="text-link"
+              >
+                View source on GitHub
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M5 12h14" />
+                  <path d="m12 5 7 7-7 7" />
+                </svg>
+              </a>
+            </div>
+          </div>
+
+          <!-- Interactive 3-Phone Hero Focal Showcase -->
+          <div class="hero-stage" aria-label="Interactive PaheFlow app preview">
+            <div class="phone-deck" id="heroPhoneDeck">
+              <button
+                type="button"
+                class="phone-card phone-left"
+                data-hero-slot="left"
+                aria-label="Focus Download Statistics screenshot"
+              >
+                <span class="phone-bezel">
+                  <img
+                    src="screenshots/screenshot-08.jpg"
+                    alt="PaheFlow Download Statistics showing 23.51 MB/s peak throughput and 4.39 GB downloaded"
+                    referrerpolicy="no-referrer"
+                    loading="eager"
+                  />
+                </span>
+              </button>
+
+              <button
+                type="button"
+                class="phone-card phone-center is-focused"
+                data-hero-slot="center"
+                aria-label="Focus Catalog and Discovery screenshot"
+              >
+                <span class="phone-bezel">
+                  <img
+                    src="screenshots/screenshot-01.jpg"
+                    alt="PaheFlow Catalog and Discovery screen with 6,623 offline indexed titles"
+                    referrerpolicy="no-referrer"
+                    loading="eager"
+                    fetchpriority="high"
+                  />
+                </span>
+              </button>
+
+              <button
+                type="button"
+                class="phone-card phone-right"
+                data-hero-slot="right"
+                aria-label="Focus Episode Selection screenshot"
+              >
+                <span class="phone-bezel">
+                  <img
+                    src="screenshots/screenshot-06.jpg"
+                    alt="PaheFlow Episode Selection screen with Sub and Dub filtering and range selection"
+                    referrerpolicy="no-referrer"
+                    loading="eager"
+                  />
+                </span>
+              </button>
+            </div>
+            <p class="stage-caption" id="heroStageCaption">
+              Catalog &amp; Discovery &mdash; 6,623 titles searchable offline. Click any screen to bring it forward.
+            </p>
+          </div>
+        </div>
+
+        <!-- Full-width Quantitative Proof Strip below Hero Split -->
+        <div class="container">
+          <div class="kpi-strip" id="kpiStrip">
+            <div class="kpi-item">
+              <span class="kpi-value tabular-nums" data-count-to="6623" data-format="int">6,623</span>
+              <span class="kpi-label">Offline catalog titles</span>
+            </div>
+            <div class="kpi-item">
+              <span class="kpi-value tabular-nums" data-count-to="64" data-suffix="x" data-format="int">64x</span>
+              <span class="kpi-label">Max parallel HLS segments</span>
+            </div>
+            <div class="kpi-item">
+              <span class="kpi-value tabular-nums" data-count-to="12.6" data-suffix=" MB" data-format="dec1">12.6 MB</span>
+              <span class="kpi-label">Signed arm64-v8a Android APK</span>
+            </div>
+            <div class="kpi-item">
+              <span class="kpi-value tabular-nums" data-count-to="23.5" data-suffix=" MB/s" data-format="dec1">23.5 MB/s</span>
+              <span class="kpi-label">Measured peak download speed</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Section 2: Capabilities Asymmetric Bento Grid -->
+      <section id="capabilities" class="section-block">
+        <div class="container">
+          <div class="section-head reveal-block">
+            <div class="meta-line">
+              <span>Architecture</span>
+              <span aria-hidden="true">&middot;</span>
+              <span>Tokio &amp; Axum Core</span>
+              <span aria-hidden="true">&middot;</span>
+              <span>Tauri v2</span>
+            </div>
+            <h2 class="section-title">Engineered for speed, stripped of bloat</h2>
+            <p class="section-sub">
+              One Rust core powers the Android APK and desktop builds alike—replacing external media
+              toolchains with direct HLS extraction, AES-128 decryption, and native MP4 remuxing.
+            </p>
+          </div>
+
+          <div class="bento-grid">
+            <!-- 01. Marquee Interactive HLS Fragment Visualizer (col-span-2) -->
+            <article class="bento-card bento-wide reveal-block">
+              <div class="bento-header">
+                <div>
+                  <h3 class="card-title">01. Multi-fragment HLS &amp; parallel episodes</h3>
+                  <p class="card-copy">
+                    Pull 1 to 64 HLS segments concurrently with automatic retries and backoff, while
+                    downloading up to 5 episodes simultaneously.
+                  </p>
+                </div>
+                <div class="segmented-control" role="group" aria-label="Simulate parallel HLS fragments">
+                  <button type="button" class="seg-btn is-active" data-lanes="8">8 lanes</button>
+                  <button type="button" class="seg-btn" data-lanes="16">16 lanes</button>
+                  <button type="button" class="seg-btn" data-lanes="24">24 lanes</button>
+                </div>
+              </div>
+
+              <div class="pipeline-stage" aria-label="Interactive concurrent HLS fragment stream visualization">
+                <div class="pipeline-meta">
+                  <span class="mono-label">AES-128 in-flight decrypt</span>
+                  <span class="mono-label tabular-nums" id="pipelineThroughput">8 concurrent streams &middot; MP4 mux ready</span>
+                </div>
+                <div class="lane-grid" id="hlsLaneGrid"></div>
+              </div>
+            </article>
+
+            <!-- 02. Cloudflare Verification (col-span-1) -->
+            <article class="bento-card reveal-block">
+              <h3 class="card-title">02. First-try Cloudflare capture</h3>
+              <p class="card-copy">
+                On Android, an isolated WebView solver verifies API access before storing
+                <code class="inline-code">cf_clearance</code> so half-settled cookies are never saved.
+                On Windows, PaheFlow uses an installed Firefox browser or downloads a portable Gecko
+                runtime automatically on first use.
+              </p>
+              <div class="card-foot-meta">
+                <span>Android WebView</span>
+                <span aria-hidden="true">&middot;</span>
+                <span>Desktop Gecko</span>
+                <span aria-hidden="true">&middot;</span>
+                <span>curl-impersonate</span>
+              </div>
+            </article>
+
+            <!-- 03. Native Rust Stream Assembler (col-span-1) -->
+            <article class="bento-card reveal-block">
+              <h3 class="card-title">03. Built-in MPEG-TS to MP4 muxer</h3>
+              <p class="card-copy">
+                Assembles downloaded transport segments directly into clean MP4 files in pure Rust.
+                No bundled FFmpeg, no bundled MPV, and no external runtime dependencies to install.
+              </p>
+              <div class="card-foot-meta">
+                <span>12.6 MB Android APK</span>
+                <span aria-hidden="true">&middot;</span>
+                <span>Slim Windows installer</span>
+              </div>
+            </article>
+
+            <!-- 04. Queue, Filtering, Library & Stats (col-span-2) -->
+            <article class="bento-card bento-wide reveal-block">
+              <div class="bento-split">
+                <div>
+                  <h3 class="card-title">04. Persistent queue, audio filters &amp; telemetry</h3>
+                  <p class="card-copy">
+                    Filter releases by Sub or Dub and resolution (1080p, 720p, 360p), select ranges
+                    like <code class="inline-code">1-12</code> or invert in one tap, reorder or pause
+                    individual episodes in a crash-safe queue, and inspect daily, monthly, and yearly
+                    throughput stats.
+                  </p>
+                  <div class="card-foot-meta">
+                    <span>Scoped storage fallback</span>
+                    <span aria-hidden="true">&middot;</span>
+                    <span>Loopback token auth</span>
+                    <span aria-hidden="true">&middot;</span>
+                    <span>SSE live logs</span>
+                  </div>
+                </div>
+                <div class="mini-metrics" aria-label="Key technical specifications">
+                  <div class="mini-metric-row">
+                    <span>Concurrent fragments</span>
+                    <strong class="tabular-nums">1 &ndash; 64 (default 8)</strong>
+                  </div>
+                  <div class="mini-metric-row">
+                    <span>Simultaneous episodes</span>
+                    <strong class="tabular-nums">1 &ndash; 5 parallel</strong>
+                  </div>
+                  <div class="mini-metric-row">
+                    <span>Local server binding</span>
+                    <strong class="tabular-nums">127.0.0.1 only</strong>
+                  </div>
+                  <div class="mini-metric-row">
+                    <span>Trackers &amp; analytics</span>
+                    <strong class="tabular-nums">None</strong>
+                  </div>
+                </div>
+              </div>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- Section 3: Filterable Real App Screenshots Gallery -->
+      <section id="screenshots" class="section-block section-divider">
+        <div class="container">
+          <div class="section-head-row reveal-block">
+            <div class="section-head">
+              <div class="meta-line">
+                <span>Real Captures</span>
+                <span aria-hidden="true">&middot;</span>
+                <span>13 Screens</span>
+                <span aria-hidden="true">&middot;</span>
+                <span>Tap to Inspect</span>
+              </div>
+              <h2 class="section-title">Every screen, captured live</h2>
+            </div>
+
+            <div class="segmented-control gallery-filters" role="tablist" aria-label="Filter screenshots by section">
+              <button type="button" class="seg-btn is-active" role="tab" aria-selected="true" data-filter="all">All (13)</button>
+              <button type="button" class="seg-btn" role="tab" aria-selected="false" data-filter="browse">Browse</button>
+              <button type="button" class="seg-btn" role="tab" aria-selected="false" data-filter="cloudflare">Cloudflare</button>
+              <button type="button" class="seg-btn" role="tab" aria-selected="false" data-filter="downloads">Downloads</button>
+              <button type="button" class="seg-btn" role="tab" aria-selected="false" data-filter="settings">Settings</button>
+            </div>
+          </div>
+
+          <div class="gallery-grid" id="galleryGrid">
+            <!-- Populated and animated cleanly via app.js, with noscript fallback below -->
+          </div>
+
+          <noscript>
+            <p class="card-copy">Enable JavaScript to use the interactive screenshot filter and lightbox viewer.</p>
+          </noscript>
+        </div>
+      </section>
+
+      <!-- Section 4: Interactive 6-Theme Live Switcher -->
+      <section id="themes" class="section-block section-divider">
+        <div class="container">
+          <div class="theme-layout">
+            <div class="theme-controls-col reveal-block">
+              <div class="meta-line">
+                <span>Six Themes</span>
+                <span aria-hidden="true">&middot;</span>
+                <span>Live Page Preview</span>
+              </div>
+              <h2 class="section-title">Designed for late-night marathons and daylight reading</h2>
+              <p class="section-sub">
+                Switch between all six built-in PaheFlow palettes right here. Clicking any theme
+                updates this page live using the exact color tokens from the app.
+              </p>
+
+              <div class="theme-grid" id="themeSelector" role="radiogroup" aria-label="Choose a PaheFlow color theme">
+                <button type="button" class="theme-option is-active" data-theme-pick="midnight" role="radio" aria-checked="true">
+                  <span class="swatch-row" aria-hidden="true">
+                    <span class="swatch" style="background:#090b10"></span>
+                    <span class="swatch" style="background:#161a26"></span>
+                    <span class="swatch" style="background:#e5484d"></span>
+                  </span>
+                  <span class="theme-name">Midnight</span>
+                  <span class="theme-desc">Cinema obsidian</span>
+                </button>
+
+                <button type="button" class="theme-option" data-theme-pick="daylight" role="radio" aria-checked="false">
+                  <span class="swatch-row" aria-hidden="true">
+                    <span class="swatch" style="background:#f7f8fa"></span>
+                    <span class="swatch" style="background:#ffffff"></span>
+                    <span class="swatch" style="background:#d9383e"></span>
+                  </span>
+                  <span class="theme-name">Daylight</span>
+                  <span class="theme-desc">Crisp light</span>
+                </button>
+
+                <button type="button" class="theme-option" data-theme-pick="sepia" role="radio" aria-checked="false">
+                  <span class="swatch-row" aria-hidden="true">
+                    <span class="swatch" style="background:#f4eee1"></span>
+                    <span class="swatch" style="background:#fbf8f0"></span>
+                    <span class="swatch" style="background:#b45309"></span>
+                  </span>
+                  <span class="theme-name">Sepia</span>
+                  <span class="theme-desc">Archival paper</span>
+                </button>
+
+                <button type="button" class="theme-option" data-theme-pick="ink" role="radio" aria-checked="false">
+                  <span class="swatch-row" aria-hidden="true">
+                    <span class="swatch" style="background:#000000"></span>
+                    <span class="swatch" style="background:#12141b"></span>
+                    <span class="swatch" style="background:#3b82f6"></span>
+                  </span>
+                  <span class="theme-name">Ink OLED</span>
+                  <span class="theme-desc">True black</span>
+                </button>
+
+                <button type="button" class="theme-option" data-theme-pick="nord" role="radio" aria-checked="false">
+                  <span class="swatch-row" aria-hidden="true">
+                    <span class="swatch" style="background:#1f2430"></span>
+                    <span class="swatch" style="background:#2e3545"></span>
+                    <span class="swatch" style="background:#5e81ac"></span>
+                  </span>
+                  <span class="theme-name">Nord</span>
+                  <span class="theme-desc">Arctic slate</span>
+                </button>
+
+                <button type="button" class="theme-option" data-theme-pick="rose" role="radio" aria-checked="false">
+                  <span class="swatch-row" aria-hidden="true">
+                    <span class="swatch" style="background:#130f14"></span>
+                    <span class="swatch" style="background:#231c26"></span>
+                    <span class="swatch" style="background:#e11d48"></span>
+                  </span>
+                  <span class="theme-name">Rose</span>
+                  <span class="theme-desc">Dusk crimson</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="theme-stage-col reveal-block">
+              <div class="theme-preview-frame" id="themePreviewFrame">
+                <img
+                  id="themePreviewImg"
+                  src="screenshots/screenshot-09.jpg"
+                  alt="PaheFlow Settings showing Midnight theme active"
+                  referrerpolicy="no-referrer"
+                  loading="lazy"
+                />
+              </div>
+              <div class="theme-preview-caption">
+                <strong id="themeCaptionTitle">Midnight</strong>
+                <span aria-hidden="true">&middot;</span>
+                <span id="themeCaptionNote">Default dark theme captured on Android</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Section 5: Downloads & Distribution -->
+      <section id="download" class="section-block section-divider">
+        <div class="container">
+          <div class="download-shell reveal-block">
+            <div class="download-top">
+              <div>
+                <div class="meta-line">
+                  <span id="releaseTagLabel">Release v2.1.0</span>
+                  <span aria-hidden="true">&middot;</span>
+                  <span id="releaseDateLabel">Latest GitHub Release</span>
+                  <span aria-hidden="true">&middot;</span>
+                  <span>Signed &amp; Open Source</span>
+                </div>
+                <h2 class="section-title">Download PaheFlow</h2>
+              </div>
+
+              <div class="segmented-control" role="tablist" aria-label="Choose download platform">
+                <button type="button" class="seg-btn is-active" role="tab" aria-selected="true" data-platform="android">Android</button>
+                <button type="button" class="seg-btn" role="tab" aria-selected="false" data-platform="windows">Windows</button>
+                <button type="button" class="seg-btn" role="tab" aria-selected="false" data-platform="linux">Linux &amp; Source</button>
+              </div>
+            </div>
+
+            <!-- Android Panel -->
+            <div class="platform-panel is-active" data-panel="android">
+              <div class="download-columns">
+                <div class="download-main">
+                  <h3 class="card-title">Android APK (arm64-v8a)</h3>
+                  <p class="card-copy">
+                    Lightweight native Tauri + Rust APK with built-in WebView Cloudflare verification,
+                    scoped storage fallback, and zero trackers. Requires Android 8.0+ (API 26+).
+                  </p>
+                  <div class="download-actions">
+                    <a
+                      id="androidApkBtn"
+                      href="https://github.com/sumon317/paheflow/releases/latest"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="btn-primary"
+                    >
+                      Download Android APK
+                    </a>
+                    <a
+                      href="https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/sumon317/paheflow"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="btn-secondary"
+                    >
+                      Get via Obtainium
+                    </a>
+                  </div>
+                  <p class="helper-note">
+                    Tip: Obtainium tracks GitHub Releases automatically for one-tap APK updates.
+                    Verify downloads against the published <code class="inline-code">.sha256</code>
+                    checksum on the release page.
+                  </p>
+                </div>
+
+                <div class="download-specs">
+                  <div class="mini-metric-row">
+                    <span>Architecture</span>
+                    <strong class="tabular-nums">arm64-v8a</strong>
+                  </div>
+                  <div class="mini-metric-row">
+                    <span>Package size</span>
+                    <strong class="tabular-nums" id="apkSizeLabel">~12.6 MB</strong>
+                  </div>
+                  <div class="mini-metric-row">
+                    <span>Minimum OS</span>
+                    <strong class="tabular-nums">Android 8.0+</strong>
+                  </div>
+                  <div class="mini-metric-row">
+                    <span>In-app updates</span>
+                    <strong>Opt-in via Settings</strong>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Windows Panel -->
+            <div class="platform-panel" data-panel="windows" hidden>
+              <div class="download-columns">
+                <div class="download-main">
+                  <h3 class="card-title">Windows 64-bit Installer</h3>
+                  <p class="card-copy">
+                    Slim native desktop app bundling only <code class="inline-code">curl-impersonate</code>.
+                    Uses any installed Firefox-based browser for Cloudflare checks, or downloads a
+                    portable Firefox runtime automatically on first use without admin prompts.
+                  </p>
+                  <div class="download-actions">
+                    <a
+                      id="winExeBtn"
+                      href="https://github.com/sumon317/paheflow/releases/latest"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="btn-primary"
+                    >
+                      Download Setup (.exe)
+                    </a>
+                    <a
+                      id="winMsiBtn"
+                      href="https://github.com/sumon317/paheflow/releases/latest"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="btn-secondary"
+                    >
+                      Download MSI (.msi)
+                    </a>
+                  </div>
+                  <p class="helper-note">
+                    NSIS <code class="inline-code">.exe</code> installs per-user with no UAC prompt
+                    required.
+                  </p>
+                </div>
+
+                <div class="download-specs">
+                  <div class="mini-metric-row">
+                    <span>Architecture</span>
+                    <strong class="tabular-nums">Windows x64</strong>
+                  </div>
+                  <div class="mini-metric-row">
+                    <span>NSIS installer</span>
+                    <strong class="tabular-nums" id="winExeSizeLabel">Latest release</strong>
+                  </div>
+                  <div class="mini-metric-row">
+                    <span>Stream muxer</span>
+                    <strong>Built-in Rust</strong>
+                  </div>
+                  <div class="mini-metric-row">
+                    <span>Firefox runtime</span>
+                    <strong>System or on-demand</strong>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Linux & Source Panel -->
+            <div class="platform-panel" data-panel="linux" hidden>
+              <div class="download-columns">
+                <div class="download-main">
+                  <h3 class="card-title">Linux &amp; Build from Source</h3>
+                  <p class="card-copy">
+                    Run the browser UI locally with Node.js 22+ or launch the native Rust + Tauri v2
+                    desktop shell on Linux, Windows, or macOS.
+                  </p>
+                  <div class="code-box">
+                    <pre id="sourceCommands">git clone https://github.com/sumon317/paheflow.git
+cd paheflow
+npm ci
+npm run tauri:dev</pre>
+                    <button type="button" class="copy-btn" id="copyCmdBtn">Copy</button>
+                  </div>
+                </div>
+
+                <div class="download-specs">
+                  <div class="mini-metric-row">
+                    <span>Runtime</span>
+                    <strong>Rust stable + Node 22+</strong>
+                  </div>
+                  <div class="mini-metric-row">
+                    <span>License</span>
+                    <strong>GPL-3.0</strong>
+                  </div>
+                  <div class="mini-metric-row">
+                    <span>All builds</span>
+                    <a
+                      href="https://github.com/sumon317/paheflow/releases"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="inline-link"
+                    >
+                      GitHub Releases
+                    </a>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Quiet Footer -->
+    <footer class="site-footer">
+      <div class="container footer-inner">
+        <div class="footer-brand">
+          <a href="#top" class="brand-wordmark">PaheFlow</a>
+          <p class="footer-note">
+            Licensed under GPL-3.0. Not affiliated with AnimePahe.
+          </p>
+        </div>
+        <div class="footer-links">
+          <a href="#capabilities" class="nav-link">Features</a>
+          <a href="#screenshots" class="nav-link">Screenshots</a>
+          <a href="#themes" class="nav-link">Themes</a>
+          <a href="https://github.com/sumon317/paheflow" target="_blank" rel="noopener noreferrer" class="nav-link">GitHub</a>
+          <a href="https://github.com/sumon317/paheflow/releases" target="_blank" rel="noopener noreferrer" class="nav-link">Releases</a>
+          <a href="https://github.com/sumon317/paheflow/blob/main/LICENSE" target="_blank" rel="noopener noreferrer" class="nav-link">License</a>
+        </div>
+      </div>
+    </footer>
+
+    <!-- Interactive Screenshot Lightbox -->
+    <div
+      class="lightbox"
+      id="lightbox"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="lightboxTitle"
+      hidden
+    >
+      <div class="lightbox-backdrop" data-lightbox-close></div>
+      <div class="lightbox-panel" id="lightboxPanel">
+        <div class="lightbox-bar">
+          <div class="lightbox-meta">
+            <strong id="lightboxTitle">Catalog &amp; Discovery</strong>
+            <span aria-hidden="true">&middot;</span>
+            <span class="tabular-nums" id="lightboxCounter">1 / 13</span>
+          </div>
+          <div class="lightbox-controls">
+            <button type="button" class="icon-btn" id="lightboxPrev" aria-label="Previous screenshot">Prev</button>
+            <button type="button" class="icon-btn" id="lightboxNext" aria-label="Next screenshot">Next</button>
+            <button type="button" class="icon-btn" data-lightbox-close aria-label="Close lightbox">Close</button>
+          </div>
+        </div>
+        <div class="lightbox-media">
+          <img id="lightboxImg" src="" alt="" referrerpolicy="no-referrer" />
+        </div>
+        <p class="lightbox-caption" id="lightboxCaption"></p>
+      </div>
+    </div>
+  </body>
+</html>
