@@ -18,9 +18,7 @@
 <p align="center">
   <a href="https://sumon317.github.io/paheflow/">
     <img src="static/website.svg" alt="Visit the Website" height="56" />
-  </a>
-  &nbsp;&nbsp;
-  <a href="https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/sumon317/paheflow">
+  </a><a href="https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/sumon317/paheflow">
     <img src="https://raw.githubusercontent.com/ImranR98/Obtainium/main/assets/graphics/badge_obtainium.png"
          alt="Get it on Obtainium" height="56" />
   </a>
