@@ -38,7 +38,7 @@
 
 ## Overview
 
-**PaheFlow** is a modern, high-performance streaming client and batch downloader built specifically for AnimePahe. It pairs a native **Rust core** (Tokio, Axum, Reqwest) with a **React 19 + Vite + Tailwind CSS** interface, packaged by **Tauri v2** for Android, Windows and Linux. A TypeScript/Express server mirrors the same API for browser-based development and contract-parity tests.
+**PaheFlow** is a modern, high-performance batch downloader built specifically for AnimePahe. It pairs a native **Rust core** (Tokio, Axum, Reqwest) with a **React 19 + Vite + Tailwind CSS** interface, packaged by **Tauri v2** for Android, Windows and Linux. A TypeScript/Express server mirrors the same API for browser-based development and contract-parity tests.
 
 Whether running as an APK on your phone or as a desktop app, PaheFlow removes the friction from streaming and downloading: it handles Cloudflare challenges, extracts HLS playlists directly, and streams concurrent fragments with hardware-accelerated AES-128 decryption.
 
