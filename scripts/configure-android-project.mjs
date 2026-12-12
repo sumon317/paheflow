@@ -155,9 +155,13 @@ function writeKotlinSources() {
 
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.Settings
 import android.view.View
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
@@ -165,10 +169,15 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import java.io.File
 
 class MainActivity : TauriActivity() {
 
     private var appWebView: WebView? = null
+
+    companion object {
+        private const val REQUEST_STORAGE = 1001
+    }
 
     private val solverLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -279,9 +288,104 @@ class MainActivity : TauriActivity() {
         solverLauncher.launch(intent)
     }
 
+    fun hasAllFilesAccess(): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
+                PackageManager.PERMISSION_GRANTED
+        }
+
+    fun requestAllFilesAccess() {
+        runOnUiThread {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                try {
+                    startActivity(
+                        Intent(
+                            Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                            Uri.parse("package:$packageName")
+                        )
+                    )
+                } catch (_err: Throwable) {
+                    try {
+                        startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                    } catch (_ignored: Throwable) {
+                    }
+                }
+            } else {
+                requestPermissions(
+                    arrayOf(android.Manifest.permission.WRITE_EXTERNAL_STORAGE),
+                    REQUEST_STORAGE
+                )
+            }
+        }
+    }
+
+    fun pickDownloadFolder(current: String?) {
+        runOnUiThread {
+            val publicRoot = Environment.getExternalStorageDirectory()
+            val downloads = File(publicRoot, "Download")
+            val requested = current?.trim().orEmpty()
+                .takeIf { it.isNotEmpty() }
+                ?.let { File(it) }
+            val start = when {
+                requested != null && requested.isDirectory -> requested
+                downloads.isDirectory -> downloads
+                else -> publicRoot
+            }
+            showFolderChooser(start)
+        }
+    }
+
+    private fun deliverPickedFolder(path: String) {
+        appWebView?.evaluateJavascript(
+            "window.__paheflowFolderPicked && window.__paheflowFolderPicked(" +
+                org.json.JSONObject.quote(path) + ");",
+            null
+        )
+    }
+
+    private fun showFolderChooser(dir: File) {
+        val current = dir.absoluteFile
+        val children = current.listFiles()
+            ?.filter { it.isDirectory && it.canRead() }
+            ?.sortedBy { it.name.lowercase() }
+            .orEmpty()
+        val labels = ArrayList<String>()
+        val hasParent = current.parentFile != null
+        if (hasParent) labels.add(".. (parent folder)")
+        children.forEach { labels.add("[folder]  " + it.name) }
+        labels.add(">> Use this folder: " + current.name)
+        android.app.AlertDialog.Builder(this)
+            .setTitle(current.absolutePath)
+            .setItems(labels.toTypedArray()) { _, which ->
+                val offset = if (hasParent) 1 else 0
+                when {
+                    hasParent && which == 0 -> showFolderChooser(current.parentFile!!)
+                    which == labels.size - 1 -> deliverPickedFolder(current.absolutePath)
+                    else -> showFolderChooser(children[which - offset])
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
     class AndroidBridgeInterface(private val activity: MainActivity) {
         @JavascriptInterface
         fun solverEngine(): String = "webview"
+
+        @JavascriptInterface
+        fun hasAllFilesAccess(): Boolean = activity.hasAllFilesAccess()
+
+        @JavascriptInterface
+        fun requestAllFilesAccess() {
+            activity.requestAllFilesAccess()
+        }
+
+        @JavascriptInterface
+        fun pickDownloadFolder(current: String?) {
+            activity.pickDownloadFolder(current)
+        }
 
         @JavascriptInterface
         fun openCloudflareSolver() {
@@ -855,6 +959,11 @@ function patchAndroidManifest() {
   let manifest = fs.readFileSync(MANIFEST_PATH, 'utf8');
   manifest = ensurePermission(manifest, 'android.permission.INTERNET');
   manifest = ensurePermission(manifest, 'android.permission.ACCESS_NETWORK_STATE');
+  // "All files access" so the download folder can be any location the user picks.
+  manifest = ensurePermission(manifest, 'android.permission.MANAGE_EXTERNAL_STORAGE');
+  // Legacy storage permissions for Android 10 and below.
+  manifest = ensurePermission(manifest, 'android.permission.READ_EXTERNAL_STORAGE');
+  manifest = ensurePermission(manifest, 'android.permission.WRITE_EXTERNAL_STORAGE');
   manifest = ensureApplicationAttr(manifest, 'android:usesCleartextTraffic', 'true');
   manifest = ensureApplicationAttr(
     manifest,

@@ -60,6 +60,15 @@ const UA_PRESETS = [
   },
 ];
 
+interface AndroidStorageBridge {
+  hasAllFilesAccess?: () => boolean;
+  requestAllFilesAccess?: () => void;
+  pickDownloadFolder?: (current?: string) => void;
+}
+
+const getAndroidBridge = () =>
+  (window as unknown as { AndroidBridge?: AndroidStorageBridge }).AndroidBridge;
+
 export function SettingsView({
   config,
   dependencies,
@@ -84,6 +93,7 @@ export function SettingsView({
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResponse | null>(null);
+  const [allFilesAccess, setAllFilesAccess] = useState(true);
 
   useEffect(() => {
     setUaInput(config.ua || '');
@@ -91,6 +101,30 @@ export function SettingsView({
     setFragments(config.concurrent_fragments || 8);
     setConcurrentEpisodes(Math.max(1, Math.min(5, config.concurrentEpisodes || 1)));
   }, [config]);
+
+  useEffect(() => {
+    const bridge = getAndroidBridge();
+    if (!bridge || typeof bridge.hasAllFilesAccess !== 'function') return;
+    const refresh = () => setAllFilesAccess(Boolean(bridge.hasAllFilesAccess?.()));
+    refresh();
+    window.addEventListener('focus', refresh);
+    return () => window.removeEventListener('focus', refresh);
+  }, []);
+
+  useEffect(() => {
+    const w = window as unknown as { __paheflowFolderPicked?: (path: string) => void };
+    w.__paheflowFolderPicked = (path: string) => {
+      setDownloadDir(path);
+      onSaveConfig({ download_dir: path })
+        .then(() => toast.success('Download folder updated'))
+        .catch((err: unknown) =>
+          toast.error(err instanceof Error ? err.message : 'Could not save download folder'),
+        );
+    };
+    return () => {
+      delete w.__paheflowFolderPicked;
+    };
+  }, [onSaveConfig]);
 
   const handleSave = async () => {
     setSaving(true);
@@ -149,6 +183,12 @@ export function SettingsView({
 
   const handlePickFolder = async () => {
     try {
+      const androidBridge = getAndroidBridge();
+      if (androidBridge && typeof androidBridge.pickDownloadFolder === 'function') {
+        androidBridge.pickDownloadFolder(downloadDir);
+        return;
+      }
+
       const desktopBridge = (
         window as unknown as {
           DesktopBridge?: {
@@ -494,6 +534,21 @@ export function SettingsView({
                 <RotateCcw className="h-3.5 w-3.5" />
               </button>
             </div>
+            {!allFilesAccess && (
+              <div className="flex items-center justify-between gap-3 rounded-lg border border-warn/30 bg-warn/10 px-3 py-2">
+                <span className="text-xs text-ink-muted">
+                  Android is limiting file access. Grant &quot;All files access&quot; to save to any
+                  folder you choose.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => getAndroidBridge()?.requestAllFilesAccess?.()}
+                  className="shrink-0 rounded-md border border-border-subtle bg-surface px-2.5 py-1 text-xs font-medium text-ink hover:border-border-strong"
+                >
+                  Grant
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="flex items-center justify-between gap-4 border-t border-border-subtle pt-4">
