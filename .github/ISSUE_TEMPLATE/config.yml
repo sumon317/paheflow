@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Website and FAQ
+    url: https://sumon317.github.io/paheflow/
+    about: Check the FAQ and documentation before opening an issue.
+  - name: Latest release
+    url: https://github.com/sumon317/paheflow/releases/latest
+    about: Make sure you are on the latest version before reporting a bug.
