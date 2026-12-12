@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="midnight">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>PaheFlow Changelog - Release Notes for Android, Windows &amp; Linux</title>
+    <meta
+      name="description"
+      content="Release notes and version history for PaheFlow: the open-source AnimePahe downloader for Android, Windows and Linux."
+    />
+    <link rel="canonical" href="https://sumon317.github.io/paheflow/changelog.html" />
+    <meta property="og:title" content="PaheFlow Changelog" />
+    <meta
+      property="og:description"
+      content="Release notes and version history for PaheFlow, the open-source AnimePahe downloader."
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://sumon317.github.io/paheflow/changelog.html" />
+    <meta property="og:image" content="https://sumon317.github.io/paheflow/assets/social-preview.png" />
+    <link rel="icon" type="image/png" href="assets/icon.png" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Outfit:wght@500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <header class="site-header">
+      <div class="container header-inner">
+        <a href="index.html" class="brand-wordmark">PaheFlow</a>
+        <nav class="site-nav" aria-label="Primary navigation">
+          <a href="index.html#download" class="nav-link">Downloads</a>
+          <a href="index.html#faq" class="nav-link">FAQ</a>
+          <a
+            href="https://github.com/sumon317/paheflow/releases"
+            class="nav-link"
+            target="_blank"
+            rel="noopener noreferrer"
+            >Releases</a
+          >
+        </nav>
+        <div class="header-action">
+          <a href="index.html" class="btn-primary btn-sm">Back to site</a>
+        </div>
+      </div>
+    </header>
+
+    <main class="section-block">
+      <div class="container">
+        <div class="section-head">
+          <h1 class="section-title">Changelog</h1>
+          <p class="section-sub">
+            Every PaheFlow release, newest first. Signed builds are attached to each
+            <a href="https://github.com/sumon317/paheflow/releases" target="_blank" rel="noopener noreferrer"
+              >GitHub release</a
+            >.
+          </p>
+        </div>
+
+        <div class="faq-list">
+          <details class="faq-item" open>
+            <summary>v2.1.0 &mdash; first stable release since v2.0.6</summary>
+            <p>
+              The roll-up of v2.0.7 through v2.0.13: a full re-architecture as a single Tauri v2 project with a
+              React 19 interface and a pure-Rust core shared by Android, Windows and Linux.
+            </p>
+            <ul>
+              <li>Android APK is arm64-v8a only and back to ~12.7 MB after removing GeckoView.</li>
+              <li>In-app Cloudflare verification now validates <code class="inline-code">cf_clearance</code> against the AnimePahe API before saving it.</li>
+              <li>Concurrent episode downloads alongside 1-64 parallel HLS fragments.</li>
+              <li>Download statistics, persistent queue, library and offline catalog.</li>
+              <li>Windows installers slimmed from hundreds of MB to ~17 MB (NSIS) by dropping the bundled Firefox, ffmpeg and mpv.</li>
+              <li>TypeScript/Express development server with API parity tests against the Rust backend.</li>
+              <li>Browser extension and the Python backend were removed.</li>
+            </ul>
+          </details>
+
+          <details class="faq-item">
+            <summary>v2.0.13 &mdash; smaller Android and Windows builds</summary>
+            <ul>
+              <li>Single arm64-v8a Android APK with R8 code and resource shrinking re-enabled.</li>
+              <li>Cloudflare solver fixes: target-domain cookie priority, validated clearance, retry while the page settles.</li>
+              <li>Windows NSIS/MSI installers reduced from ~180/245 MB to ~17/23 MB.</li>
+            </ul>
+          </details>
+
+          <details class="faq-item">
+            <summary>v2.0.12 &mdash; Kotlin JVM target fix</summary>
+            <ul>
+              <li>Normalized the Kotlin JVM target to 17 so Android release builds compile.</li>
+              <li>Continued the arm64-v8a single-ABI release line.</li>
+            </ul>
+          </details>
+
+          <details class="faq-item">
+            <summary>v2.0.11 &mdash; multi-solver Android builds</summary>
+            <ul>
+              <li>Parallel WebView and GeckoView Android solver variants with a frontend engine picker.</li>
+            </ul>
+          </details>
+
+          <details class="faq-item">
+            <summary>v2.0.10 &mdash; Gecko engine for Cloudflare</summary>
+            <ul>
+              <li>Integrated Firefox/Gecko verification for Cloudflare on Windows and Android.</li>
+              <li>Temporarily disabled R8 minification to work around GeckoView build failures.</li>
+            </ul>
+          </details>
+
+          <details class="faq-item">
+            <summary>v2.0.9 &mdash; wildcard downloads and audio handling</summary>
+            <ul>
+              <li>Wildcard (<code class="inline-code">*</code>) episode selection.</li>
+              <li>Normalized episode audio handling and improved queue UI state.</li>
+            </ul>
+          </details>
+
+          <details class="faq-item">
+            <summary>v2.0.8 &mdash; Windows desktop support</summary>
+            <ul>
+              <li>Windows launch and dependency scripts plus a WiX installer.</li>
+              <li>Built-in pure-Rust MPEG-TS to MP4 muxer and in-app updater.</li>
+              <li>Start of the monolithic Tauri v2 migration.</li>
+            </ul>
+          </details>
+
+          <details class="faq-item">
+            <summary>v2.0.7 &mdash; full-bandwidth HLS</summary>
+            <ul>
+              <li>Multi-connection HLS downloading and streaming prefetch.</li>
+            </ul>
+          </details>
+        </div>
+      </div>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container footer-inner">
+        <div class="footer-brand">
+          <a href="index.html" class="brand-wordmark">PaheFlow</a>
+          <p class="footer-note">Licensed under GPL-3.0. Not affiliated with AnimePahe.</p>
+        </div>
+        <div class="footer-links">
+          <a href="index.html" class="nav-link">Home</a>
+          <a href="index.html#faq" class="nav-link">FAQ</a>
+          <a href="https://github.com/sumon317/paheflow" target="_blank" rel="noopener noreferrer" class="nav-link"
+            >GitHub</a
+          >
+        </div>
+      </div>
+    </footer>
+  </body>
+</html>
