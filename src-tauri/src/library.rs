@@ -1,9 +1,10 @@
 use chrono::{Local, TimeZone};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::config::{read_config, resolve_download_dir};
+use crate::config::{download_roots, read_config};
 
 const VIDEO_SUFFIXES: &[&str] = &[".mp4", ".mkv", ".webm", ".m4v"];
 const RESERVED_DIRS: &[&str] = &[
@@ -44,9 +45,9 @@ pub struct LibraryFolder {
     pub episodes: Vec<LibraryEpisode>,
 }
 
-fn download_root() -> PathBuf {
+fn download_roots_now() -> Vec<PathBuf> {
     let cfg = read_config();
-    resolve_download_dir(&cfg)
+    download_roots(&cfg)
 }
 
 fn is_video(path: &Path) -> bool {
@@ -102,99 +103,106 @@ fn episode_sort_key(file: &str) -> (bool, f64, String) {
 }
 
 pub fn scan() -> Vec<LibraryFolder> {
-    let root = download_root();
     let mut folders = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
 
-    if !root.is_dir() {
-        return folders;
-    }
-
-    let entries = match fs::read_dir(&root) {
-        Ok(entries) => entries,
-        Err(_) => return folders,
-    };
-
-    let mut dir_entries: Vec<PathBuf> = entries
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
-        .collect();
-    dir_entries.sort();
-
-    for dir in dir_entries {
-        let name = dir
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
-        if name.starts_with('.') || RESERVED_DIRS.contains(&name.as_str()) {
+    for root in download_roots_now() {
+        if !root.is_dir() {
             continue;
         }
 
-        let file_entries = match fs::read_dir(&dir) {
+        let entries = match fs::read_dir(&root) {
             Ok(entries) => entries,
             Err(_) => continue,
         };
 
-        let mut episodes = Vec::new();
-        let mut total: u64 = 0;
-        let mut latest = 0.0_f64;
-
-        let mut files: Vec<PathBuf> = file_entries
+        let mut dir_entries: Vec<PathBuf> = entries
             .filter_map(|entry| entry.ok())
             .map(|entry| entry.path())
-            .filter(|path| path.is_file())
+            .filter(|path| path.is_dir())
             .collect();
-        files.sort_by(|a, b| {
-            let a_name = a.file_name().unwrap_or_default().to_string_lossy();
-            let b_name = b.file_name().unwrap_or_default().to_string_lossy();
-            episode_sort_key(&a_name)
-                .partial_cmp(&episode_sort_key(&b_name))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        dir_entries.sort();
 
-        for file in files {
-            if !is_video(&file) {
+        for dir in dir_entries {
+            let canonical = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+            if !seen.insert(canonical) {
                 continue;
             }
 
-            let fname = file
+            let name = dir
                 .file_name()
                 .unwrap_or_default()
                 .to_string_lossy()
                 .to_string();
-            if let Ok(meta) = file.metadata() {
-                let size = meta.len();
-                let mtime = meta
-                    .modified()
-                    .ok()
-                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|duration| duration.as_secs_f64())
-                    .unwrap_or(0.0);
+            if name.starts_with('.') || RESERVED_DIRS.contains(&name.as_str()) {
+                continue;
+            }
 
-                total += size;
-                latest = latest.max(mtime);
-                episodes.push(LibraryEpisode {
-                    file: fname,
-                    path: file.to_string_lossy().to_string(),
-                    size,
-                    size_text: human_size(size as f64),
-                    modified: mtime,
-                    modified_text: format_mtime(mtime),
+            let file_entries = match fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(_) => continue,
+            };
+
+            let mut episodes = Vec::new();
+            let mut total: u64 = 0;
+            let mut latest = 0.0_f64;
+
+            let mut files: Vec<PathBuf> = file_entries
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.path())
+                .filter(|path| path.is_file())
+                .collect();
+            files.sort_by(|a, b| {
+                let a_name = a.file_name().unwrap_or_default().to_string_lossy();
+                let b_name = b.file_name().unwrap_or_default().to_string_lossy();
+                episode_sort_key(&a_name)
+                    .partial_cmp(&episode_sort_key(&b_name))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+
+            for file in files {
+                if !is_video(&file) {
+                    continue;
+                }
+
+                let fname = file
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string();
+                if let Ok(meta) = file.metadata() {
+                    let size = meta.len();
+                    let mtime = meta
+                        .modified()
+                        .ok()
+                        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|duration| duration.as_secs_f64())
+                        .unwrap_or(0.0);
+
+                    total += size;
+                    latest = latest.max(mtime);
+                    episodes.push(LibraryEpisode {
+                        file: fname,
+                        path: file.to_string_lossy().to_string(),
+                        size,
+                        size_text: human_size(size as f64),
+                        modified: mtime,
+                        modified_text: format_mtime(mtime),
+                    });
+                }
+            }
+
+            if !episodes.is_empty() {
+                folders.push(LibraryFolder {
+                    name,
+                    path: dir.to_string_lossy().to_string(),
+                    count: episodes.len(),
+                    total,
+                    total_text: human_size(total as f64),
+                    modified: latest,
+                    episodes,
                 });
             }
-        }
-
-        if !episodes.is_empty() {
-            folders.push(LibraryFolder {
-                name,
-                path: dir.to_string_lossy().to_string(),
-                count: episodes.len(),
-                total,
-                total_text: human_size(total as f64),
-                modified: latest,
-                episodes,
-            });
         }
     }
 
@@ -206,27 +214,36 @@ pub fn scan() -> Vec<LibraryFolder> {
     folders
 }
 
-fn canonical_root() -> Result<PathBuf, String> {
-    let root = download_root();
-    root.canonicalize()
-        .map_err(|e| format!("Cannot resolve download folder: {}", e))
+fn canonical_roots() -> Result<Vec<PathBuf>, String> {
+    let roots: Vec<PathBuf> = download_roots_now()
+        .iter()
+        .filter_map(|root| root.canonicalize().ok())
+        .collect();
+    if roots.is_empty() {
+        return Err("Cannot resolve download folder.".to_string());
+    }
+    Ok(roots)
 }
 
-fn safe_path(candidate: &str, root: &Path) -> Result<PathBuf, String> {
+/// Resolve `candidate` and make sure it lives inside one of the download
+/// roots. Returns the canonical path and the root it belongs to.
+fn safe_path(candidate: &str, roots: &[PathBuf]) -> Result<(PathBuf, PathBuf), String> {
     let path = PathBuf::from(candidate);
     let resolved = if path.is_absolute() {
         path
     } else {
-        root.join(path)
+        roots[0].join(path)
     };
 
     let canonical = resolved
         .canonicalize()
         .map_err(|e| format!("Cannot resolve path: {}", e))?;
-    if canonical != root && !canonical.starts_with(root) {
-        return Err("Refusing to touch a path outside the download folder.".to_string());
+    for root in roots {
+        if canonical == *root || canonical.starts_with(root) {
+            return Ok((canonical, root.clone()));
+        }
     }
-    Ok(canonical)
+    Err("Refusing to touch a path outside the download folders.".to_string())
 }
 
 fn require_top_level_folder(path: &Path, root: &Path) -> Result<(), String> {
@@ -263,8 +280,8 @@ fn display_path(path: &Path) -> String {
 }
 
 pub fn delete_file(path_str: &str) -> Result<serde_json::Value, String> {
-    let root = canonical_root()?;
-    let path = safe_path(path_str, &root)?;
+    let roots = canonical_roots()?;
+    let (path, root) = safe_path(path_str, &roots)?;
     if !path.is_file() {
         return Err("File not found or is a directory.".to_string());
     }
@@ -280,8 +297,8 @@ pub fn delete_file(path_str: &str) -> Result<serde_json::Value, String> {
 }
 
 pub fn delete_folder(path_str: &str) -> Result<serde_json::Value, String> {
-    let root = canonical_root()?;
-    let path = safe_path(path_str, &root)?;
+    let roots = canonical_roots()?;
+    let (path, root) = safe_path(path_str, &roots)?;
     if path == root {
         return Err("Refusing to delete download root folder.".to_string());
     }
@@ -316,8 +333,8 @@ pub fn delete_folder(path_str: &str) -> Result<serde_json::Value, String> {
 }
 
 pub fn open_path(path_str: &str) -> Result<serde_json::Value, String> {
-    let root = canonical_root()?;
-    let path = safe_path(path_str, &root)?;
+    let roots = canonical_roots()?;
+    let (path, _root) = safe_path(path_str, &roots)?;
     if !path.exists() {
         return Err("Path does not exist.".to_string());
     }

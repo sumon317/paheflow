@@ -993,12 +993,7 @@ impl Runner {
         let mut anime_dir = planned_dir.clone();
         let mut storage_warning: Option<String> = None;
 
-        let app_ext_dir = std::env::var("ANIMEPAHE_APP_EXT_DOWNLOAD_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| {
-                PathBuf::from("/storage/emulated/0/Android/data/com.animepahe.app/files/Download")
-            })
-            .join(&folder_name);
+        let app_ext_dir = crate::config::android_app_ext_download_dir().join(&folder_name);
 
         if !probe_dir_writable(&anime_dir) {
             eprintln!("[Runner] Planned anime dir {:?} is not writable", anime_dir);
