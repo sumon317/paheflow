@@ -1,0 +1,97 @@
+name: Bug report
+description: Report something that is broken or not working as expected.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug! Please fill in as much as you can - it makes fixing it much faster.
+
+  - type: checkboxes
+    id: preflight
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched the existing issues and this is not a duplicate.
+          required: true
+        - label: I am using the latest release from https://github.com/sumon317/paheflow/releases.
+          required: false
+
+  - type: input
+    id: version
+    attributes:
+      label: PaheFlow version
+      description: Shown in Settings, or the release tag you installed.
+      placeholder: v2.1.0
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - Android
+        - Windows
+        - Linux
+    validations:
+      required: true
+
+  - type: input
+    id: device
+    attributes:
+      label: Device and OS version
+      placeholder: e.g. Samsung Galaxy S23, Android 14 / Windows 11 / Ubuntu 24.04
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install_source
+    attributes:
+      label: How did you install PaheFlow?
+      options:
+        - GitHub release APK/installer
+        - Obtainium
+        - IzzyOnDroid
+        - Built from source
+        - Other
+    validations:
+      required: false
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: A clear description of the bug, including the steps to reproduce it.
+      placeholder: |
+        1. Open ...
+        2. Tap ...
+        3. See error ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect to happen?
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Screenshots, logs or error messages
+      description: Drag images here, or paste text. The in-app Logs drawer can be copied.
+      render: shell
+    validations:
+      required: false
+
+  - type: input
+    id: download-folder
+    attributes:
+      label: Download folder (for download-related bugs)
+      description: Shown in Settings under the download destination. Also mention whether "All files access" is granted.
+      placeholder: e.g. /storage/emulated/0/Download/PaheFlow
+    validations:
+      required: false
