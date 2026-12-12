@@ -4166,6 +4166,7 @@ impl RunnerHelper {
                 let stat_file = saved_output_path.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     let bytes = std::fs::metadata(&stat_file).map(|m| m.len()).unwrap_or(0);
+                    crate::history::record(&stat_title, &stat_ep, &stat_file, bytes);
                     crate::stats::record_download_stat(
                         &stat_title,
                         &stat_ep,

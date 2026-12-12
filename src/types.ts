@@ -1,5 +1,16 @@
 export type ThemeId = 'midnight' | 'daylight' | 'ink' | 'nord' | 'sepia' | 'rose';
-export type TabId = 'browse' | 'episodes' | 'downloads' | 'stats' | 'settings';
+export type TabId = 'browse' | 'episodes' | 'downloads' | 'stats' | 'history' | 'settings';
+
+export interface HistoryEntry {
+  title: string;
+  episode: string;
+  path: string;
+  size: number;
+  sizeText: string;
+  timestamp: number;
+  timestampText: string;
+  exists: boolean;
+}
 export type BrowseMode = 'local' | 'remote' | 'recent';
 export type AudioFilter = '' | 'sub' | 'dub';
 

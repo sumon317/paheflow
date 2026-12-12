@@ -111,6 +111,9 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/stats", get(get_stats_handler))
         .route("/api/stats/clear", post(post_stats_clear))
+        .route("/api/history", get(get_history_handler))
+        .route("/api/history/clear", post(post_history_clear))
+        .route("/api/history/open", post(post_history_open))
         .route("/api/open", post(post_open))
         .route("/api/check-update", get(get_check_update))
         .route("/api/apply-update", post(post_apply_update))
@@ -2142,6 +2145,89 @@ async fn post_stats_clear(
             )
         })?;
     Ok(Json(serde_json::json!({ "ok": true, "stats": stats })))
+}
+
+async fn get_history_handler(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if !check_token(&headers, &state) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let items = tokio::task::spawn_blocking(crate::history::list)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({ "items": items })))
+}
+
+async fn post_history_clear(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    if !check_token(&headers, &state) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Invalid token" })),
+        ));
+    }
+    tokio::task::spawn_blocking(crate::history::clear)
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "Failed to clear history" })),
+            )
+        })?
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e })),
+            )
+        })?;
+    Ok(Json(serde_json::json!({ "ok": true, "items": [] })))
+}
+
+async fn post_history_open(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    if !check_token(&headers, &state) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Invalid token" })),
+        ));
+    }
+    let path = body
+        .get("path")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if path.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Missing path" })),
+        ));
+    }
+    let mode = body.get("mode").and_then(|v| v.as_str()).unwrap_or("file");
+    let target = if mode == "folder" {
+        std::path::Path::new(&path)
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| std::path::PathBuf::from(&path))
+    } else {
+        std::path::PathBuf::from(&path)
+    };
+    let target_str = target.to_string_lossy().to_string();
+    match tokio::task::spawn_blocking(move || crate::library::open_path(&target_str)).await {
+        Ok(Ok(value)) => Ok(Json(value)),
+        Ok(Err(e)) => Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e })))),
+        Err(_) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "Failed to open path" })),
+        )),
+    }
 }
 
 async fn post_library_delete(
