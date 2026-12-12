@@ -3,6 +3,7 @@ import {
   Compass,
   Download,
   Film,
+  History,
   Menu,
   Settings,
   Shield,
@@ -16,6 +17,7 @@ import { BrowseView } from './components/BrowseView.tsx';
 import { CloudflareModal } from './components/CloudflareModal.tsx';
 import { DownloadsView } from './components/DownloadsView.tsx';
 import { EpisodesView } from './components/EpisodesView.tsx';
+import { HistoryView } from './components/HistoryView.tsx';
 import { LogDrawer } from './components/LogDrawer.tsx';
 import { SettingsView } from './components/SettingsView.tsx';
 import { StatsView } from './components/StatsView.tsx';
@@ -429,6 +431,7 @@ export default function App() {
     { id: 'browse', label: 'Browse', icon: Compass },
     { id: 'episodes', label: 'Episodes', icon: Film },
     { id: 'downloads', label: 'Downloads', icon: Download, count: job.queue.length || undefined },
+    { id: 'history', label: 'History', icon: History },
     { id: 'stats', label: 'Stats', icon: BarChart3 },
     { id: 'settings', label: 'Settings', icon: Settings },
   ];
@@ -437,6 +440,7 @@ export default function App() {
     browse: 'Browse',
     episodes: selectedAnime ? `Episodes / ${selectedAnime.title}` : 'Episodes',
     downloads: 'Downloads & Library',
+    history: 'Download History',
     stats: 'Download Statistics',
     settings: 'Settings',
   };
@@ -874,6 +878,8 @@ export default function App() {
                     onOpenLogs={() => setLogsOpen(true)}
                   />
                 )}
+
+                {activeTab === 'history' && <HistoryView />}
 
                 {activeTab === 'stats' && (
                   <StatsView

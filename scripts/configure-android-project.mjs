@@ -166,6 +166,7 @@ import android.view.View
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -345,6 +346,28 @@ class MainActivity : TauriActivity() {
         )
     }
 
+    fun openFile(rawPath: String?) {
+        val path = rawPath?.trim().orEmpty()
+        if (path.isEmpty()) return
+        runOnUiThread {
+            try {
+                val file = File(path)
+                if (!file.isFile) return@runOnUiThread
+                val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+                val mime = when (file.extension.lowercase()) {
+                    "mp4", "m4v", "mkv", "webm" -> "video/*"
+                    else -> "*/*"
+                }
+                val intent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, mime)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                startActivity(Intent.createChooser(intent, "Open with"))
+            } catch (_err: Throwable) {
+            }
+        }
+    }
+
     private fun showFolderChooser(dir: File) {
         val current = dir.absoluteFile
         val children = current.listFiles()
@@ -385,6 +408,11 @@ class MainActivity : TauriActivity() {
         @JavascriptInterface
         fun pickDownloadFolder(current: String?) {
             activity.pickDownloadFolder(current)
+        }
+
+        @JavascriptInterface
+        fun openFile(path: String?) {
+            activity.openFile(path)
         }
 
         @JavascriptInterface
@@ -983,8 +1011,33 @@ function patchAndroidManifest() {
             android:exported="false"
             android:theme="@style/Theme.AppCompat.NoActionBar"
             android:configChanges="orientation|screenSize|keyboardHidden" />
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${APP_PACKAGE}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
     </application>`;
   manifest = manifest.replace(/<\/application>/, activityDecl);
+
+  const xmlDir = path.join(RES_DIR, 'xml');
+  fs.mkdirSync(xmlDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(xmlDir, 'file_paths.xml'),
+    `<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <external-path name="external" path="." />
+    <external-files-path name="external_files" path="." />
+    <files-path name="files" path="." />
+    <cache-path name="cache" path="." />
+    <root-path name="root" path="." />
+</paths>
+`,
+    'utf8',
+  );
 
   fs.writeFileSync(MANIFEST_PATH, manifest, 'utf8');
   console.log(`[android-config] Patched ${path.relative(ROOT, MANIFEST_PATH)} (.WebViewSolverActivity)`);

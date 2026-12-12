@@ -18,6 +18,7 @@ pub mod muxer;
 pub mod runner;
 pub mod server;
 pub mod stats;
+pub mod history;
 pub mod updater;
 
 use crate::{client::HttpClient, runner::Runner, server::AppState};
