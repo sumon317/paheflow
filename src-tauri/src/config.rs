@@ -453,6 +453,39 @@ pub fn resolve_download_dir(cfg: &AppConfig) -> PathBuf {
     default_dir
 }
 
+/// Default Android app-specific external download folder.
+///
+/// The package component must match the application identifier in
+/// `tauri.conf.json`; the unit test below keeps the two in sync.
+fn default_android_app_ext_download_dir() -> PathBuf {
+    PathBuf::from("/storage/emulated/0/Android/data/com.animepahe.paheflow/files/Download")
+}
+
+/// External app-files download folder used on Android when the public
+/// `Download/PaheFlow` folder is not writable.
+pub fn android_app_ext_download_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("ANIMEPAHE_APP_EXT_DOWNLOAD_DIR") {
+        let dir = PathBuf::from(dir);
+        if !dir.as_os_str().is_empty() {
+            return dir;
+        }
+    }
+    default_android_app_ext_download_dir()
+}
+
+/// Every root folder that may hold completed downloads: the configured folder
+/// first, then the fallback locations the runner uses on Android when it is not
+/// writable (app-specific external storage and internal app storage).
+pub fn download_roots(cfg: &AppConfig) -> Vec<PathBuf> {
+    let mut roots = vec![resolve_download_dir(cfg)];
+    for extra in [android_app_ext_download_dir(), data_dir().join("downloads")] {
+        if !roots.iter().any(|root| root == &extra) {
+            roots.push(extra);
+        }
+    }
+    roots
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -468,6 +501,20 @@ mod tests {
         assert_eq!(
             normalize_download_dir_input("'/tmp/anime'"),
             Some("/tmp/anime".to_string())
+        );
+    }
+
+    #[test]
+    fn android_app_ext_download_dir_matches_tauri_identifier() {
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).expect("valid tauri.conf.json");
+        let identifier = conf["identifier"].as_str().expect("identifier");
+        assert!(
+            default_android_app_ext_download_dir()
+                .to_string_lossy()
+                .contains(&format!("/{identifier}/")),
+            "Android external download dir must live under the app identifier {}",
+            identifier
         );
     }
 
