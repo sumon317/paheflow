@@ -14,7 +14,19 @@
       content="Extract HLS streams, decrypt AES-128 segments in flight across up to 64 parallel streams, and mux MP4 files natively on Android, Windows, and Linux."
     />
     <meta property="og:type" content="website" />
-    <meta property="og:image" content="assets/icon.png" />
+    <meta property="og:site_name" content="PaheFlow" />
+    <meta property="og:url" content="https://sumon317.github.io/paheflow/" />
+    <meta property="og:image" content="https://sumon317.github.io/paheflow/assets/social-preview.png" />
+    <meta property="og:image:width" content="1280" />
+    <meta property="og:image:height" content="640" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="PaheFlow - Fast AnimePahe Downloader in Rust" />
+    <meta
+      name="twitter:description"
+      content="Open-source AnimePahe downloader for Android, Windows and Linux with multi-fragment HLS downloading, a persistent queue and an offline catalog."
+    />
+    <meta name="twitter:image" content="https://sumon317.github.io/paheflow/assets/social-preview.png" />
+    <link rel="canonical" href="https://sumon317.github.io/paheflow/" />
     <link rel="icon" type="image/png" href="assets/icon.png" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -25,6 +37,87 @@
     <link rel="stylesheet" href="styles.css" />
     <script defer src="vendor/anime.min.js"></script>
     <script defer src="app.js"></script>
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "SoftwareApplication",
+            "name": "PaheFlow",
+            "applicationCategory": "MultimediaApplication",
+            "operatingSystem": "Android, Windows, Linux",
+            "description": "Fast, free and open-source AnimePahe stream extractor and concurrent downloader with multi-fragment HLS downloading, a persistent queue and an offline catalog.",
+            "url": "https://sumon317.github.io/paheflow/",
+            "downloadUrl": "https://github.com/sumon317/paheflow/releases/latest",
+            "license": "https://www.gnu.org/licenses/gpl-3.0.html",
+            "image": "https://sumon317.github.io/paheflow/assets/social-preview.png",
+            "screenshot": "https://sumon317.github.io/paheflow/screenshots/screenshot-01.jpg",
+            "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
+          },
+          {
+            "@type": "FAQPage",
+            "mainEntity": [
+              {
+                "@type": "Question",
+                "name": "Is PaheFlow free?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Yes. PaheFlow is free and open source under the GPL-3.0 license, with no ads, trackers or account required."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Which platforms does PaheFlow support?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Android 8.0 or newer (arm64-v8a APK), Windows 10 and 11 (NSIS or MSI installer) and Linux. The Android APK is about 12.6 MB."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Do I need a browser extension or an account for Cloudflare?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "No. On Android the built-in WebView verification captures cf_clearance automatically once the session is verified. On desktop PaheFlow opens a Firefox-based verification window."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Can I download multiple episodes at once?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Yes. PaheFlow downloads up to 64 HLS fragments in parallel and can run several episodes concurrently. The queue persists across restarts."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Where are downloads saved?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "On Android to Download/PaheFlow when possible, with automatic fallback to app-specific or sandbox storage. The folder is configurable in Settings."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Is PaheFlow affiliated with AnimePahe?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "No. PaheFlow is an independent, unofficial client. This project and its owner are not responsible for anything."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "How do I update PaheFlow?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Download the latest release from GitHub or use Obtainium. The in-app updater is optional and only downloads an update when you ask it to."
+                }
+              }
+            ]
+          }
+        ]
+      }
+    </script>
   </head>
   <body id="top">
     <!-- Top Bar Contract: 3 zones separated by gap-8 -->
@@ -36,6 +129,7 @@
           <a href="#capabilities" class="nav-link">Features</a>
           <a href="#screenshots" class="nav-link">Screenshots</a>
           <a href="#themes" class="nav-link">Themes</a>
+          <a href="#faq" class="nav-link">FAQ</a>
           <a href="#download" class="nav-link">Downloads</a>
         </nav>
 
@@ -453,6 +547,46 @@
         </div>
       </section>
 
+      <!-- FAQ -->
+      <section id="faq" class="section-block section-divider">
+        <div class="container">
+          <div class="section-head">
+            <h2 class="section-title">Frequently asked questions</h2>
+            <p class="section-sub">Everything you need to know before installing PaheFlow.</p>
+          </div>
+          <div class="faq-list">
+            <details class="faq-item">
+              <summary>Is PaheFlow free?</summary>
+              <p>Yes. PaheFlow is free and open source under the GPL-3.0 license, with no ads, trackers or account required.</p>
+            </details>
+            <details class="faq-item">
+              <summary>Which platforms does PaheFlow support?</summary>
+              <p>Android 8.0 or newer (arm64-v8a APK), Windows 10 and 11 (NSIS or MSI installer) and Linux. The Android APK is about 12.6 MB.</p>
+            </details>
+            <details class="faq-item">
+              <summary>Do I need a browser extension or an account for Cloudflare?</summary>
+              <p>No. On Android the built-in WebView verification captures <code class="inline-code">cf_clearance</code> automatically once the session is verified. On desktop PaheFlow opens a Firefox-based verification window.</p>
+            </details>
+            <details class="faq-item">
+              <summary>Can I download multiple episodes at once?</summary>
+              <p>Yes. PaheFlow downloads up to 64 HLS fragments in parallel and can run several episodes concurrently. The queue persists across restarts.</p>
+            </details>
+            <details class="faq-item">
+              <summary>Where are downloads saved?</summary>
+              <p>On Android to <code class="inline-code">Download/PaheFlow</code> when possible, with automatic fallback to app-specific or sandbox storage. The folder is configurable in Settings.</p>
+            </details>
+            <details class="faq-item">
+              <summary>Is PaheFlow affiliated with AnimePahe?</summary>
+              <p>No. PaheFlow is an independent, unofficial client. This project and its owner are not responsible for anything.</p>
+            </details>
+            <details class="faq-item">
+              <summary>How do I update PaheFlow?</summary>
+              <p>Download the latest release from GitHub or use Obtainium. The in-app updater is optional and only downloads an update when you ask it to.</p>
+            </details>
+          </div>
+        </div>
+      </section>
+
       <!-- Section 5: Downloads & Distribution -->
       <section id="download" class="section-block section-divider">
         <div class="container">
@@ -648,6 +782,8 @@ npm run tauri:dev</pre>
           <a href="#capabilities" class="nav-link">Features</a>
           <a href="#screenshots" class="nav-link">Screenshots</a>
           <a href="#themes" class="nav-link">Themes</a>
+          <a href="#faq" class="nav-link">FAQ</a>
+          <a href="changelog.html" class="nav-link">Changelog</a>
           <a href="https://github.com/sumon317/paheflow" target="_blank" rel="noopener noreferrer" class="nav-link">GitHub</a>
           <a href="https://github.com/sumon317/paheflow/releases" target="_blank" rel="noopener noreferrer" class="nav-link">Releases</a>
           <a href="https://github.com/sumon317/paheflow/blob/main/LICENSE" target="_blank" rel="noopener noreferrer" class="nav-link">License</a>

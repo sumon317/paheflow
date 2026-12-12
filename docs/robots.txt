@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://sumon317.github.io/paheflow/sitemap.xml
