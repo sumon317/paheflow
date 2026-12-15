@@ -170,6 +170,9 @@ fn apply_hls_headers(
     req
 }
 
+#[cfg(not(target_os = "android"))]
+const HLS_HTTP_POOL_SIZE: usize = 16;
+#[cfg(target_os = "android")]
 const HLS_HTTP_POOL_SIZE: usize = 8;
 const GLOBAL_SEGMENT_CONCURRENCY: usize = 64;
 const POOL_REFRESH_EPISODES: usize = 3;
@@ -368,7 +371,7 @@ fn build_hls_client(ua: &str, resolver: Arc<crate::dns::SmartDnsResolver>) -> re
         .http2_initial_connection_window_size(8 * 1024 * 1024)
         .http2_keep_alive_interval(Some(Duration::from_secs(15)))
         .http2_keep_alive_timeout(Duration::from_secs(10))
-        .pool_max_idle_per_host(8)
+        .pool_max_idle_per_host(if HLS_HTTP_POOL_SIZE >= 16 { 4 } else { 8 })
         .timeout(SEGMENT_TOTAL_TIMEOUT)
         .read_timeout(SEGMENT_READ_TIMEOUT)
         .connect_timeout(SEGMENT_CONNECT_TIMEOUT)
@@ -417,6 +420,51 @@ fn step_up_adaptive_cap(current_cap: usize, max_workers: usize) -> usize {
     current_cap.saturating_add(1).min(max_workers.max(1)).max(1)
 }
 
+fn atomic_step_down_adaptive_cap(
+    cap: &AtomicUsize,
+    last_step_down_ms: &AtomicU64,
+    now_ms: u64,
+    max_workers: usize,
+) -> bool {
+    const STEP_DOWN_DEBOUNCE_MS: u64 = 1500;
+    let prev = last_step_down_ms.load(Ordering::Acquire);
+    if prev != 0 && now_ms.saturating_sub(prev) < STEP_DOWN_DEBOUNCE_MS {
+        return false;
+    }
+    if last_step_down_ms
+        .compare_exchange(prev, now_ms.max(1), Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return false;
+    }
+    let mut cur = cap.load(Ordering::Acquire);
+    loop {
+        let next = step_down_adaptive_cap(cur, max_workers);
+        if next == cur {
+            break;
+        }
+        match cap.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
+    true
+}
+
+fn atomic_step_up_adaptive_cap(cap: &AtomicUsize, max_workers: usize) {
+    let mut cur = cap.load(Ordering::Acquire);
+    loop {
+        let next = step_up_adaptive_cap(cur, max_workers);
+        if next == cur {
+            break;
+        }
+        match cap.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
 enum SegmentReadError {
     Cancelled,
     SlowDrip {
@@ -440,10 +488,26 @@ async fn read_segment_body_with_stall_guard(
         .min(16 * 1024 * 1024) as usize;
     let mut buf = Vec::with_capacity(hint);
     let started = Instant::now();
+    let mut stall_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(2),
+        Duration::from_secs(2),
+    );
+    stall_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         let chunk_res = tokio::select! {
             c = res.chunk() => c,
+            _ = stall_tick.tick(), if enable_stall_abort => {
+                let elapsed = started.elapsed();
+                if let Some(bps) = detect_slow_drip_bps(buf.len(), elapsed, peak_bps) {
+                    return Err(SegmentReadError::SlowDrip {
+                        bytes: buf.len(),
+                        elapsed_ms: elapsed.as_millis() as u64,
+                        bps,
+                    });
+                }
+                continue;
+            }
             _ = wait_for_stop(stop, Some(notify)) => {
                 return Err(SegmentReadError::Cancelled);
             }
@@ -1166,6 +1230,7 @@ impl HlsDownloader {
         let use_browser_segments = Arc::new(AtomicBool::new(false));
         let direct_403_streak = Arc::new(AtomicUsize::new(0));
         let adaptive_cap = Arc::new(AtomicUsize::new(worker_count.max(1)));
+        let adaptive_step_down_ms = Arc::new(AtomicU64::new(0));
         let clean_fast_streak = Arc::new(AtomicUsize::new(0));
         let collapse_since: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
         let mut join_set = JoinSet::new();
@@ -1182,6 +1247,7 @@ impl HlsDownloader {
             let use_browser = use_browser_segments.clone();
             let direct_403 = direct_403_streak.clone();
             let adaptive_cap_w = adaptive_cap.clone();
+            let adaptive_step_down_ms_w = adaptive_step_down_ms.clone();
             let clean_streak_w = clean_fast_streak.clone();
             let collapse_since_w = collapse_since.clone();
             let completed = completed_segments.clone();
@@ -1361,21 +1427,18 @@ impl HlsDownloader {
                                                             use_browser
                                                                 .store(false, Ordering::Relaxed);
                                                         }
-                                                        let cur_cap =
-                                                            adaptive_cap_w.load(Ordering::Relaxed);
-                                                        if cur_cap < worker_count {
+                                                        if adaptive_cap_w.load(Ordering::Relaxed)
+                                                            < worker_count
+                                                        {
                                                             let streak = clean_streak_w
                                                                 .fetch_add(1, Ordering::Relaxed)
                                                                 + 1;
                                                             if streak >= 12 {
                                                                 clean_streak_w
                                                                     .store(0, Ordering::Relaxed);
-                                                                adaptive_cap_w.store(
-                                                                    step_up_adaptive_cap(
-                                                                        cur_cap,
-                                                                        worker_count,
-                                                                    ),
-                                                                    Ordering::Relaxed,
+                                                                atomic_step_up_adaptive_cap(
+                                                                    &adaptive_cap_w,
+                                                                    worker_count,
                                                                 );
                                                             }
                                                         }
@@ -1394,20 +1457,17 @@ impl HlsDownloader {
                                                 if use_browser.load(Ordering::Relaxed) {
                                                     use_browser.store(false, Ordering::Relaxed);
                                                 }
-                                                let cur_cap =
-                                                    adaptive_cap_w.load(Ordering::Relaxed);
-                                                if cur_cap < worker_count {
+                                                if adaptive_cap_w.load(Ordering::Relaxed)
+                                                    < worker_count
+                                                {
                                                     let streak = clean_streak_w
                                                         .fetch_add(1, Ordering::Relaxed)
                                                         + 1;
                                                     if streak >= 12 {
                                                         clean_streak_w.store(0, Ordering::Relaxed);
-                                                        adaptive_cap_w.store(
-                                                            step_up_adaptive_cap(
-                                                                cur_cap,
-                                                                worker_count,
-                                                            ),
-                                                            Ordering::Relaxed,
+                                                        atomic_step_up_adaptive_cap(
+                                                            &adaptive_cap_w,
+                                                            worker_count,
                                                         );
                                                     }
                                                 }
@@ -1435,10 +1495,11 @@ impl HlsDownloader {
                                                     "[HLS] Multiple slow sockets detected; rotated HTTP pool & DNS"
                                                 );
                                                 clean_streak_w.store(0, Ordering::Relaxed);
-                                                let cur = adaptive_cap_w.load(Ordering::Relaxed);
-                                                adaptive_cap_w.store(
-                                                    step_down_adaptive_cap(cur, worker_count),
-                                                    Ordering::Relaxed,
+                                                atomic_step_down_adaptive_cap(
+                                                    &adaptive_cap_w,
+                                                    &adaptive_step_down_ms_w,
+                                                    start_time.elapsed().as_millis() as u64,
+                                                    worker_count,
                                                 );
                                                 pool.note_rate_limit(Duration::from_millis(800));
                                             }
@@ -1494,9 +1555,7 @@ impl HlsDownloader {
                                     }
                                 } else {
                                     last_err = format!("HTTP {}", status);
-                                    if status == reqwest::StatusCode::TOO_MANY_REQUESTS
-                                        || status == reqwest::StatusCode::SERVICE_UNAVAILABLE
-                                    {
+                                    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
                                         let ra = res
                                             .headers()
                                             .get(reqwest::header::RETRY_AFTER)
@@ -1509,11 +1568,37 @@ impl HlsDownloader {
                                         pool.replace_slot(slot_idx);
                                         pool.note_slow_or_throttle_event();
                                         clean_streak_w.store(0, Ordering::Relaxed);
-                                        let cur = adaptive_cap_w.load(Ordering::Relaxed);
-                                        adaptive_cap_w.store(
-                                            step_down_adaptive_cap(cur, worker_count),
-                                            Ordering::Relaxed,
+                                        atomic_step_down_adaptive_cap(
+                                            &adaptive_cap_w,
+                                            &adaptive_step_down_ms_w,
+                                            start_time.elapsed().as_millis() as u64,
+                                            worker_count,
                                         );
+                                    } else if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+                                        let ra = res
+                                            .headers()
+                                            .get(reqwest::header::RETRY_AFTER)
+                                            .and_then(|v| v.to_str().ok())
+                                            .and_then(|s| s.parse::<u64>().ok());
+                                        retry_delay = ra
+                                            .map(|secs| Duration::from_secs(secs.clamp(1, 10)))
+                                            .unwrap_or_else(|| {
+                                                Duration::from_millis(
+                                                    (500 * attempt as u64).min(4000)
+                                                        + fastrand::u64(50..200),
+                                                )
+                                            });
+                                        pool.replace_slot(slot_idx);
+                                        if pool.note_slow_or_throttle_event() {
+                                            clean_streak_w.store(0, Ordering::Relaxed);
+                                            atomic_step_down_adaptive_cap(
+                                                &adaptive_cap_w,
+                                                &adaptive_step_down_ms_w,
+                                                start_time.elapsed().as_millis() as u64,
+                                                worker_count,
+                                            );
+                                            pool.note_rate_limit(Duration::from_millis(800));
+                                        }
                                     } else if (status == reqwest::StatusCode::NOT_FOUND
                                         || status == reqwest::StatusCode::GONE)
                                         && attempt >= 2
@@ -1638,10 +1723,11 @@ impl HlsDownloader {
                                     peak as f64 / 1_048_576.0
                                 );
                                 clean_streak_w.store(0, Ordering::Relaxed);
-                                let cur = adaptive_cap_w.load(Ordering::Relaxed);
-                                adaptive_cap_w.store(
-                                    step_down_adaptive_cap(cur, worker_count),
-                                    Ordering::Relaxed,
+                                atomic_step_down_adaptive_cap(
+                                    &adaptive_cap_w,
+                                    &adaptive_step_down_ms_w,
+                                    elapsed_ms,
+                                    worker_count,
                                 );
                                 pool.note_rate_limit(Duration::from_millis(1200));
                             }
@@ -2957,6 +3043,18 @@ seg2.ts
         assert_eq!(step_up_adaptive_cap(4, 16), 5);
         assert_eq!(step_up_adaptive_cap(16, 16), 16);
         assert_eq!(step_up_adaptive_cap(1, 1), 1);
+
+        // Atomic step-down debounces bursts within 1500ms and steps down cleanly once window elapses
+        let cap = AtomicUsize::new(24);
+        let last_ms = AtomicU64::new(0);
+        assert!(atomic_step_down_adaptive_cap(&cap, &last_ms, 100, 24));
+        assert_eq!(cap.load(Ordering::Relaxed), 18);
+        assert!(!atomic_step_down_adaptive_cap(&cap, &last_ms, 500, 24));
+        assert_eq!(cap.load(Ordering::Relaxed), 18);
+        assert!(atomic_step_down_adaptive_cap(&cap, &last_ms, 1700, 24));
+        assert_eq!(cap.load(Ordering::Relaxed), 13);
+        atomic_step_up_adaptive_cap(&cap, 24);
+        assert_eq!(cap.load(Ordering::Relaxed), 14);
     }
 
     #[test]
