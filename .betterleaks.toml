@@ -20,3 +20,8 @@ stopwords = [
     "Type to search animepahe.pw",
     "keyPassword=%s",
 ]
+# Fake cf_clearance values used by src-tauri/examples/simulate_scenarios.rs
+# to exercise cookie parsing; they are not credentials.
+regexes = [
+    '''abc123_XYZ-99''',
+]
