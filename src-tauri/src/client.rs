@@ -62,14 +62,20 @@ pub fn format_cf_cookie(raw: &str) -> String {
             .trim()
             .trim_matches('"');
         if val.is_empty() {
-            trimmed.to_string()
+            String::new()
         } else {
             format!("cf_clearance={}", val)
         }
     } else if trimmed.contains('=') {
-        trimmed.to_string()
+        // Reject unrelated key=value cookie strings that do not contain cf_clearance
+        String::new()
     } else {
-        format!("cf_clearance={}", trimmed)
+        let val = trimmed.trim_matches('"').trim();
+        if val.is_empty() {
+            String::new()
+        } else {
+            format!("cf_clearance={}", val)
+        }
     }
 }
 
@@ -554,17 +560,28 @@ impl HttpClient {
 
                             if is_rate_limit {
                                 let backoff_ms =
-                                    (1200 * (1 << attempt)).min(16000) + (attempt * 150);
+                                    (1200 * (1u64 << attempt.min(4))).min(16_000) + (attempt * 150);
+                                let is_cf_1015 = lower_combined.contains(RATE_LIMIT_MARKER)
+                                    || lower_combined.contains("error 1015");
                                 eprintln!(
                                     "[HttpClient] Rate limit reached on animepahe (curl 429/1015). Backing off for {}ms (attempt {}/5)...",
                                     backoff_ms, attempt
                                 );
                                 self.enforce_backoff(backoff_ms);
-                                last_error = format!(
-                                    "animepahe.pw rate-limited requests (HTTP 429 Too Many Requests). Backing off {}s...",
-                                    backoff_ms / 1000
-                                );
-                                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                                last_error = if is_cf_1015 {
+                                    format!(
+                                        "Cloudflare Error 1015: animepahe.pw rate-limited requests (HTTP 429 Too Many Requests). Backing off {}s...",
+                                        backoff_ms / 1000
+                                    )
+                                } else {
+                                    format!(
+                                        "animepahe.pw rate-limited requests (HTTP 429 Too Many Requests). Backing off {}s...",
+                                        backoff_ms / 1000
+                                    )
+                                };
+                                if attempt < 5 {
+                                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                                }
                                 continue 'attempt_loop;
                             }
 
@@ -965,21 +982,32 @@ impl HttpClient {
                         || lower.contains("error 1015");
 
                     if is_rate_limit {
-                        let backoff_ms = if let Some(secs) = retry_after_secs {
-                            (secs * 1000).max(2000)
-                        } else {
-                            (1200 * (1 << attempt)).min(16000) + (attempt * 150)
-                        };
+                        let exp_ms =
+                            (1200 * (1u64 << attempt.min(4))).min(16_000) + (attempt * 150);
+                        let backoff_ms = retry_after_secs
+                            .map(|secs| (secs.clamp(1, 30) * 1000).max(exp_ms))
+                            .unwrap_or(exp_ms);
+                        let is_cf_1015 = lower.contains(RATE_LIMIT_MARKER)
+                            || lower.contains("error 1015");
                         eprintln!(
-                            "[HttpClient] Rate limit reached on animepahe (HTTP {} / 1015). Backing off for {}ms (attempt {}/5)...",
-                            status, backoff_ms, attempt
+                            "[HttpClient] Rate limit reached on animepahe (HTTP {} / 1015). Backing off for {}ms (attempt {}/{})...",
+                            status, backoff_ms, attempt, attempts
                         );
                         self.enforce_backoff(backoff_ms);
-                        last_error = format!(
-                            "animepahe.pw rate-limited requests (HTTP 429 Too Many Requests). Backing off {}s...",
-                            backoff_ms / 1000
-                        );
-                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        last_error = if is_cf_1015 {
+                            format!(
+                                "Cloudflare Error 1015: animepahe.pw rate-limited requests (HTTP 429 Too Many Requests). Backing off {}s...",
+                                backoff_ms / 1000
+                            )
+                        } else {
+                            format!(
+                                "animepahe.pw rate-limited requests (HTTP 429 Too Many Requests). Backing off {}s...",
+                                backoff_ms / 1000
+                            )
+                        };
+                        if attempt < attempts {
+                            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        }
                         continue;
                     }
 
@@ -1201,6 +1229,9 @@ mod tests {
             format_cf_cookie("  cf_clearance=abc123xyz; other=value  "),
             "cf_clearance=abc123xyz"
         );
+        assert_eq!(format_cf_cookie("cf_clearance="), "");
+        assert_eq!(format_cf_cookie("cf_clearance=\"\"; path=/"), "");
+        assert_eq!(format_cf_cookie("session=foo"), "");
     }
 
     #[test]
@@ -1214,6 +1245,12 @@ mod tests {
         assert!(is_cloudflare_error("cloudflare error 1015"));
         assert!(is_cloudflare_error("status code 403"));
         assert!(is_cloudflare_error("just a moment... please wait"));
+        assert!(is_cloudflare_error(
+            "Cloudflare Error 1015: animepahe.pw rate-limited requests (HTTP 429 Too Many Requests). Backing off 2s..."
+        ));
+        assert!(!is_cloudflare_error(
+            "animepahe.pw rate-limited requests (HTTP 429 Too Many Requests). Backing off 2s..."
+        ));
         assert!(!is_cloudflare_error("connection reset by peer"));
         assert!(!is_cloudflare_error("file not found (404)"));
     }
