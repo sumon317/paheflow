@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { useState } from 'react';
 import { toast } from 'sonner';
+import { isGroupResumable, isQueueResumable } from '../lib/android-notifications.ts';
 import type { JobState, LibraryFolder } from '../types.ts';
 
 interface DownloadsViewProps {
@@ -67,20 +68,7 @@ export function DownloadsView({
   const toggleFolder = (p: string) =>
     setExpandedFolders((prev) => ({ ...prev, [p]: !prev[p] }));
 
-  const hasRunnableQueued = job.queue.some(
-    (e) =>
-      e.status === 'downloading' ||
-      (e.status === 'queued' &&
-        (e.episodeItems.length === 0 || e.episodeItems.some((i) => i.status === 'queued'))),
-  );
-  const hasPausedEntries = job.queue.some(
-    (e) => e.status === 'paused' || e.episodeItems.some((i) => i.status === 'paused'),
-  );
-  const hasFailedEntries = job.queue.some(
-    (e) => e.status === 'failed' || e.episodeItems.some((i) => i.status === 'failed'),
-  );
-  const showResumeQueue =
-    job.queueHold || (!hasRunnableQueued && (hasPausedEntries || hasFailedEntries));
+  const showResumeQueue = isQueueResumable(job);
 
   return (
     <div className="space-y-6 pb-10">
@@ -287,18 +275,7 @@ export function DownloadsView({
           ) : (
             job.queue.map((entry) => {
               const isOpen = expandedGroups[entry.id] ?? true;
-              const canResumeGroup =
-                entry.status === 'paused' ||
-                entry.status === 'failed' ||
-                (job.queueHold && entry.status === 'queued') ||
-                (entry.status === 'queued' &&
-                  entry.episodeItems.length > 0 &&
-                  !entry.episodeItems.some(
-                    (i) => i.status === 'queued' || i.status === 'downloading',
-                  ) &&
-                  entry.episodeItems.some(
-                    (i) => i.status === 'paused' || i.status === 'failed',
-                  ));
+              const canResumeGroup = isGroupResumable(entry, job.queueHold);
               const isDoneGroup = entry.status === 'done';
               const doneCount = entry.episodeItems.filter(
                 (i) => i.status === 'done' || i.status === 'skipped',
@@ -401,7 +378,7 @@ export function DownloadsView({
                                 >
                                   {ep.status}
                                 </span>
-                                <div className="hidden flex-1 items-center gap-3 sm:flex">
+                                <div className="flex w-full min-w-0 flex-1 basis-full items-center gap-3 pl-[68px] sm:w-auto sm:basis-auto sm:pl-0">
                                   <div className="h-1.5 max-w-[180px] flex-1 overflow-hidden rounded-full bg-surface-elevated">
                                     <div
                                       className="h-full bg-accent transition-[width] duration-200"
