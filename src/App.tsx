@@ -24,10 +24,7 @@ import { LogDrawer } from './components/LogDrawer.tsx';
 import { SettingsView } from './components/SettingsView.tsx';
 import { StatsView } from './components/StatsView.tsx';
 import { apiGet, apiPost, formatEpisodesRange, getAppToken, isCloudflareMessage } from './lib/api.ts';
-import {
-  subscribeToNotificationActions,
-  syncDownloadNotification,
-} from './lib/android-notifications.ts';
+import { syncDownloadNotification } from './lib/android-notifications.ts';
 import type {
   AudioFilter,
   AvailableOptions,
@@ -483,45 +480,11 @@ export default function App() {
     }
   }, []);
 
-  // Mirror download state into the Android notification bar.
+  // Mirror download state into the Android notification bar. The native
+  // foreground service polls the API for progress; this only seeds/updates it.
   useEffect(() => {
     syncDownloadNotification(job);
   }, [job]);
-
-  // Handle pause/resume taps on the Android notification.
-  useEffect(
-    () =>
-      subscribeToNotificationActions(({ action, queueId, epId }) => {
-        switch (action) {
-          case 'queue:pause':
-            void handlePauseQueue();
-            break;
-          case 'queue:resume':
-            void handleResumeQueue();
-            break;
-          case 'group:pause':
-            if (queueId >= 0) void handlePauseGroup(queueId);
-            break;
-          case 'group:resume':
-            if (queueId >= 0) void handleResumeGroup(queueId);
-            break;
-          case 'ep:pause':
-            if (queueId >= 0 && epId) void handlePauseEp(queueId, epId);
-            break;
-          case 'ep:resume':
-            if (queueId >= 0 && epId) void handleResumeEp(queueId, epId);
-            break;
-        }
-      }),
-    [
-      handlePauseQueue,
-      handleResumeQueue,
-      handlePauseGroup,
-      handleResumeGroup,
-      handlePauseEp,
-      handleResumeEp,
-    ],
-  );
 
   const handleSaveConfig = async (payload: Record<string, unknown>) => {
     const saved = await apiPost<PublicConfig>('/api/config', payload);

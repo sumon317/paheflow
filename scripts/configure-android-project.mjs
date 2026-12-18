@@ -155,10 +155,7 @@ function writeKotlinSources() {
 
 import android.Manifest
 import android.app.Activity
-import android.content.BroadcastReceiver
-import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.net.Uri
@@ -170,7 +167,6 @@ import android.view.View
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -180,14 +176,6 @@ import java.io.File
 class MainActivity : TauriActivity() {
 
     private var appWebView: WebView? = null
-
-    private val downloadActionReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent != null) {
-                DownloadNotifier.dispatchAction(appWebView, intent)
-            }
-        }
-    }
 
     companion object {
         private const val REQUEST_STORAGE = 1001
@@ -213,12 +201,6 @@ class MainActivity : TauriActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         DownloadNotifier.ensureChannel(this)
-        ContextCompat.registerReceiver(
-            this,
-            downloadActionReceiver,
-            IntentFilter(DownloadNotifier.ACTION),
-            ContextCompat.RECEIVER_NOT_EXPORTED
-        )
         requestNotificationPermissionIfNeeded()
         applySystemBarInsets()
     }
@@ -233,14 +215,6 @@ class MainActivity : TauriActivity() {
                 REQUEST_NOTIFICATIONS
             )
         }
-    }
-
-    override fun onDestroy() {
-        try {
-            unregisterReceiver(downloadActionReceiver)
-        } catch (_err: Throwable) {
-        }
-        super.onDestroy()
     }
 
     private fun applySystemBarInsets() {
@@ -1010,7 +984,6 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.os.Build
-import android.webkit.WebView
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import org.json.JSONObject
@@ -1022,7 +995,6 @@ import org.json.JSONObject
  */
 object DownloadNotifier {
     const val CHANNEL_ID = "paheflow_downloads"
-    const val ACTION = "${APP_PACKAGE}.DOWNLOAD_NOTIFICATION_ACTION"
     const val EXTRA_ACTION = "pf_action"
     const val EXTRA_QUEUE_ID = "pf_queue_id"
     const val EXTRA_EP_ID = "pf_ep_id"
@@ -1052,13 +1024,13 @@ object DownloadNotifier {
         queueId: Int,
         epId: String
     ): PendingIntent {
-        val intent = Intent(ACTION).apply {
-            setPackage(context.packageName)
+        val intent = Intent(context, DownloadService::class.java).apply {
+            setAction(DownloadService.ACTION_BUTTON)
             putExtra(EXTRA_ACTION, action)
             putExtra(EXTRA_QUEUE_ID, queueId)
             putExtra(EXTRA_EP_ID, epId)
         }
-        return PendingIntent.getBroadcast(
+        return PendingIntent.getService(
             context,
             requestCode,
             intent,
@@ -1198,24 +1170,6 @@ object DownloadNotifier {
         } catch (_err: Throwable) {
         }
     }
-
-    fun dispatchAction(webView: WebView?, intent: Intent) {
-        val action = intent.getStringExtra(EXTRA_ACTION) ?: return
-        val queueId = intent.getIntExtra(EXTRA_QUEUE_ID, -1)
-        val epId = intent.getStringExtra(EXTRA_EP_ID).orEmpty()
-        val detail = JSONObject()
-            .put("action", action)
-            .put("queueId", queueId)
-            .put("epId", epId)
-            .toString()
-        webView?.post {
-            webView.evaluateJavascript(
-                "window.dispatchEvent(new CustomEvent('paheflow-notification-action',{detail:" +
-                    JSONObject.quote(detail) + "}));",
-                null
-            )
-        }
-    }
 }
 `;
 
@@ -1226,24 +1180,32 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
+import org.json.JSONArray
 import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
 
 /**
  * Foreground service that owns the download notification. Staying in the
  * foreground keeps the process (Rust downloader + WebView) alive while
- * downloads run in the background. Notification actions are broadcast back to
- * MainActivity, which forwards them to the web UI.
+ * downloads run in the background, and it refreshes the notification itself by
+ * polling the local API, so progress stays live even if the WebView is frozen.
+ * Notification buttons are handled natively here as well.
  */
 class DownloadService : Service() {
 
     companion object {
         const val ACTION_UPDATE = "${APP_PACKAGE}.DOWNLOAD_SERVICE_UPDATE"
+        const val ACTION_BUTTON = "${APP_PACKAGE}.DOWNLOAD_SERVICE_BUTTON"
         const val ACTION_STOP = "${APP_PACKAGE}.DOWNLOAD_SERVICE_STOP"
         const val EXTRA_PAYLOAD = "pf_payload"
         private const val NOTIFICATION_ID = 4210
+        private const val POLL_INTERVAL_MS = 2500L
 
         fun update(context: Context, payload: String) {
             val intent = Intent(context, DownloadService::class.java).apply {
@@ -1272,6 +1234,17 @@ class DownloadService : Service() {
     }
 
     private var inForeground = false
+    private var apiBase: String? = null
+    private var appToken: String = ""
+    private var polling = false
+    private val pollHandler = Handler(Looper.getMainLooper())
+    private val pollRunnable = object : Runnable {
+        override fun run() {
+            if (!polling) return
+            Thread { refreshFromApi() }.start()
+            pollHandler.postDelayed(this, POLL_INTERVAL_MS)
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -1283,34 +1256,239 @@ class DownloadService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_UPDATE -> {
-                val payload = intent.getStringExtra(EXTRA_PAYLOAD).orEmpty()
-                if (payload.isEmpty()) {
+                val payload = try {
+                    JSONObject(intent.getStringExtra(EXTRA_PAYLOAD).orEmpty())
+                } catch (_err: Throwable) {
                     stopSelf()
                     return START_NOT_STICKY
                 }
-                val notification = DownloadNotifier.build(this, payload)
-                if (notification == null) {
-                    stopSelf()
-                    return START_NOT_STICKY
-                }
-                if (!inForeground) {
-                    ServiceCompat.startForeground(
-                        this,
-                        NOTIFICATION_ID,
-                        notification,
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-                    )
-                    inForeground = true
-                } else {
-                    NotificationManagerCompat.from(this).notify(NOTIFICATION_ID, notification)
-                }
-                if (shouldStop(payload)) {
-                    stopSelf()
-                }
+                val base = payload.optString("apiBase").trim().trimEnd('/')
+                if (base.isNotEmpty()) apiBase = base
+                val token = payload.optString("appToken")
+                if (token.isNotEmpty()) appToken = token
+                applyUpdate(payload.toString())
+                if (payload.optBoolean("running", false)) startPolling() else stopPolling()
             }
+            ACTION_BUTTON -> handleButton(intent)
             ACTION_STOP -> stopSelf()
         }
         return START_NOT_STICKY
+    }
+
+    private fun applyUpdate(payloadRaw: String) {
+        val notification = DownloadNotifier.build(this, payloadRaw) ?: return
+        if (!inForeground) {
+            ServiceCompat.startForeground(
+                this,
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            )
+            inForeground = true
+        } else {
+            NotificationManagerCompat.from(this).notify(NOTIFICATION_ID, notification)
+        }
+        if (shouldStop(payloadRaw)) {
+            stopPolling()
+            stopSelf()
+        }
+    }
+
+    private fun startPolling() {
+        if (polling || apiBase == null) return
+        polling = true
+        pollHandler.postDelayed(pollRunnable, POLL_INTERVAL_MS)
+    }
+
+    private fun stopPolling() {
+        polling = false
+        pollHandler.removeCallbacks(pollRunnable)
+    }
+
+    private fun refreshFromApi() {
+        val base = apiBase ?: return
+        val job = httpJson("GET", "$base/api/state", null)?.optJSONObject("job") ?: return
+        val payload = payloadFromJob(job).toString()
+        pollHandler.post { applyUpdate(payload) }
+    }
+
+    private fun handleButton(intent: Intent) {
+        val action = intent.getStringExtra(DownloadNotifier.EXTRA_ACTION) ?: return
+        val queueId = intent.getIntExtra(DownloadNotifier.EXTRA_QUEUE_ID, -1)
+        val epId = intent.getStringExtra(DownloadNotifier.EXTRA_EP_ID).orEmpty()
+        val base = apiBase ?: return
+        Thread {
+            val path: String
+            val body: String
+            when (action) {
+                "queue:pause" -> { path = "/api/queue/pause"; body = "{}" }
+                "queue:resume" -> { path = "/api/queue/resume"; body = "{}" }
+                "group:pause" -> {
+                    path = "/api/queue/group/pause"
+                    body = JSONObject().put("queueId", queueId).toString()
+                }
+                "group:resume" -> {
+                    path = "/api/queue/group/resume"
+                    body = JSONObject().put("queueId", queueId).toString()
+                }
+                "ep:pause" -> {
+                    path = "/api/queue/ep/pause"
+                    body = JSONObject().put("queueId", queueId).put("epId", epId).toString()
+                }
+                "ep:resume" -> {
+                    path = "/api/queue/ep/resume"
+                    body = JSONObject().put("queueId", queueId).put("epId", epId).toString()
+                }
+                else -> return@Thread
+            }
+            val job = httpJson("POST", "$base$path", body)?.optJSONObject("job")
+            if (job != null) {
+                val payload = payloadFromJob(job).toString()
+                pollHandler.post {
+                    applyUpdate(payload)
+                    if (job.optBoolean("running", false)) startPolling() else stopPolling()
+                }
+            }
+        }.start()
+    }
+
+    private fun httpJson(method: String, url: String, body: String?): JSONObject? {
+        val connection = try {
+            URL(url).openConnection() as HttpURLConnection
+        } catch (_err: Throwable) {
+            return null
+        }
+        return try {
+            connection.requestMethod = method
+            connection.connectTimeout = 5000
+            connection.readTimeout = 5000
+            connection.setRequestProperty("Accept", "application/json")
+            if (appToken.isNotEmpty()) {
+                connection.setRequestProperty("X-App-Token", appToken)
+            }
+            if (body != null) {
+                connection.doOutput = true
+                connection.setRequestProperty("Content-Type", "application/json")
+                connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+            }
+            if (connection.responseCode in 200..299) {
+                val text = connection.inputStream.bufferedReader().use { it.readText() }
+                JSONObject(text)
+            } else {
+                null
+            }
+        } catch (_err: Throwable) {
+            null
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    private fun payloadFromJob(job: JSONObject): JSONObject {
+        val queue = job.optJSONArray("queue") ?: JSONArray()
+        val entries = (0 until queue.length()).mapNotNull { queue.optJSONObject(it) }
+
+        fun episodes(entry: JSONObject?): List<JSONObject> {
+            val arr = entry?.optJSONArray("episodeItems") ?: return emptyList()
+            return (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
+        }
+
+        val allEpisodes = entries.flatMap { episodes(it) }
+        val activeEntry =
+            entries.firstOrNull { e -> episodes(e).any { it.optString("status") == "downloading" } }
+                ?: entries.firstOrNull { e ->
+                    e.optString("status") == "paused" ||
+                        episodes(e).any { it.optString("status") == "paused" }
+                }
+                ?: entries.firstOrNull()
+        val activeEp =
+            episodes(activeEntry).firstOrNull { it.optString("status") == "downloading" }
+                ?: episodes(activeEntry).firstOrNull { it.optString("status") == "paused" }
+                ?: episodes(activeEntry).firstOrNull { it.optString("status") == "queued" }
+
+        val progress = job.optJSONObject("progress") ?: JSONObject()
+        val episodesState = job.optJSONObject("episodes") ?: JSONObject()
+        val anime = job.optJSONObject("anime") ?: JSONObject()
+        val queueHold = job.optBoolean("queueHold", false)
+
+        val hasRunnableQueued = entries.any { e ->
+            e.optString("status") == "downloading" ||
+                (e.optString("status") == "queued" &&
+                    (episodes(e).isEmpty() || episodes(e).any { it.optString("status") == "queued" }))
+        }
+        val hasPaused = entries.any { e ->
+            e.optString("status") == "paused" ||
+                episodes(e).any { it.optString("status") == "paused" }
+        }
+        val hasFailed = entries.any { e ->
+            e.optString("status") == "failed" ||
+                episodes(e).any { it.optString("status") == "failed" }
+        }
+        val canResumeQueue = queueHold || (!hasRunnableQueued && (hasPaused || hasFailed))
+
+        val canResumeGroup = activeEntry?.let { e ->
+            val eps = episodes(e)
+            e.optString("status") == "paused" ||
+                e.optString("status") == "failed" ||
+                (queueHold && e.optString("status") == "queued") ||
+                (e.optString("status") == "queued" && eps.isNotEmpty() &&
+                    eps.none {
+                        it.optString("status") == "queued" ||
+                            it.optString("status") == "downloading"
+                    } &&
+                    eps.any {
+                        it.optString("status") == "paused" ||
+                            it.optString("status") == "failed"
+                    })
+        } ?: false
+
+        val canResumeEp = activeEp?.let { ep ->
+            val status = ep.optString("status")
+            status == "paused" || status == "failed" || (queueHold && status == "queued")
+        } ?: false
+
+        val percent = if (progress.has("percent") && !progress.isNull("percent")) {
+            progress.optDouble("percent", -1.0)
+        } else {
+            activeEp?.optDouble("percent", -1.0) ?: -1.0
+        }
+
+        return JSONObject()
+            .put("running", job.optBoolean("running", false))
+            .put("queueHold", queueHold)
+            .put(
+                "title",
+                anime.optString("title").ifBlank {
+                    activeEntry?.optString("title").orEmpty().ifBlank { "PaheFlow" }
+                }
+            )
+            .put(
+                "episode",
+                episodesState.optString("current").ifBlank {
+                    activeEp?.optString("label").orEmpty()
+                }
+            )
+            .put("percent", percent)
+            .put(
+                "speed",
+                progress.optString("speed").ifBlank { activeEp?.optString("speed").orEmpty() }
+            )
+            .put("eta", progress.optString("eta").ifBlank { activeEp?.optString("eta").orEmpty() })
+            .put("queuedSeries", entries.size)
+            .put("queuedEpisodes", allEpisodes.count { it.optString("status") == "queued" })
+            .put("downloadingEpisodes", allEpisodes.count { it.optString("status") == "downloading" })
+            .put(
+                "completedEpisodes",
+                allEpisodes.count {
+                    it.optString("status") == "done" || it.optString("status") == "skipped"
+                }
+            )
+            .put("failedEpisodes", allEpisodes.count { it.optString("status") == "failed" })
+            .put("queueId", activeEntry?.optInt("id", -1) ?: -1)
+            .put("epId", activeEp?.optString("epId").orEmpty())
+            .put("canResumeQueue", canResumeQueue)
+            .put("canResumeGroup", canResumeGroup)
+            .put("canResumeEp", canResumeEp)
     }
 
     private fun shouldStop(payloadRaw: String): Boolean {
@@ -1332,6 +1510,7 @@ class DownloadService : Service() {
     }
 
     override fun onDestroy() {
+        stopPolling()
         if (inForeground) {
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
             inForeground = false
