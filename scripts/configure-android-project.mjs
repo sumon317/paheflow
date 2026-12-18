@@ -1278,11 +1278,16 @@ class DownloadService : Service() {
     private fun applyUpdate(payloadRaw: String) {
         val notification = DownloadNotifier.build(this, payloadRaw) ?: return
         if (!inForeground) {
+            val fgsType = if (Build.VERSION.SDK_INT >= 34) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            }
             ServiceCompat.startForeground(
                 this,
                 NOTIFICATION_ID,
                 notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                fgsType
             )
             inForeground = true
         } else {
@@ -1588,6 +1593,7 @@ function patchAndroidManifest() {
   // Foreground service that keeps downloads (and the notification) alive.
   manifest = ensurePermission(manifest, 'android.permission.FOREGROUND_SERVICE');
   manifest = ensurePermission(manifest, 'android.permission.FOREGROUND_SERVICE_DATA_SYNC');
+  manifest = ensurePermission(manifest, 'android.permission.FOREGROUND_SERVICE_SPECIAL_USE');
   // "All files access" so the download folder can be any location the user picks.
   manifest = ensurePermission(manifest, 'android.permission.MANAGE_EXTERNAL_STORAGE');
   // Legacy storage permissions for Android 10 and below.
@@ -1607,7 +1613,11 @@ function patchAndroidManifest() {
     '',
   );
   manifest = manifest.replace(
-    /\s*<service\b[^>]*android:name="\.DownloadService"[\s\S]*?\/>/g,
+    /\s*<service\b[^>]*android:name="\.DownloadService"[^>]*\/>/g,
+    '',
+  );
+  manifest = manifest.replace(
+    /\s*<service\b[^>]*android:name="\.DownloadService"[\s\S]*?<\/service>/g,
     '',
   );
 
@@ -1619,7 +1629,12 @@ function patchAndroidManifest() {
         <service
             android:name=".DownloadService"
             android:exported="false"
-            android:foregroundServiceType="dataSync" />
+            android:stopWithTask="false"
+            android:foregroundServiceType="dataSync|specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Continues user-initiated anime episode downloads from the queue in the background." />
+        </service>
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${APP_PACKAGE}.fileprovider"
