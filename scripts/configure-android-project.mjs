@@ -470,15 +470,15 @@ class MainActivity : TauriActivity() {
         @JavascriptInterface
         fun updateDownloadNotification(payload: String?) {
             if (payload.isNullOrEmpty()) {
-                DownloadNotifier.cancel(activity)
+                DownloadService.stop(activity)
             } else {
-                DownloadNotifier.update(activity, payload)
+                DownloadService.update(activity, payload)
             }
         }
 
         @JavascriptInterface
         fun cancelDownloadNotification() {
-            DownloadNotifier.cancel(activity)
+            DownloadService.stop(activity)
         }
     }
 }
@@ -1003,7 +1003,7 @@ class WebViewSolverActivity : AppCompatActivity() {
   const downloadNotifierKt = `package ${APP_PACKAGE}
 
 import android.annotation.SuppressLint
-import android.app.Activity
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -1046,20 +1046,20 @@ object DownloadNotifier {
     }
 
     private fun actionIntent(
-        activity: Activity,
+        context: Context,
         requestCode: Int,
         action: String,
         queueId: Int,
         epId: String
     ): PendingIntent {
         val intent = Intent(ACTION).apply {
-            setPackage(activity.packageName)
+            setPackage(context.packageName)
             putExtra(EXTRA_ACTION, action)
             putExtra(EXTRA_QUEUE_ID, queueId)
             putExtra(EXTRA_EP_ID, epId)
         }
         return PendingIntent.getBroadcast(
-            activity,
+            context,
             requestCode,
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
@@ -1067,7 +1067,7 @@ object DownloadNotifier {
     }
 
     private fun action(
-        activity: Activity,
+        context: Context,
         requestCode: Int,
         action: String,
         label: String,
@@ -1078,18 +1078,28 @@ object DownloadNotifier {
         return NotificationCompat.Action(
             icon,
             label,
-            actionIntent(activity, requestCode, action, queueId, epId)
+            actionIntent(context, requestCode, action, queueId, epId)
         )
     }
 
     @SuppressLint("MissingPermission")
-    fun update(activity: Activity, payloadRaw: String) {
+    fun update(context: Context, payloadRaw: String) {
+        val notification = build(context, payloadRaw) ?: return
+        try {
+            NotificationManagerCompat.from(context).notify(NOTIFICATION_ID, notification)
+        } catch (_err: Throwable) {
+            // POST_NOTIFICATIONS not granted (Android 13+) or notifications disabled.
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun build(context: Context, payloadRaw: String): Notification? {
         val payload = try {
             JSONObject(payloadRaw)
         } catch (_err: Throwable) {
-            return
+            return null
         }
-        ensureChannel(activity)
+        ensureChannel(context)
 
         val percentRaw = payload.optDouble("percent", -1.0)
         val hasPercent = !percentRaw.isNaN() && percentRaw >= 0.0
@@ -1126,15 +1136,15 @@ object DownloadNotifier {
         }
 
         val openIntent = PendingIntent.getActivity(
-            activity,
+            context,
             0,
-            Intent(activity, MainActivity::class.java).apply {
+            Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val builder = NotificationCompat.Builder(activity, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_paheflow)
             .setContentTitle(contentTitle)
             .setContentText(contentText)
@@ -1150,7 +1160,7 @@ object DownloadNotifier {
         if (queueId >= 0) {
             builder.addAction(
                 action(
-                    activity, 1,
+                    context, 1,
                     if (canResumeQueue) "queue:resume" else "queue:pause",
                     if (canResumeQueue) "Resume queue" else "Pause queue",
                     if (canResumeQueue) android.R.drawable.ic_media_play else android.R.drawable.ic_media_pause,
@@ -1159,7 +1169,7 @@ object DownloadNotifier {
             )
             builder.addAction(
                 action(
-                    activity, 2,
+                    context, 2,
                     if (canResumeGroup) "group:resume" else "group:pause",
                     if (canResumeGroup) "Resume series" else "Pause series",
                     if (canResumeGroup) android.R.drawable.ic_media_play else android.R.drawable.ic_media_pause,
@@ -1169,7 +1179,7 @@ object DownloadNotifier {
             if (epId.isNotEmpty()) {
                 builder.addAction(
                     action(
-                        activity, 3,
+                        context, 3,
                         if (canResumeEp) "ep:resume" else "ep:pause",
                         if (canResumeEp) "Resume episode" else "Pause episode",
                         if (canResumeEp) android.R.drawable.ic_media_play else android.R.drawable.ic_media_pause,
@@ -1179,16 +1189,12 @@ object DownloadNotifier {
             }
         }
 
-        try {
-            NotificationManagerCompat.from(activity).notify(NOTIFICATION_ID, builder.build())
-        } catch (_err: Throwable) {
-            // POST_NOTIFICATIONS not granted (Android 13+) or notifications disabled.
-        }
+        return builder.build()
     }
 
-    fun cancel(activity: Activity) {
+    fun cancel(context: Context) {
         try {
-            NotificationManagerCompat.from(activity).cancel(NOTIFICATION_ID)
+            NotificationManagerCompat.from(context).cancel(NOTIFICATION_ID)
         } catch (_err: Throwable) {
         }
     }
@@ -1213,6 +1219,128 @@ object DownloadNotifier {
 }
 `;
 
+  const downloadServiceKt = `package ${APP_PACKAGE}
+
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.app.ServiceCompat
+import org.json.JSONObject
+
+/**
+ * Foreground service that owns the download notification. Staying in the
+ * foreground keeps the process (Rust downloader + WebView) alive while
+ * downloads run in the background. Notification actions are broadcast back to
+ * MainActivity, which forwards them to the web UI.
+ */
+class DownloadService : Service() {
+
+    companion object {
+        const val ACTION_UPDATE = "${APP_PACKAGE}.DOWNLOAD_SERVICE_UPDATE"
+        const val ACTION_STOP = "${APP_PACKAGE}.DOWNLOAD_SERVICE_STOP"
+        const val EXTRA_PAYLOAD = "pf_payload"
+        private const val NOTIFICATION_ID = 4210
+
+        fun update(context: Context, payload: String) {
+            val intent = Intent(context, DownloadService::class.java).apply {
+                action = ACTION_UPDATE
+                putExtra(EXTRA_PAYLOAD, payload)
+            }
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            } catch (_err: Throwable) {
+                // Background start not allowed: fall back to a plain notification.
+                DownloadNotifier.update(context, payload)
+            }
+        }
+
+        fun stop(context: Context) {
+            try {
+                context.stopService(Intent(context, DownloadService::class.java))
+            } catch (_err: Throwable) {
+            }
+            DownloadNotifier.cancel(context)
+        }
+    }
+
+    private var inForeground = false
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        DownloadNotifier.ensureChannel(this)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_UPDATE -> {
+                val payload = intent.getStringExtra(EXTRA_PAYLOAD).orEmpty()
+                if (payload.isEmpty()) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                val notification = DownloadNotifier.build(this, payload)
+                if (notification == null) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                if (!inForeground) {
+                    ServiceCompat.startForeground(
+                        this,
+                        NOTIFICATION_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                    )
+                    inForeground = true
+                } else {
+                    NotificationManagerCompat.from(this).notify(NOTIFICATION_ID, notification)
+                }
+                if (shouldStop(payload)) {
+                    stopSelf()
+                }
+            }
+            ACTION_STOP -> stopSelf()
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun shouldStop(payloadRaw: String): Boolean {
+        return try {
+            val payload = JSONObject(payloadRaw)
+            !payload.optBoolean("running", false) &&
+                payload.optInt("queuedEpisodes", 0) == 0 &&
+                payload.optInt("downloadingEpisodes", 0) == 0 &&
+                payload.optInt("failedEpisodes", 0) == 0 &&
+                !payload.optBoolean("canResumeQueue", false)
+        } catch (_err: Throwable) {
+            false
+        }
+    }
+
+    override fun onTimeout(startId: Int) {
+        // Android 15+ time limit for dataSync foreground services.
+        stopSelf()
+    }
+
+    override fun onDestroy() {
+        if (inForeground) {
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            inForeground = false
+        }
+        super.onDestroy()
+    }
+}
+`;
+
   const legacyGeckoPath = path.join(javaDir, 'GeckoSolverActivity.kt');
   if (fs.existsSync(legacyGeckoPath)) {
     fs.unlinkSync(legacyGeckoPath);
@@ -1220,6 +1348,7 @@ object DownloadNotifier {
   fs.writeFileSync(path.join(javaDir, 'WebViewSolverActivity.kt'), webViewSolverKt, 'utf8');
   fs.writeFileSync(path.join(javaDir, 'MainActivity.kt'), mainActivityKt, 'utf8');
   fs.writeFileSync(path.join(javaDir, 'DownloadNotifier.kt'), downloadNotifierKt, 'utf8');
+  fs.writeFileSync(path.join(javaDir, 'DownloadService.kt'), downloadServiceKt, 'utf8');
 
   const drawableDir = path.join(RES_DIR, 'drawable');
   fs.mkdirSync(drawableDir, { recursive: true });
@@ -1239,7 +1368,7 @@ object DownloadNotifier {
     'utf8',
   );
   console.log(
-    `[android-config] Wrote WebViewSolverActivity.kt, MainActivity.kt & DownloadNotifier.kt in ${path.relative(ROOT, javaDir)}`,
+    `[android-config] Wrote WebViewSolverActivity.kt, MainActivity.kt, DownloadNotifier.kt & DownloadService.kt in ${path.relative(ROOT, javaDir)}`,
   );
 }
 
@@ -1277,6 +1406,9 @@ function patchAndroidManifest() {
   manifest = ensurePermission(manifest, 'android.permission.ACCESS_NETWORK_STATE');
   // Download progress notification (Android 13+ runtime permission).
   manifest = ensurePermission(manifest, 'android.permission.POST_NOTIFICATIONS');
+  // Foreground service that keeps downloads (and the notification) alive.
+  manifest = ensurePermission(manifest, 'android.permission.FOREGROUND_SERVICE');
+  manifest = ensurePermission(manifest, 'android.permission.FOREGROUND_SERVICE_DATA_SYNC');
   // "All files access" so the download folder can be any location the user picks.
   manifest = ensurePermission(manifest, 'android.permission.MANAGE_EXTERNAL_STORAGE');
   // Legacy storage permissions for Android 10 and below.
@@ -1295,12 +1427,20 @@ function patchAndroidManifest() {
     /\s*<activity\b[^>]*android:name="\.(?:GeckoSolverActivity|WebViewSolverActivity)"[\s\S]*?\/>/g,
     '',
   );
+  manifest = manifest.replace(
+    /\s*<service\b[^>]*android:name="\.DownloadService"[\s\S]*?\/>/g,
+    '',
+  );
 
   const activityDecl = `        <activity
             android:name=".WebViewSolverActivity"
             android:exported="false"
             android:theme="@style/Theme.AppCompat.NoActionBar"
             android:configChanges="orientation|screenSize|keyboardHidden" />
+        <service
+            android:name=".DownloadService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${APP_PACKAGE}.fileprovider"
