@@ -61,6 +61,21 @@
 
         <div class="faq-list">
           <details class="faq-item" open>
+            <summary>v2.1.2 &mdash; beta: native download notifications &amp; HLS hardening</summary>
+            <p>
+              Pre-release build. Install it for early access and report anything odd on
+              <a href="https://github.com/sumon317/paheflow/issues" target="_blank" rel="noopener noreferrer">GitHub</a>.
+            </p>
+            <ul>
+              <li>Android download notification with progress, queued/completed counts and pause/resume controls for the queue, the series and the current episode.</li>
+              <li>Foreground service keeps downloads alive in the background; its controls keep working even when the UI is suspended.</li>
+              <li>Per-episode progress bars are now visible on mobile, and the sidebar has an About dialog plus a PaheFlow for PC link.</li>
+              <li>HLS: decoupled 503 retries from 429 backoff, atomic adaptive concurrency, a stall timer for silent sockets and a larger desktop connection pool.</li>
+              <li>Client: stricter <code class="inline-code">cf_clearance</code> parsing, Cloudflare Error 1015 detection and clamped Retry-After backoff.</li>
+            </ul>
+          </details>
+
+          <details class="faq-item">
             <summary>v2.1.0 &mdash; first stable release since v2.0.6</summary>
             <p>
               The roll-up of v2.0.7 through v2.0.13: a full re-architecture as a single Tauri v2 project with a
