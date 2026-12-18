@@ -4,6 +4,7 @@ import {
   Download,
   Film,
   History,
+  Info,
   Menu,
   Settings,
   Shield,
@@ -13,6 +14,7 @@ import {
 import { AnimatePresence, motion } from 'motion/react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Toaster, toast } from 'sonner';
+import { AboutModal, APP_VERSION, PcDownloadCard } from './components/AboutModal.tsx';
 import { BrowseView } from './components/BrowseView.tsx';
 import { CloudflareModal } from './components/CloudflareModal.tsx';
 import { DownloadsView } from './components/DownloadsView.tsx';
@@ -22,6 +24,10 @@ import { LogDrawer } from './components/LogDrawer.tsx';
 import { SettingsView } from './components/SettingsView.tsx';
 import { StatsView } from './components/StatsView.tsx';
 import { apiGet, apiPost, formatEpisodesRange, getAppToken, isCloudflareMessage } from './lib/api.ts';
+import {
+  subscribeToNotificationActions,
+  syncDownloadNotification,
+} from './lib/android-notifications.ts';
 import type {
   AudioFilter,
   AvailableOptions,
@@ -124,6 +130,7 @@ export default function App() {
   // Drawers & Modals
   const [logsOpen, setLogsOpen] = useState(false);
   const [cfModalOpen, setCfModalOpen] = useState(false);
+  const [aboutOpen, setAboutOpen] = useState(false);
   const [cfBannerError, setCfBannerError] = useState('');
 
   const loadLibrary = useCallback(async () => {
@@ -420,6 +427,102 @@ export default function App() {
     }
   };
 
+  // Queue / series / episode controls (shared by DownloadsView and the
+  // Android notification actions).
+  const handlePauseQueue = useCallback(async () => {
+    try {
+      const res = await apiPost<{ job: JobState }>('/api/queue/pause', {});
+      if (res.job) setJob(res.job);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to pause queue');
+    }
+  }, []);
+
+  const handleResumeQueue = useCallback(async () => {
+    try {
+      const res = await apiPost<{ job: JobState }>('/api/queue/resume', {});
+      if (res.job) setJob(res.job);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to resume queue');
+    }
+  }, []);
+
+  const handlePauseGroup = useCallback(async (queueId: number) => {
+    try {
+      const res = await apiPost<{ job: JobState }>('/api/queue/group/pause', { queueId });
+      if (res.job) setJob(res.job);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to pause series');
+    }
+  }, []);
+
+  const handleResumeGroup = useCallback(async (queueId: number) => {
+    try {
+      const res = await apiPost<{ job: JobState }>('/api/queue/group/resume', { queueId });
+      if (res.job) setJob(res.job);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to resume series');
+    }
+  }, []);
+
+  const handlePauseEp = useCallback(async (queueId: number, epId: string) => {
+    try {
+      const res = await apiPost<{ job: JobState }>('/api/queue/ep/pause', { queueId, epId });
+      if (res.job) setJob(res.job);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to pause episode');
+    }
+  }, []);
+
+  const handleResumeEp = useCallback(async (queueId: number, epId: string) => {
+    try {
+      const res = await apiPost<{ job: JobState }>('/api/queue/ep/resume', { queueId, epId });
+      if (res.job) setJob(res.job);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to resume episode');
+    }
+  }, []);
+
+  // Mirror download state into the Android notification bar.
+  useEffect(() => {
+    syncDownloadNotification(job);
+  }, [job]);
+
+  // Handle pause/resume taps on the Android notification.
+  useEffect(
+    () =>
+      subscribeToNotificationActions(({ action, queueId, epId }) => {
+        switch (action) {
+          case 'queue:pause':
+            void handlePauseQueue();
+            break;
+          case 'queue:resume':
+            void handleResumeQueue();
+            break;
+          case 'group:pause':
+            if (queueId >= 0) void handlePauseGroup(queueId);
+            break;
+          case 'group:resume':
+            if (queueId >= 0) void handleResumeGroup(queueId);
+            break;
+          case 'ep:pause':
+            if (queueId >= 0 && epId) void handlePauseEp(queueId, epId);
+            break;
+          case 'ep:resume':
+            if (queueId >= 0 && epId) void handleResumeEp(queueId, epId);
+            break;
+        }
+      }),
+    [
+      handlePauseQueue,
+      handleResumeQueue,
+      handlePauseGroup,
+      handleResumeGroup,
+      handlePauseEp,
+      handleResumeEp,
+    ],
+  );
+
   const handleSaveConfig = async (payload: Record<string, unknown>) => {
     const saved = await apiPost<PublicConfig>('/api/config', payload);
     setConfig(saved);
@@ -446,6 +549,7 @@ export default function App() {
   };
 
   const isDarkTheme = !LIGHT_THEMES.has(theme);
+  const isAndroid = /Android/i.test(navigator.userAgent);
 
   return (
     <div className="flex h-full min-h-screen bg-canvas text-ink">
@@ -529,6 +633,22 @@ export default function App() {
             </button>
           )}
 
+          {isAndroid && <PcDownloadCard />}
+
+          <button
+            type="button"
+            onClick={() => setAboutOpen(true)}
+            className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-xs font-medium text-ink-muted transition-colors hover:bg-surface-hover hover:text-ink"
+          >
+            <span className="flex items-center gap-2.5">
+              <Info className="h-3.5 w-3.5 text-ink-faint" />
+              About
+            </span>
+            <span className="font-mono text-[11px] text-ink-faint tabular-nums">
+              v{APP_VERSION}
+            </span>
+          </button>
+
           <button
             type="button"
             onClick={() => setLogsOpen(true)}
@@ -603,6 +723,25 @@ export default function App() {
                   );
                 })}
               </nav>
+              <div className="space-y-2 border-t border-border-subtle p-3">
+                {isAndroid && <PcDownloadCard />}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAboutOpen(true);
+                    setMobileNavOpen(false);
+                  }}
+                  className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-xs font-medium text-ink-muted transition-colors hover:bg-surface-hover hover:text-ink"
+                >
+                  <span className="flex items-center gap-2.5">
+                    <Info className="h-3.5 w-3.5 text-ink-faint" />
+                    About
+                  </span>
+                  <span className="font-mono text-[11px] text-ink-faint tabular-nums">
+                    v{APP_VERSION}
+                  </span>
+                </button>
+              </div>
             </motion.aside>
           </div>
         )}
@@ -748,22 +887,8 @@ export default function App() {
                     library={library}
                     libraryLoading={libraryLoading}
                     onRefreshLibrary={loadLibrary}
-                    onPauseQueue={async () => {
-                      try {
-                        const res = await apiPost<{ job: JobState }>('/api/queue/pause', {});
-                        if (res.job) setJob(res.job);
-                      } catch (err) {
-                        toast.error(err instanceof Error ? err.message : 'Failed to pause queue');
-                      }
-                    }}
-                    onResumeQueue={async () => {
-                      try {
-                        const res = await apiPost<{ job: JobState }>('/api/queue/resume', {});
-                        if (res.job) setJob(res.job);
-                      } catch (err) {
-                        toast.error(err instanceof Error ? err.message : 'Failed to resume queue');
-                      }
-                    }}
+                    onPauseQueue={handlePauseQueue}
+                    onResumeQueue={handleResumeQueue}
                     onClearQueue={async () => {
                       try {
                         const res = await apiPost<{ job: JobState }>('/api/queue/clear', {});
@@ -784,48 +909,10 @@ export default function App() {
                         toast.error(err instanceof Error ? err.message : 'Failed to remove series');
                       }
                     }}
-                    onPauseGroup={async (queueId) => {
-                      try {
-                        const res = await apiPost<{ job: JobState }>('/api/queue/group/pause', {
-                          queueId,
-                        });
-                        if (res.job) setJob(res.job);
-                      } catch (err) {
-                        toast.error(err instanceof Error ? err.message : 'Failed to pause series');
-                      }
-                    }}
-                    onResumeGroup={async (queueId) => {
-                      try {
-                        const res = await apiPost<{ job: JobState }>('/api/queue/group/resume', {
-                          queueId,
-                        });
-                        if (res.job) setJob(res.job);
-                      } catch (err) {
-                        toast.error(err instanceof Error ? err.message : 'Failed to resume series');
-                      }
-                    }}
-                    onPauseEp={async (queueId, epId) => {
-                      try {
-                        const res = await apiPost<{ job: JobState }>('/api/queue/ep/pause', {
-                          queueId,
-                          epId,
-                        });
-                        if (res.job) setJob(res.job);
-                      } catch (err) {
-                        toast.error(err instanceof Error ? err.message : 'Failed to pause episode');
-                      }
-                    }}
-                    onResumeEp={async (queueId, epId) => {
-                      try {
-                        const res = await apiPost<{ job: JobState }>('/api/queue/ep/resume', {
-                          queueId,
-                          epId,
-                        });
-                        if (res.job) setJob(res.job);
-                      } catch (err) {
-                        toast.error(err instanceof Error ? err.message : 'Failed to resume episode');
-                      }
-                    }}
+                    onPauseGroup={handlePauseGroup}
+                    onResumeGroup={handleResumeGroup}
+                    onPauseEp={handlePauseEp}
+                    onResumeEp={handleResumeEp}
                     onRemoveEp={async (queueId, epId) => {
                       try {
                         const res = await apiPost<{ job: JobState }>('/api/queue/ep/remove', {
@@ -930,6 +1017,8 @@ export default function App() {
           toast.success('Logs cleared');
         }}
       />
+
+      <AboutModal open={aboutOpen} onClose={() => setAboutOpen(false)} />
 
       <CloudflareModal
         open={cfModalOpen}

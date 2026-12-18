@@ -153,8 +153,12 @@ function writeKotlinSources() {
 
   const mainActivityKt = `package ${APP_PACKAGE}
 
+import android.Manifest
 import android.app.Activity
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.net.Uri
@@ -166,6 +170,7 @@ import android.view.View
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -176,8 +181,17 @@ class MainActivity : TauriActivity() {
 
     private var appWebView: WebView? = null
 
+    private val downloadActionReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent != null) {
+                DownloadNotifier.dispatchAction(appWebView, intent)
+            }
+        }
+    }
+
     companion object {
         private const val REQUEST_STORAGE = 1001
+        private const val REQUEST_NOTIFICATIONS = 1002
     }
 
     private val solverLauncher = registerForActivityResult(
@@ -198,7 +212,35 @@ class MainActivity : TauriActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        DownloadNotifier.ensureChannel(this)
+        ContextCompat.registerReceiver(
+            this,
+            downloadActionReceiver,
+            IntentFilter(DownloadNotifier.ACTION),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+        requestNotificationPermissionIfNeeded()
         applySystemBarInsets()
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(
+                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                REQUEST_NOTIFICATIONS
+            )
+        }
+    }
+
+    override fun onDestroy() {
+        try {
+            unregisterReceiver(downloadActionReceiver)
+        } catch (_err: Throwable) {
+        }
+        super.onDestroy()
     }
 
     private fun applySystemBarInsets() {
@@ -423,6 +465,20 @@ class MainActivity : TauriActivity() {
         @JavascriptInterface
         fun openCloudflareSolverWithAuth(apiBase: String, appToken: String) {
             activity.launchCloudflareSolver(apiBase, appToken)
+        }
+
+        @JavascriptInterface
+        fun updateDownloadNotification(payload: String?) {
+            if (payload.isNullOrEmpty()) {
+                DownloadNotifier.cancel(activity)
+            } else {
+                DownloadNotifier.update(activity, payload)
+            }
+        }
+
+        @JavascriptInterface
+        fun cancelDownloadNotification() {
+            DownloadNotifier.cancel(activity)
         }
     }
 }
@@ -944,14 +1000,246 @@ class WebViewSolverActivity : AppCompatActivity() {
 }
 `;
 
+  const downloadNotifierKt = `package ${APP_PACKAGE}
+
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.webkit.WebView
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import org.json.JSONObject
+
+/**
+ * Download progress notification: overall progress, queued/completed counts and
+ * pause/resume controls for the queue, the active series and the active episode.
+ * Driven from the web UI through AndroidBridge.updateDownloadNotification(json).
+ */
+object DownloadNotifier {
+    const val CHANNEL_ID = "paheflow_downloads"
+    const val ACTION = "${APP_PACKAGE}.DOWNLOAD_NOTIFICATION_ACTION"
+    const val EXTRA_ACTION = "pf_action"
+    const val EXTRA_QUEUE_ID = "pf_queue_id"
+    const val EXTRA_EP_ID = "pf_ep_id"
+    private const val NOTIFICATION_ID = 4210
+
+    fun ensureChannel(context: Context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (manager.getNotificationChannel(CHANNEL_ID) != null) return
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            "Downloads",
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = "Download progress and queue controls"
+            setShowBadge(false)
+            setSound(null, null)
+            enableVibration(false)
+        }
+        manager.createNotificationChannel(channel)
+    }
+
+    private fun actionIntent(
+        activity: Activity,
+        requestCode: Int,
+        action: String,
+        queueId: Int,
+        epId: String
+    ): PendingIntent {
+        val intent = Intent(ACTION).apply {
+            setPackage(activity.packageName)
+            putExtra(EXTRA_ACTION, action)
+            putExtra(EXTRA_QUEUE_ID, queueId)
+            putExtra(EXTRA_EP_ID, epId)
+        }
+        return PendingIntent.getBroadcast(
+            activity,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    private fun action(
+        activity: Activity,
+        requestCode: Int,
+        action: String,
+        label: String,
+        icon: Int,
+        queueId: Int,
+        epId: String
+    ): NotificationCompat.Action {
+        return NotificationCompat.Action(
+            icon,
+            label,
+            actionIntent(activity, requestCode, action, queueId, epId)
+        )
+    }
+
+    @SuppressLint("MissingPermission")
+    fun update(activity: Activity, payloadRaw: String) {
+        val payload = try {
+            JSONObject(payloadRaw)
+        } catch (_err: Throwable) {
+            return
+        }
+        ensureChannel(activity)
+
+        val percentRaw = payload.optDouble("percent", -1.0)
+        val hasPercent = !percentRaw.isNaN() && percentRaw >= 0.0
+        val percent = if (hasPercent) percentRaw.coerceIn(0.0, 100.0).toInt() else 0
+        val running = payload.optBoolean("running", false)
+        val title = payload.optString("title", "").ifBlank { "PaheFlow" }
+        val episode = payload.optString("episode", "")
+        val speed = payload.optString("speed", "")
+        val eta = payload.optString("eta", "")
+        val queuedSeries = payload.optInt("queuedSeries", 0)
+        val queuedEpisodes = payload.optInt("queuedEpisodes", 0)
+        val completedEpisodes = payload.optInt("completedEpisodes", 0)
+        val failedEpisodes = payload.optInt("failedEpisodes", 0)
+        val queueId = payload.optInt("queueId", -1)
+        val epId = payload.optString("epId", "")
+        val canResumeQueue = payload.optBoolean("canResumeQueue", false)
+        val canResumeGroup = payload.optBoolean("canResumeGroup", false)
+        val canResumeEp = payload.optBoolean("canResumeEp", false)
+
+        val contentTitle = if (episode.isNotEmpty()) "$title · EP $episode" else title
+        val contentText = buildString {
+            if (hasPercent) {
+                append("$percent%")
+            } else {
+                append(if (running) "Starting…" else "Idle")
+            }
+            if (speed.isNotEmpty()) append(" · $speed")
+            if (eta.isNotEmpty()) append(" · ETA $eta")
+        }
+        val details = buildString {
+            append("Queued: $queuedSeries series · $queuedEpisodes episodes\\n")
+            append("Completed: $completedEpisodes episodes")
+            if (failedEpisodes > 0) append(" · Failed: $failedEpisodes")
+        }
+
+        val openIntent = PendingIntent.getActivity(
+            activity,
+            0,
+            Intent(activity, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val builder = NotificationCompat.Builder(activity, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_paheflow)
+            .setContentTitle(contentTitle)
+            .setContentText(contentText)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(contentText + "\\n" + details))
+            .setContentIntent(openIntent)
+            .setOngoing(running || queuedEpisodes > 0)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setProgress(100, percent, running && !hasPercent)
+
+        if (queueId >= 0) {
+            builder.addAction(
+                action(
+                    activity, 1,
+                    if (canResumeQueue) "queue:resume" else "queue:pause",
+                    if (canResumeQueue) "Resume queue" else "Pause queue",
+                    if (canResumeQueue) android.R.drawable.ic_media_play else android.R.drawable.ic_media_pause,
+                    queueId, epId
+                )
+            )
+            builder.addAction(
+                action(
+                    activity, 2,
+                    if (canResumeGroup) "group:resume" else "group:pause",
+                    if (canResumeGroup) "Resume series" else "Pause series",
+                    if (canResumeGroup) android.R.drawable.ic_media_play else android.R.drawable.ic_media_pause,
+                    queueId, epId
+                )
+            )
+            if (epId.isNotEmpty()) {
+                builder.addAction(
+                    action(
+                        activity, 3,
+                        if (canResumeEp) "ep:resume" else "ep:pause",
+                        if (canResumeEp) "Resume episode" else "Pause episode",
+                        if (canResumeEp) android.R.drawable.ic_media_play else android.R.drawable.ic_media_pause,
+                        queueId, epId
+                    )
+                )
+            }
+        }
+
+        try {
+            NotificationManagerCompat.from(activity).notify(NOTIFICATION_ID, builder.build())
+        } catch (_err: Throwable) {
+            // POST_NOTIFICATIONS not granted (Android 13+) or notifications disabled.
+        }
+    }
+
+    fun cancel(activity: Activity) {
+        try {
+            NotificationManagerCompat.from(activity).cancel(NOTIFICATION_ID)
+        } catch (_err: Throwable) {
+        }
+    }
+
+    fun dispatchAction(webView: WebView?, intent: Intent) {
+        val action = intent.getStringExtra(EXTRA_ACTION) ?: return
+        val queueId = intent.getIntExtra(EXTRA_QUEUE_ID, -1)
+        val epId = intent.getStringExtra(EXTRA_EP_ID).orEmpty()
+        val detail = JSONObject()
+            .put("action", action)
+            .put("queueId", queueId)
+            .put("epId", epId)
+            .toString()
+        webView?.post {
+            webView.evaluateJavascript(
+                "window.dispatchEvent(new CustomEvent('paheflow-notification-action',{detail:" +
+                    JSONObject.quote(detail) + "}));",
+                null
+            )
+        }
+    }
+}
+`;
+
   const legacyGeckoPath = path.join(javaDir, 'GeckoSolverActivity.kt');
   if (fs.existsSync(legacyGeckoPath)) {
     fs.unlinkSync(legacyGeckoPath);
   }
   fs.writeFileSync(path.join(javaDir, 'WebViewSolverActivity.kt'), webViewSolverKt, 'utf8');
   fs.writeFileSync(path.join(javaDir, 'MainActivity.kt'), mainActivityKt, 'utf8');
+  fs.writeFileSync(path.join(javaDir, 'DownloadNotifier.kt'), downloadNotifierKt, 'utf8');
+
+  const drawableDir = path.join(RES_DIR, 'drawable');
+  fs.mkdirSync(drawableDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(drawableDir, 'ic_stat_paheflow.xml'),
+    `<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M19,9h-4V3H9v6H5l7,7 7,-7zM5,18v2h14v-2H5z" />
+</vector>
+`,
+    'utf8',
+  );
   console.log(
-    `[android-config] Wrote WebViewSolverActivity.kt & MainActivity.kt in ${path.relative(ROOT, javaDir)}`,
+    `[android-config] Wrote WebViewSolverActivity.kt, MainActivity.kt & DownloadNotifier.kt in ${path.relative(ROOT, javaDir)}`,
   );
 }
 
@@ -987,6 +1275,8 @@ function patchAndroidManifest() {
   let manifest = fs.readFileSync(MANIFEST_PATH, 'utf8');
   manifest = ensurePermission(manifest, 'android.permission.INTERNET');
   manifest = ensurePermission(manifest, 'android.permission.ACCESS_NETWORK_STATE');
+  // Download progress notification (Android 13+ runtime permission).
+  manifest = ensurePermission(manifest, 'android.permission.POST_NOTIFICATIONS');
   // "All files access" so the download folder can be any location the user picks.
   manifest = ensurePermission(manifest, 'android.permission.MANAGE_EXTERNAL_STORAGE');
   // Legacy storage permissions for Android 10 and below.
