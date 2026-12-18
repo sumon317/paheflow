@@ -69,6 +69,11 @@ interface AndroidStorageBridge {
 const getAndroidBridge = () =>
   (window as unknown as { AndroidBridge?: AndroidStorageBridge }).AndroidBridge;
 
+// In the Android app and the Tauri desktop shell, /api/shutdown also exits the
+// process; in the browser dev server it only stops the active jobs.
+const hasNativeShell = () =>
+  typeof window !== 'undefined' && ('AndroidBridge' in window || 'DesktopBridge' in window);
+
 export function SettingsView({
   config,
   dependencies,
@@ -661,10 +666,15 @@ export function SettingsView({
             <button
               type="button"
               onClick={() => void onShutdown()}
+              title={
+                hasNativeShell()
+                  ? 'Stop all downloads and exit the app'
+                  : 'Stop all active downloads'
+              }
               className="inline-flex items-center gap-1.5 rounded-lg border border-err/30 bg-err/5 px-3 py-1.5 text-xs font-medium text-err hover:bg-err/15"
             >
               <Power className="h-3.5 w-3.5" />
-              Stop Jobs
+              {hasNativeShell() ? 'Stop & Exit' : 'Stop Jobs'}
             </button>
           </div>
 
