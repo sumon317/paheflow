@@ -9,30 +9,33 @@
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-blue.svg?style=flat-square" alt="License: GPLv3" /></a>
-  <img src="https://img.shields.io/badge/Rust-stable-orange.svg?style=flat-square&logo=rust" alt="Rust" />
-  <img src="https://img.shields.io/badge/Platform-Android%20%7C%20Windows%20%7C%20Linux-success.svg?style=flat-square" alt="Platform" />
-  <img src="https://img.shields.io/badge/UI-React%2019%20%2B%20Vite-informational.svg?style=flat-square" alt="UI" />
+  <a href="https://sumon317.github.io/paheflow/"><strong>Website</strong></a>
+  &nbsp;&middot;&nbsp;
+  <a href="https://github.com/sumon317/paheflow/releases/latest"><strong>Download</strong></a>
+  &nbsp;&middot;&nbsp;
+  <a href="#screenshots"><strong>Screenshots</strong></a>
+  &nbsp;&middot;&nbsp;
+  <a href="#getting-started"><strong>Getting Started</strong></a>
 </p>
 
 <p align="center">
-  <a href="https://sumon317.github.io/paheflow/">
-    <img src="static/website.svg" alt="Visit the Website" height="56" />
-  </a><a href="https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/sumon317/paheflow">
-    <img src="https://raw.githubusercontent.com/ImranR98/Obtainium/main/assets/graphics/badge_obtainium.png"
-         alt="Get it on Obtainium" height="56" />
-  </a>
+  <a href="https://github.com/sumon317/paheflow/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/sumon317/paheflow/ci.yml?style=flat-square&label=CI&labelColor=14171D&logo=github"></a>
+  <a href="https://github.com/sumon317/paheflow/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/sumon317/paheflow?style=flat-square&label=release&labelColor=14171D&color=1F5BB0"></a>
+  <a href="https://github.com/sumon317/paheflow/releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/sumon317/paheflow/total?style=flat-square&label=downloads&labelColor=14171D&color=1F5BB0"></a>
+  <img alt="Android 8+" src="https://img.shields.io/badge/Android-8%2B-1E6B6B?style=flat-square&labelColor=14171D&logo=android&logoColor=white">
+  <img alt="Core: Rust + Tauri 2" src="https://img.shields.io/badge/core-Rust%20%C2%B7%20Tauri%202-DEA584?style=flat-square&labelColor=14171D&logo=rust&logoColor=white">
+  <img alt="UI: React 19 + Vite" src="https://img.shields.io/badge/UI-React%2019%20%2B%20Vite-61DAFB?style=flat-square&labelColor=14171D&logo=react&logoColor=white">
+  <a href="LICENSE"><img alt="Licence: GPL-3.0" src="https://img.shields.io/badge/license-GPL--3.0-E8EAF0?style=flat-square&labelColor=14171D"></a>
 </p>
 
 <p align="center">
-  <a href="https://sumon317.github.io/paheflow/">Website</a>
-  &nbsp;&middot;&nbsp;
-  <a href="https://github.com/sumon317/paheflow/releases/latest">Latest Release</a>
-  &nbsp;&middot;&nbsp;
-  <a href="#screenshots">Screenshots</a>
-  &nbsp;&middot;&nbsp;
-  <a href="#getting-started">Getting Started</a>
+  <a href="https://github.com/sumon317/paheflow/releases"><img src="https://raw.githubusercontent.com/machiav3lli/oandbackupx/034b226cea5c1b30eb4f6a6f313e4dadcbb0ece4/badge_github.png" alt="Get PaheFlow from GitHub" height="56"></a>
+  <a href="https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/sumon317/paheflow"><img src="https://raw.githubusercontent.com/ImranR98/Obtainium/main/assets/graphics/badge_obtainium.png" alt="Get it on Obtainium" height="56"></a>
+  <a href="https://rookieenough.github.io/Orion-Data/app/?id=paheflow"><img src="static/orion.svg" alt="Get PaheFlow on Orion Store" height="56"></a>
+  <a href="https://sumon317.github.io/paheflow/"><img src="static/website.svg" alt="Visit the Website" height="56"></a>
 </p>
+
+<p align="center"><sub>Android APK &middot; Windows installer &middot; Linux build &mdash; all on <a href="https://github.com/sumon317/paheflow/releases">GitHub Releases</a></sub></p>
 
 ---
 
