@@ -9,6 +9,7 @@ keystore.properties
 # Generated data
 cache/
 queue.json
+src-tauri/gen/
 .uv/
 .venv/
 venv/
