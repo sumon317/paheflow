@@ -2821,6 +2821,18 @@ struct RunnerHelper {
     persist_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
+struct DownloadSlotGuard {
+    active: Arc<std::sync::atomic::AtomicUsize>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for DownloadSlotGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+        self.notify.notify_waiters();
+    }
+}
+
 impl RunnerHelper {
     #[inline]
     fn bump_state_rev(&self) {
@@ -3317,7 +3329,17 @@ impl RunnerHelper {
         prev_pct: f64,
         prev_size: String,
         prefetched_next: Option<(String, EpPrefetchHandle)>,
+        download_slot: Option<Arc<std::sync::Mutex<Option<DownloadSlotGuard>>>>,
     ) -> EpisodeWorkerOutcome {
+        let on_fragments_downloaded: Option<Arc<dyn Fn() + Send + Sync>> =
+            download_slot.as_ref().map(|slot_arc| {
+                let slot_clone = slot_arc.clone();
+                Arc::new(move || {
+                    if let Ok(mut guard) = slot_clone.lock() {
+                        let _ = guard.take();
+                    }
+                }) as Arc<dyn Fn() + Send + Sync>
+            });
         let mut outcome = EpisodeWorkerOutcome::default();
         let actual_slug = &ctx.actual_slug;
         let single_ep = ctx.single_ep_mode;
@@ -3877,7 +3899,7 @@ impl RunnerHelper {
 
         let mut dl_res = ctx
             .downloader
-            .download_stream_with_context(
+            .download_stream_with_context_and_hook(
                 DownloadConfig {
                     m3u8_url: dl_url.clone(),
                     referer: Some(stream_referer.clone()),
@@ -3892,6 +3914,7 @@ impl RunnerHelper {
                 },
                 dl_manifest.clone(),
                 Some(browser_ctx.clone()),
+                on_fragments_downloaded.clone(),
             )
             .await;
 
@@ -3953,7 +3976,7 @@ impl RunnerHelper {
                 );
                 dl_res = ctx
                     .downloader
-                    .download_stream_with_context(
+                    .download_stream_with_context_and_hook(
                         DownloadConfig {
                             m3u8_url: dl_url.clone(),
                             referer: Some(stream_referer.clone()),
@@ -3968,6 +3991,7 @@ impl RunnerHelper {
                         },
                         dl_manifest.clone(),
                         Some(browser_ctx.clone()),
+                        on_fragments_downloaded.clone(),
                     )
                     .await;
                 retry_watcher.abort();
@@ -4115,7 +4139,7 @@ impl RunnerHelper {
                 ctx.downloader.refresh_pool(true);
                 dl_res = ctx
                     .downloader
-                    .download_stream_with_context(
+                    .download_stream_with_context_and_hook(
                         DownloadConfig {
                             m3u8_url: retry_url,
                             referer: Some(retry_referer),
@@ -4130,6 +4154,7 @@ impl RunnerHelper {
                         },
                         manifest_for_attempt,
                         Some(retry_browser_ctx),
+                        on_fragments_downloaded.clone(),
                     )
                     .await;
                 retry_watcher.abort();
@@ -4477,7 +4502,7 @@ impl RunnerHelper {
             anime_dir,
             app_ext_dir,
             use_app_ext_dir: Arc::new(AtomicBool::new(false)),
-            single_ep_mode: effective_concurrency == 1,
+            single_ep_mode: list_only,
             fast_skip_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         let mut failures = 0;
@@ -4486,7 +4511,7 @@ impl RunnerHelper {
         let mut prefetched_next: Option<(String, EpPrefetchHandle)> = None;
 
         if !fetch_failed {
-            if effective_concurrency <= 1 {
+            if list_only {
                 loop {
                     while self.pause.load(Ordering::Relaxed)
                         && !self.stop.load(Ordering::Relaxed)
@@ -4538,6 +4563,7 @@ impl RunnerHelper {
                             prev_pct,
                             prev_size,
                             prefetched_next.take(),
+                            None,
                         )
                         .await;
                     failures += outcome.failures;
@@ -4570,14 +4596,21 @@ impl RunnerHelper {
                     }
                 }
             } else {
-                self.log(
-                    "info",
-                    &format!(
-                        "Downloading up to {} episodes simultaneously.",
-                        effective_concurrency
-                    ),
-                )
-                .await;
+                if effective_concurrency > 1 {
+                    self.log(
+                        "info",
+                        &format!(
+                            "Downloading up to {} episodes simultaneously (pipelined remux).",
+                            effective_concurrency
+                        ),
+                    )
+                    .await;
+                }
+                let active_downloads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let slot_notify = Arc::new(tokio::sync::Notify::new());
+                // Allow up to 2 finished episodes to assemble/remux in the
+                // background while `effective_concurrency` episodes download.
+                let max_in_flight = effective_concurrency + 2;
                 let mut in_flight: tokio::task::JoinSet<EpisodeWorkerOutcome> =
                     tokio::task::JoinSet::new();
 
@@ -4597,7 +4630,10 @@ impl RunnerHelper {
                         || self.job_pause.load(Ordering::Relaxed)
                         || self.pause.load(Ordering::Relaxed);
 
-                    while !stopping && in_flight.len() < effective_concurrency {
+                    while !stopping
+                        && active_downloads.load(Ordering::Acquire) < effective_concurrency
+                        && in_flight.len() < max_in_flight
+                    {
                         let next_ep = {
                             let mut q = self.queue.lock().await;
                             if let Some(entry) = q.iter_mut().find(|e| e.slug == actual_slug) {
@@ -4620,12 +4656,28 @@ impl RunnerHelper {
                         let Some((ep_num, prev_pct, prev_size)) = next_ep else {
                             break;
                         };
+                        active_downloads.fetch_add(1, Ordering::AcqRel);
+                        let slot = Arc::new(std::sync::Mutex::new(Some(DownloadSlotGuard {
+                            active: active_downloads.clone(),
+                            notify: slot_notify.clone(),
+                        })));
                         let helper = self.clone();
                         let ctx = worker_ctx.clone();
                         in_flight.spawn(async move {
-                            helper
-                                .process_single_episode(ctx, ep_num, prev_pct, prev_size, None)
-                                .await
+                            let res = helper
+                                .process_single_episode(
+                                    ctx,
+                                    ep_num,
+                                    prev_pct,
+                                    prev_size,
+                                    None,
+                                    Some(slot.clone()),
+                                )
+                                .await;
+                            if let Ok(mut guard) = slot.lock() {
+                                let _ = guard.take();
+                            }
+                            res
                         });
                     }
 
@@ -4636,10 +4688,14 @@ impl RunnerHelper {
                         break;
                     }
 
-                    let next_res = if !stopping && in_flight.len() < effective_concurrency {
+                    let can_pipeline_more = !stopping && in_flight.len() < max_in_flight;
+                    let has_free_dl_slot =
+                        !stopping && active_downloads.load(Ordering::Acquire) < effective_concurrency;
+                    let next_res = if can_pipeline_more {
                         tokio::select! {
                             res = in_flight.join_next() => res,
-                            _ = tokio::time::sleep(Duration::from_millis(300)) => continue,
+                            _ = slot_notify.notified() => continue,
+                            _ = tokio::time::sleep(Duration::from_millis(300)), if has_free_dl_slot => continue,
                         }
                     } else {
                         in_flight.join_next().await

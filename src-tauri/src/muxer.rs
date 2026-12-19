@@ -8,10 +8,11 @@
 
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const TS_PACKET_SIZE: usize = 188;
+const IO_BUF_CAPACITY: usize = 2 * 1024 * 1024;
 const TS_SYNC_BYTE: u8 = 0x47;
 const VIDEO_TIMESCALE: u32 = 90_000;
 const MOVIE_TIMESCALE: u32 = 1_000;
@@ -138,7 +139,7 @@ pub fn remux_ts_to_mp4(
 
     let ts_file = File::open(ts_path)
         .map_err(|e| format!("Native muxer failed to open TS {:?}: {}", ts_path, e))?;
-    let mut reader = BufReader::with_capacity(512 * 1024, ts_file);
+    let mut reader = BufReader::with_capacity(IO_BUF_CAPACITY, ts_file);
 
     let mdat_tmp_path = mp4_path.with_extension("mdat.tmp");
     if mdat_tmp_path.exists() {
@@ -155,6 +156,84 @@ pub fn remux_ts_to_mp4(
     result
 }
 
+/// Streams ordered HLS `.ts` segment files (`000000.ts`, `000001.ts`, ...)
+/// directly into the native `+faststart` MP4 muxer without writing an
+/// intermediate concatenated `.ts` file to disk.
+pub fn remux_segments_to_mp4(
+    temp_dir: &Path,
+    total_segments: usize,
+    mp4_path: &Path,
+    stop_signal: &AtomicBool,
+) -> Result<(), String> {
+    if stop_signal.load(Ordering::Relaxed) {
+        return Err("Cancelled by user".to_string());
+    }
+    if total_segments == 0 {
+        return Err("No segments to remux".to_string());
+    }
+
+    let chain = SegmentChainReader::new(temp_dir, total_segments);
+    let mut reader = BufReader::with_capacity(IO_BUF_CAPACITY, chain);
+
+    let mdat_tmp_path = mp4_path.with_extension("mdat.tmp");
+    if mdat_tmp_path.exists() {
+        let _ = fs::remove_file(&mdat_tmp_path);
+    }
+
+    let result = remux_inner(&mut reader, &mdat_tmp_path, mp4_path, stop_signal);
+    if mdat_tmp_path.exists() {
+        let _ = fs::remove_file(&mdat_tmp_path);
+    }
+    if result.is_err() {
+        let _ = fs::remove_file(mp4_path);
+    }
+    result
+}
+
+struct SegmentChainReader {
+    temp_dir: PathBuf,
+    total_segments: usize,
+    next_idx: usize,
+    current: Option<File>,
+}
+
+impl SegmentChainReader {
+    fn new(temp_dir: &Path, total_segments: usize) -> Self {
+        Self {
+            temp_dir: temp_dir.to_path_buf(),
+            total_segments,
+            next_idx: 0,
+            current: None,
+        }
+    }
+}
+
+impl Read for SegmentChainReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if let Some(ref mut file) = self.current {
+                let n = file.read(buf)?;
+                if n > 0 {
+                    return Ok(n);
+                }
+                self.current = None;
+            }
+            if self.next_idx >= self.total_segments {
+                return Ok(0);
+            }
+            let seg_path = self.temp_dir.join(format!("{:06}.ts", self.next_idx));
+            self.next_idx += 1;
+            let file = File::open(&seg_path).map_err(|e| {
+                std::io::Error::new(
+                    e.kind(),
+                    format!("Missing fragment {:06}.ts: {}", self.next_idx - 1, e),
+                )
+            })?;
+            self.current = Some(file);
+        }
+    }
+}
+
 fn remux_inner<R: Read>(
     reader: &mut BufReader<R>,
     mdat_tmp_path: &Path,
@@ -167,7 +246,7 @@ fn remux_inner<R: Read>(
             mdat_tmp_path, e
         )
     })?;
-    let mut mdat_writer = BufWriter::with_capacity(512 * 1024, mdat_file);
+    let mut mdat_writer = BufWriter::with_capacity(IO_BUF_CAPACITY, mdat_file);
 
     let mut demux = TsDemuxer::new(&mut mdat_writer);
     let mut pkt = [0u8; TS_PACKET_SIZE];
@@ -286,7 +365,7 @@ fn remux_inner<R: Read>(
     // Pass 2: stream `+faststart` MP4 (`ftyp` + `moov` + `mdat`).
     let out_file = File::create(mp4_path)
         .map_err(|e| format!("Failed creating output MP4 {:?}: {}", mp4_path, e))?;
-    let mut out = BufWriter::with_capacity(512 * 1024, out_file);
+    let mut out = BufWriter::with_capacity(IO_BUF_CAPACITY, out_file);
     out.write_all(&ftyp)
         .map_err(|e| format!("Failed writing ftyp: {}", e))?;
     out.write_all(&final_moov)
@@ -309,10 +388,10 @@ fn remux_inner<R: Read>(
     }
 
     let mut mdat_in = BufReader::with_capacity(
-        512 * 1024,
+        IO_BUF_CAPACITY,
         File::open(mdat_tmp_path).map_err(|e| format!("Failed reopening temp mdat: {}", e))?,
     );
-    let mut copy_buf = vec![0u8; 512 * 1024];
+    let mut copy_buf = vec![0u8; IO_BUF_CAPACITY];
     loop {
         if stop_signal.load(Ordering::Relaxed) {
             return Err("Cancelled by user".to_string());
@@ -392,6 +471,8 @@ struct TsDemuxer<'a, W: Write> {
     audio_pid: Option<u16>,
     video_pes: PidBuffer,
     audio_pes: PidBuffer,
+    video_pes_scratch: Vec<u8>,
+    audio_pes_scratch: Vec<u8>,
     audio_carry: Vec<u8>,
     video_ts_norm: TimestampNormalizer,
     audio_ts_norm: TimestampNormalizer,
@@ -413,15 +494,23 @@ impl<'a, W: Write> TsDemuxer<'a, W> {
             pmt_pid: None,
             video_pid: None,
             audio_pid: None,
-            video_pes: PidBuffer::default(),
-            audio_pes: PidBuffer::default(),
-            audio_carry: Vec::new(),
+            video_pes: PidBuffer {
+                active: false,
+                buf: Vec::with_capacity(64 * 1024),
+            },
+            audio_pes: PidBuffer {
+                active: false,
+                buf: Vec::with_capacity(8 * 1024),
+            },
+            video_pes_scratch: Vec::with_capacity(64 * 1024),
+            audio_pes_scratch: Vec::with_capacity(8 * 1024),
+            audio_carry: Vec::with_capacity(4 * 1024),
             video_ts_norm: TimestampNormalizer::new(3750), // ~24 fps fallback step in 90 kHz ticks
             audio_ts_norm: TimestampNormalizer::new(1920), // ~21.3 ms at 48 kHz in 90 kHz ticks
             audio_sample_cursor: None,
             first_audio_pts_90k: None,
-            video_samples: Vec::new(),
-            audio_samples: Vec::new(),
+            video_samples: Vec::with_capacity(16_384),
+            audio_samples: Vec::with_capacity(32_768),
             sps_list: Vec::new(),
             pps_list: Vec::new(),
             video_dims: None,
@@ -473,9 +562,14 @@ impl<'a, W: Write> TsDemuxer<'a, W> {
 
         if Some(pid) == self.video_pid {
             if pusi {
-                if self.video_pes.active {
-                    let completed = std::mem::take(&mut self.video_pes.buf);
-                    self.flush_video_pes(&completed)?;
+                if self.video_pes.active && !self.video_pes.buf.is_empty() {
+                    let mut completed = std::mem::take(&mut self.video_pes.buf);
+                    self.video_pes.buf = std::mem::take(&mut self.video_pes_scratch);
+                    self.video_pes.buf.clear();
+                    let res = self.flush_video_pes(&completed);
+                    completed.clear();
+                    self.video_pes_scratch = completed;
+                    res?;
                 }
                 self.video_pes.active = true;
             }
@@ -484,9 +578,14 @@ impl<'a, W: Write> TsDemuxer<'a, W> {
             }
         } else if Some(pid) == self.audio_pid {
             if pusi {
-                if self.audio_pes.active {
-                    let completed = std::mem::take(&mut self.audio_pes.buf);
-                    self.flush_audio_pes(&completed)?;
+                if self.audio_pes.active && !self.audio_pes.buf.is_empty() {
+                    let mut completed = std::mem::take(&mut self.audio_pes.buf);
+                    self.audio_pes.buf = std::mem::take(&mut self.audio_pes_scratch);
+                    self.audio_pes.buf.clear();
+                    let res = self.flush_audio_pes(&completed);
+                    completed.clear();
+                    self.audio_pes_scratch = completed;
+                    res?;
                 }
                 self.audio_pes.active = true;
             }
@@ -599,9 +698,9 @@ impl<'a, W: Write> TsDemuxer<'a, W> {
         let mut sample_size: u32 = 0;
         let mut is_sync = false;
 
-        for nalu in split_annex_b(payload) {
+        for_each_annex_b_nalu(payload, |nalu| -> Result<(), String> {
             if nalu.is_empty() {
-                continue;
+                return Ok(());
             }
             let nalu_type = nalu[0] & 0x1F;
             match nalu_type {
@@ -637,7 +736,8 @@ impl<'a, W: Write> TsDemuxer<'a, W> {
                     sample_size = sample_size.saturating_add(added as u32);
                 }
             }
-        }
+            Ok(())
+        })?;
 
         if sample_size > 0 {
             self.video_samples.push(SampleMeta {
@@ -808,20 +908,23 @@ fn decode_pes_timestamp(b: &[u8]) -> u64 {
     (p32_30 << 30) | (p29_22 << 22) | (p21_15 << 15) | (p14_7 << 7) | p6_0
 }
 
-fn split_annex_b(data: &[u8]) -> Vec<&[u8]> {
-    let mut nalus = Vec::new();
+fn for_each_annex_b_nalu<'a, E, F>(data: &'a [u8], mut f: F) -> Result<(), E>
+where
+    F: FnMut(&'a [u8]) -> Result<(), E>,
+{
+    let len = data.len();
     let mut i = 0usize;
     let mut cur_start: Option<usize> = None;
 
-    while i + 2 < data.len() {
-        let sc_len = if i + 3 < data.len()
-            && data[i] == 0
-            && data[i + 1] == 0
-            && data[i + 2] == 0
-            && data[i + 3] == 1
-        {
+    while i + 2 < len {
+        // Fast skip non-zero bytes (majority of H.264 slice payloads).
+        if data[i] != 0 {
+            i += 1;
+            continue;
+        }
+        let sc_len = if i + 3 < len && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1 {
             4
-        } else if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+        } else if data[i + 1] == 0 && data[i + 2] == 1 {
             3
         } else {
             0
@@ -830,7 +933,7 @@ fn split_annex_b(data: &[u8]) -> Vec<&[u8]> {
         if sc_len > 0 {
             if let Some(start) = cur_start {
                 if start < i {
-                    nalus.push(&data[start..i]);
+                    f(&data[start..i])?;
                 }
             }
             cur_start = Some(i + sc_len);
@@ -841,10 +944,20 @@ fn split_annex_b(data: &[u8]) -> Vec<&[u8]> {
     }
 
     if let Some(start) = cur_start {
-        if start < data.len() {
-            nalus.push(&data[start..]);
+        if start < len {
+            f(&data[start..])?;
         }
     }
+    Ok(())
+}
+
+#[cfg(test)]
+fn split_annex_b(data: &[u8]) -> Vec<&[u8]> {
+    let mut nalus = Vec::new();
+    let _ = for_each_annex_b_nalu(data, |n| -> Result<(), ()> {
+        nalus.push(n);
+        Ok(())
+    });
     nalus
 }
 
@@ -2037,6 +2150,74 @@ mod tests {
             decode_out.status.success() && stderr.trim().is_empty(),
             "ffmpeg reported decode errors on native MP4: {}",
             stderr
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remux_segments_to_mp4_matches_single_file_output() {
+        let dir = std::env::temp_dir().join(format!("paheflow_seg_mux_{}", fastrand::u64(..)));
+        let seg_dir = dir.join("segs");
+        fs::create_dir_all(&seg_dir).unwrap();
+
+        let pat_sec = [
+            0x00, 0x00, 0xB0, 0x0D, 0x00, 0x01, 0xC1, 0x00, 0x00, 0x00, 0x01, 0xF0, 0x00, 0x00,
+            0x00, 0x00, 0x00,
+        ];
+        let pmt_sec = [
+            0x00, 0x02, 0xB0, 0x17, 0x00, 0x01, 0xC1, 0x00, 0x00, 0xE1, 0x00, 0xF0, 0x00, 0x1B,
+            0xE1, 0x00, 0xF0, 0x00, 0x0F, 0xE1, 0x01, 0xF0, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let sps_pps_idr = [
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x1F, 0xAC, 0xD9, 0x40, 0x50, 0x05, 0xBB,
+            0x01, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10, 0x00, 0x00, 0x03, 0x03, 0x00, 0xF1, 0x83,
+            0x19, 0x60, 0x00, 0x00, 0x00, 0x01, 0x68, 0xEE, 0x3C, 0x80, 0x00, 0x00, 0x00, 0x01,
+            0x65, 0x88, 0x84, 0x21,
+        ];
+        let p_frame = [0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x22, 0x11];
+        let adts_frame = [0xFF, 0xF1, 0x4C, 0x80, 0x01, 0x5F, 0xFC, 0xDE, 0x04, 0x00];
+        let mut ts_bytes = Vec::new();
+        ts_bytes.extend_from_slice(&make_ts_packet(0x0000, true, 0, &pat_sec));
+        ts_bytes.extend_from_slice(&make_ts_packet(0x1000, true, 0, &pmt_sec));
+        ts_bytes.extend_from_slice(&make_ts_packet(0x0100, true, 0, &encode_pes_pts_dts(93750, Some(90000), &sps_pps_idr)));
+        ts_bytes.extend_from_slice(&make_ts_packet(0x0101, true, 0, &encode_pes_pts_dts(90000, None, &adts_frame)));
+        ts_bytes.extend_from_slice(&make_ts_packet(0x0100, true, 1, &encode_pes_pts_dts(97500, Some(93750), &p_frame)));
+        ts_bytes.extend_from_slice(&make_ts_packet(0x0101, true, 1, &encode_pes_pts_dts(91920, None, &adts_frame)));
+        let single_ts = dir.join("single.ts");
+        fs::write(&single_ts, &ts_bytes).unwrap();
+
+        // Split the synthetic TS across 4 segment files at packet boundaries
+        let total_pkts = ts_bytes.len() / TS_PACKET_SIZE;
+        let num_segs = 4usize;
+        let pkts_per_seg = (total_pkts / num_segs).max(1);
+        let mut offset = 0usize;
+        let mut created = 0usize;
+        for idx in 0..num_segs {
+            let end = if idx + 1 == num_segs {
+                ts_bytes.len()
+            } else {
+                (offset + pkts_per_seg * TS_PACKET_SIZE).min(ts_bytes.len())
+            };
+            if offset < end {
+                fs::write(seg_dir.join(format!("{:06}.ts", created)), &ts_bytes[offset..end])
+                    .unwrap();
+                created += 1;
+                offset = end;
+            }
+        }
+
+        let stop = AtomicBool::new(false);
+        let mp4_from_single = dir.join("single.mp4");
+        let mp4_from_segs = dir.join("segs.mp4");
+        remux_ts_to_mp4(&single_ts, &mp4_from_single, &stop).unwrap();
+        remux_segments_to_mp4(&seg_dir, created, &mp4_from_segs, &stop).unwrap();
+
+        let bytes_single = fs::read(&mp4_from_single).unwrap();
+        let bytes_segs = fs::read(&mp4_from_segs).unwrap();
+        assert_eq!(
+            bytes_single, bytes_segs,
+            "Streaming segment remux should produce identical MP4 to concatenated TS remux"
         );
 
         let _ = fs::remove_dir_all(&dir);

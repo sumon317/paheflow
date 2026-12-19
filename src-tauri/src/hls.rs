@@ -911,7 +911,7 @@ impl HlsDownloader {
     where
         F: Fn(ProgressUpdate) + Send + Sync + 'static,
     {
-        self.download_stream_inner(config, None, None).await
+        self.download_stream_inner(config, None, None, None).await
     }
 
     /// Same as [`Self::download_stream`], but uses an already-fetched playlist
@@ -926,7 +926,7 @@ impl HlsDownloader {
     where
         F: Fn(ProgressUpdate) + Send + Sync + 'static,
     {
-        self.download_stream_inner(config, playlist_body, None)
+        self.download_stream_inner(config, playlist_body, None, None)
             .await
     }
 
@@ -942,7 +942,25 @@ impl HlsDownloader {
     where
         F: Fn(ProgressUpdate) + Send + Sync + 'static,
     {
-        self.download_stream_inner(config, playlist_body, browser_ctx)
+        self.download_stream_inner(config, playlist_body, browser_ctx, None)
+            .await
+    }
+
+    /// Same as [`Self::download_stream_with_context`], and invokes
+    /// `on_fragments_downloaded` immediately after all HLS fragments finish
+    /// downloading (before local assembly/remuxing) so the runner can pipeline
+    /// the next episode's network download while this episode remuxes.
+    pub async fn download_stream_with_context_and_hook<F>(
+        &self,
+        config: DownloadConfig<F>,
+        playlist_body: Option<String>,
+        browser_ctx: Option<BrowserFetchContext>,
+        on_fragments_downloaded: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<(), String>
+    where
+        F: Fn(ProgressUpdate) + Send + Sync + 'static,
+    {
+        self.download_stream_inner(config, playlist_body, browser_ctx, on_fragments_downloaded)
             .await
     }
 
@@ -951,6 +969,7 @@ impl HlsDownloader {
         config: DownloadConfig<F>,
         playlist_body: Option<String>,
         browser_ctx: Option<BrowserFetchContext>,
+        on_fragments_downloaded: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<(), String>
     where
         F: Fn(ProgressUpdate) + Send + Sync + 'static,
@@ -1840,58 +1859,106 @@ impl HlsDownloader {
             });
         };
 
-        emit_phase("Assembling...");
-
-        // Assemble fragments into temp_ts off the async runtime (preserving temp_dir if cancelled mid-assembly)
-        {
-            let temp_ts_blk = temp_ts.clone();
-            let temp_dir_blk = temp_dir.clone();
-            let stop_blk = stop_signal.clone();
-            tokio::task::spawn_blocking(move || {
-                assemble_segments(&temp_dir_blk, &temp_ts_blk, total_segments, &stop_blk)
-            })
-            .await
-            .map_err(|e| format!("Stream assembly task failed: {}", e))??;
+        // Notify caller that network fragment downloading is complete so the
+        // next episode can immediately start downloading while we remux locally.
+        if let Some(ref hook) = on_fragments_downloaded {
+            hook();
         }
 
-        if stop_signal.load(Ordering::Relaxed) {
-            let _ = fs::remove_file(&temp_ts);
-            return Err("Cancelled by user".to_string());
-        }
+        // Ensure final destination directory exists before muxing so we can
+        // write the remuxed MP4 directly onto the destination filesystem (when
+        // writable) and finish with an O(1) atomic rename instead of a second
+        // cross-filesystem copy.
+        let direct_mux_dst: Option<PathBuf> = if let Some(parent) = final_mp4.parent() {
+            if fs::create_dir_all(parent).is_ok() {
+                let tmp_name = format!(
+                    ".paheflow_mux_{}_{}.mp4.tmp",
+                    final_mp4
+                        .file_stem()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("ep"),
+                    fastrand::u64(..)
+                );
+                let candidate = parent.join(tmp_name);
+                // Probe writability before committing to direct destination muxing.
+                match File::create(&candidate) {
+                    Ok(_) => {
+                        let _ = fs::remove_file(&candidate);
+                        Some(candidate)
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mux_output_path = direct_mux_dst.clone().unwrap_or_else(|| target_file.clone());
 
         emit_phase("Remuxing...");
 
-        // Primary path: pure-Rust MPEG-TS -> MP4 (+faststart) muxer.
-        // Works identically on Android (no ffmpeg) and desktop without external binaries.
+        // Primary fast path: stream ordered .ts fragments directly into the
+        // pure-Rust MPEG-TS -> MP4 (+faststart) muxer without writing an
+        // intermediate concatenated .ts file.
         let native_mux_res = {
-            let src_blk = temp_ts.clone();
-            let dst_blk = target_file.clone();
+            let temp_dir_blk = temp_dir.clone();
+            let dst_blk = mux_output_path.clone();
             let stop_blk = stop_signal.clone();
             tokio::task::spawn_blocking(move || {
-                crate::muxer::remux_ts_to_mp4(&src_blk, &dst_blk, &stop_blk)
+                crate::muxer::remux_segments_to_mp4(
+                    &temp_dir_blk,
+                    total_segments,
+                    &dst_blk,
+                    &stop_blk,
+                )
             })
             .await
             .map_err(|e| format!("Native muxer task failed: {}", e))?
         };
 
         if stop_signal.load(Ordering::Relaxed) {
+            let _ = fs::remove_file(&mux_output_path);
             let _ = fs::remove_file(&temp_ts);
             let _ = fs::remove_file(&target_file);
             return Err("Cancelled by user".to_string());
         }
 
+        let mut ready_source_file = mux_output_path.clone();
         let remux_success = match native_mux_res {
             Ok(()) => true,
             Err(native_err) => {
+                let _ = fs::remove_file(&mux_output_path);
                 if native_err.contains("Cancelled") {
                     let _ = fs::remove_file(&temp_ts);
                     let _ = fs::remove_file(&target_file);
                     return Err("Cancelled by user".to_string());
                 }
                 eprintln!(
-                    "[HLS] native MP4 muxer fallback ({}), trying ffmpeg",
+                    "[HLS] native MP4 muxer fallback ({}), assembling for ffmpeg",
                     native_err
                 );
+
+                emit_phase("Assembling...");
+                {
+                    let temp_ts_blk = temp_ts.clone();
+                    let temp_dir_blk = temp_dir.clone();
+                    let stop_blk = stop_signal.clone();
+                    tokio::task::spawn_blocking(move || {
+                        assemble_segments(&temp_dir_blk, &temp_ts_blk, total_segments, &stop_blk)
+                    })
+                    .await
+                    .map_err(|e| format!("Stream assembly task failed: {}", e))??;
+                }
+
+                if stop_signal.load(Ordering::Relaxed) {
+                    let _ = fs::remove_file(&temp_ts);
+                    return Err("Cancelled by user".to_string());
+                }
+
+                emit_phase("Remuxing...");
+                ready_source_file = target_file.clone();
 
                 // Secondary fallback: remux with ffmpeg if installed, or fall back to stream copy.
                 // `.kill_on_drop(true)` ensures cancelling mid-remux terminates ffmpeg immediately.
@@ -1956,6 +2023,7 @@ impl HlsDownloader {
         };
 
         if stop_signal.load(Ordering::Relaxed) {
+            let _ = fs::remove_file(&ready_source_file);
             let _ = fs::remove_file(&temp_ts);
             let _ = fs::remove_file(&target_file);
             return Err("Cancelled by user".to_string());
@@ -1974,6 +2042,7 @@ impl HlsDownloader {
             .await
             .map_err(|e| format!("Stream assembly fallback task failed: {}", e))?
             .map_err(|e| format!("Stream assembly fallback failed: {}", e))?;
+            ready_source_file = target_file.clone();
         }
 
         // Ensure final destination directory exists before swapping
@@ -1986,10 +2055,10 @@ impl HlsDownloader {
 
         // Only swap in the finished file after stream assembly succeeds. A failed or
         // interrupted attempt therefore cannot masquerade as a completed
-        // episode on the next run. Keep temp_dir until final move succeeds so
-        // storage fallbacks can reuse cached fragments without re-downloading.
+        // episode on the next run. When `ready_source_file` is already a sibling
+        // in `final_mp4.parent()`, `fs::rename` completes in O(1) without copying.
         {
-            let src_blk = target_file.clone();
+            let src_blk = ready_source_file.clone();
             let dst_blk = final_mp4.clone();
             let stop_blk = stop_signal.clone();
             let cb_blk = progress_cb.clone();
