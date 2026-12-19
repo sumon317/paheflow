@@ -2829,7 +2829,9 @@ struct DownloadSlotGuard {
 impl Drop for DownloadSlotGuard {
     fn drop(&mut self) {
         self.active.fetch_sub(1, Ordering::AcqRel);
-        self.notify.notify_waiters();
+        // notify_one stores a permit when no waiter is registered yet, so a
+        // wakeup between the consumer's state check and its select! is not lost.
+        self.notify.notify_one();
     }
 }
 
