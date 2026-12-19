@@ -2835,6 +2835,76 @@ impl Drop for DownloadSlotGuard {
     }
 }
 
+/// One concurrent-download slot that can be released early (once the
+/// fragments are on disk, so the next episode may start downloading while this
+/// one remuxes) and re-acquired when a retry hits the network again.
+struct DownloadSlot {
+    active: Arc<std::sync::atomic::AtomicUsize>,
+    notify: Arc<tokio::sync::Notify>,
+    limit: usize,
+    guard: std::sync::Mutex<Option<DownloadSlotGuard>>,
+}
+
+impl DownloadSlot {
+    /// Wraps an already-counted slot (the caller increments `active`).
+    fn new(
+        active: Arc<std::sync::atomic::AtomicUsize>,
+        notify: Arc<tokio::sync::Notify>,
+        limit: usize,
+    ) -> Self {
+        Self {
+            guard: std::sync::Mutex::new(Some(DownloadSlotGuard {
+                active: active.clone(),
+                notify: notify.clone(),
+            })),
+            active,
+            notify,
+            limit,
+        }
+    }
+
+    fn release(&self) {
+        if let Ok(mut guard) = self.guard.lock() {
+            let _ = guard.take();
+        }
+    }
+
+    fn is_held(&self) -> bool {
+        self.guard
+            .lock()
+            .map(|guard| guard.is_some())
+            .unwrap_or(true)
+    }
+
+    /// Waits for a free slot, then holds it until the next `release`.
+    async fn acquire(&self) {
+        loop {
+            // Register interest before re-reading the counter so a release
+            // between the check and the await is not lost.
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            let cur = self.active.load(Ordering::Acquire);
+            if cur < self.limit {
+                if self
+                    .active
+                    .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    if let Ok(mut guard) = self.guard.lock() {
+                        *guard = Some(DownloadSlotGuard {
+                            active: self.active.clone(),
+                            notify: self.notify.clone(),
+                        });
+                    }
+                    return;
+                }
+                continue;
+            }
+            notified.await;
+        }
+    }
+}
+
 impl RunnerHelper {
     #[inline]
     fn bump_state_rev(&self) {
@@ -3331,15 +3401,13 @@ impl RunnerHelper {
         prev_pct: f64,
         prev_size: String,
         prefetched_next: Option<(String, EpPrefetchHandle)>,
-        download_slot: Option<Arc<std::sync::Mutex<Option<DownloadSlotGuard>>>>,
+        download_slot: Option<Arc<DownloadSlot>>,
     ) -> EpisodeWorkerOutcome {
         let on_fragments_downloaded: Option<Arc<dyn Fn() + Send + Sync>> =
             download_slot.as_ref().map(|slot_arc| {
                 let slot_clone = slot_arc.clone();
                 Arc::new(move || {
-                    if let Ok(mut guard) = slot_clone.lock() {
-                        let _ = guard.take();
-                    }
+                    slot_clone.release();
                 }) as Arc<dyn Fn() + Send + Sync>
             });
         let mut outcome = EpisodeWorkerOutcome::default();
@@ -3348,7 +3416,11 @@ impl RunnerHelper {
 
         {
             let mut st = self.state.lock().await;
-            if st.episodes.current.is_none() || single_ep {
+            // In pipelined mode several episodes overlap, so follow whichever
+            // episode started downloading last instead of pinning the first
+            // one: the progress relay only surfaces updates for
+            // `episodes.current`.
+            if st.episodes.current.as_deref() != Some(ep_num.as_str()) || single_ep {
                 st.episodes.current = Some(ep_num.clone());
                 st.progress = ProgressState {
                     percent: if prev_pct > 0.0 { Some(prev_pct) } else { None },
@@ -4138,6 +4210,22 @@ impl RunnerHelper {
                     ep_num.clone(),
                     speed_tracker.clone(),
                 );
+                // A retry re-downloads, so hold a slot again: the fragments
+                // hook released it earlier for pipelining. Bounded wait so a
+                // busy pipeline can never starve the retry forever.
+                if let Some(slot) = download_slot.as_ref() {
+                    if !slot.is_held()
+                        && tokio::time::timeout(Duration::from_secs(60), slot.acquire())
+                            .await
+                            .is_err()
+                    {
+                        self.log(
+                            "warn",
+                            "Retry proceeding without a download slot after 60s wait.",
+                        )
+                        .await;
+                    }
+                }
                 ctx.downloader.refresh_pool(true);
                 dl_res = ctx
                     .downloader
@@ -4659,10 +4747,11 @@ impl RunnerHelper {
                             break;
                         };
                         active_downloads.fetch_add(1, Ordering::AcqRel);
-                        let slot = Arc::new(std::sync::Mutex::new(Some(DownloadSlotGuard {
-                            active: active_downloads.clone(),
-                            notify: slot_notify.clone(),
-                        })));
+                        let slot = Arc::new(DownloadSlot::new(
+                            active_downloads.clone(),
+                            slot_notify.clone(),
+                            effective_concurrency,
+                        ));
                         let helper = self.clone();
                         let ctx = worker_ctx.clone();
                         in_flight.spawn(async move {
@@ -4676,9 +4765,7 @@ impl RunnerHelper {
                                     Some(slot.clone()),
                                 )
                                 .await;
-                            if let Ok(mut guard) = slot.lock() {
-                                let _ = guard.take();
-                            }
+                            slot.release();
                             res
                         });
                     }
@@ -5042,6 +5129,33 @@ fn select_best_source<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn download_slot_waits_and_reacquires_after_release() {
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let slot = Arc::new(DownloadSlot::new(active.clone(), notify.clone(), 1));
+        assert!(slot.is_held());
+
+        let waiter = {
+            let slot = slot.clone();
+            tokio::spawn(async move { slot.acquire().await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            active.load(Ordering::Acquire),
+            1,
+            "acquire must wait while the slot is held"
+        );
+
+        slot.release();
+        tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("acquire should complete after release")
+            .unwrap();
+        assert_eq!(active.load(Ordering::Acquire), 1, "slot is held again");
+        assert!(slot.is_held());
+    }
 
     /// queue_file_path() resolves through ANIMEPAHE_GUI_DATA_DIR; tests that
     /// touch it serialize on this lock (std Mutex, not tokio, is intentional).
