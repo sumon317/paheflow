@@ -465,6 +465,28 @@ fn atomic_step_up_adaptive_cap(cap: &AtomicUsize, max_workers: usize) {
     }
 }
 
+/// Removes the wrapped file when dropped, including while unwinding from a
+/// panic, so temporary mux artifacts never outlive a failed remux.
+struct TempPathGuard(Option<PathBuf>);
+
+impl TempPathGuard {
+    fn new(path: Option<PathBuf>) -> Self {
+        Self(path)
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempPathGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 enum SegmentReadError {
     Cancelled,
     SlowDrip {
@@ -1896,6 +1918,10 @@ impl HlsDownloader {
         };
 
         let mux_output_path = direct_mux_dst.clone().unwrap_or_else(|| target_file.clone());
+        // Best-effort cleanup of the destination-side temp file on every exit
+        // path (early errors, task panic, failed final replace), not just the
+        // explicit cancellation branches below.
+        let mut direct_tmp_guard = TempPathGuard::new(direct_mux_dst.clone());
 
         emit_phase("Remuxing...");
 
@@ -2090,6 +2116,7 @@ impl HlsDownloader {
             .map_err(|e| format!("Replacing output file task failed: {}", e))?
             .map_err(|e| format!("Replacing output file failed: {}", e))?;
         }
+        direct_tmp_guard.disarm();
 
         let _ = fs::remove_dir_all(&temp_dir);
         let _ = fs::remove_file(&temp_ts);

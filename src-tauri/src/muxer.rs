@@ -122,6 +122,24 @@ impl TimestampNormalizer {
     }
 }
 
+/// Removes the wrapped file when dropped, including while unwinding from a
+/// panic, so temporary mux artifacts never outlive a failed remux.
+struct RemoveOnDrop(Option<PathBuf>);
+
+impl RemoveOnDrop {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+}
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 /// Remuxes an MPEG-2 Transport Stream (`.ts`) containing H.264 video and/or
 /// AAC ADTS audio into a `+faststart` MP4 file (`ftyp` + `moov` + `mdat`).
 ///
@@ -145,11 +163,9 @@ pub fn remux_ts_to_mp4(
     if mdat_tmp_path.exists() {
         let _ = fs::remove_file(&mdat_tmp_path);
     }
+    let _mdat_guard = RemoveOnDrop::new(mdat_tmp_path.clone());
 
     let result = remux_inner(&mut reader, &mdat_tmp_path, mp4_path, stop_signal);
-    if mdat_tmp_path.exists() {
-        let _ = fs::remove_file(&mdat_tmp_path);
-    }
     if result.is_err() {
         let _ = fs::remove_file(mp4_path);
     }
@@ -175,15 +191,16 @@ pub fn remux_segments_to_mp4(
     let chain = SegmentChainReader::new(temp_dir, total_segments);
     let mut reader = BufReader::with_capacity(IO_BUF_CAPACITY, chain);
 
-    let mdat_tmp_path = mp4_path.with_extension("mdat.tmp");
+    // Keep the temporary mdat beside the cached fragments instead of the
+    // destination folder: the destination then only ever holds the final MP4,
+    // instead of a full second copy of the episode during muxing.
+    let mdat_tmp_path = temp_dir.join(".paheflow_mdat.tmp");
     if mdat_tmp_path.exists() {
         let _ = fs::remove_file(&mdat_tmp_path);
     }
+    let _mdat_guard = RemoveOnDrop::new(mdat_tmp_path.clone());
 
     let result = remux_inner(&mut reader, &mdat_tmp_path, mp4_path, stop_signal);
-    if mdat_tmp_path.exists() {
-        let _ = fs::remove_file(&mdat_tmp_path);
-    }
     if result.is_err() {
         let _ = fs::remove_file(mp4_path);
     }
