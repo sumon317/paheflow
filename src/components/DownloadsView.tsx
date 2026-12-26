@@ -15,7 +15,155 @@ import {
 import { useState } from 'react';
 import { toast } from 'sonner';
 import { isGroupResumable, isQueueResumable } from '../lib/android-notifications.ts';
-import type { JobState, LibraryFolder } from '../types.ts';
+import type { JobState, LibraryFolder, QueueEpisodeItem } from '../types.ts';
+
+function parseSpeedToBps(raw?: string | null): number {
+  if (!raw) return 0;
+  const m = raw.trim().match(/^([0-9]+(?:\.[0-9]+)?)\s*(B|KB|KiB|MB|MiB|GB|GiB)\/s$/i);
+  if (!m) return 0;
+  const val = Number.parseFloat(m[1]);
+  if (!Number.isFinite(val) || val <= 0) return 0;
+  switch (m[2].toLowerCase()) {
+    case 'gb':
+    case 'gib':
+      return val * 1024 * 1024 * 1024;
+    case 'mb':
+    case 'mib':
+      return val * 1024 * 1024;
+    case 'kb':
+    case 'kib':
+      return val * 1024;
+    default:
+      return val;
+  }
+}
+
+function formatCombinedSpeed(bps: number): string {
+  if (bps >= 1024 * 1024 * 1024) return `${(bps / (1024 * 1024 * 1024)).toFixed(2)} GB/s`;
+  if (bps >= 1024 * 1024) return `${(bps / (1024 * 1024)).toFixed(2)} MB/s`;
+  if (bps >= 1024) return `${(bps / 1024).toFixed(0)} KB/s`;
+  if (bps > 0) return `${Math.round(bps)} B/s`;
+  return '0.00 MB/s';
+}
+
+interface SpeedTierStyle {
+  isNeon: boolean;
+  color?: string;
+}
+
+function getSpeedTier(bps: number): SpeedTierStyle {
+  const mbps = bps / (1024 * 1024);
+  if (mbps > 30) return { isNeon: true };
+  if (mbps >= 25) return { isNeon: false, color: 'var(--pf-speed-6)' };
+  if (mbps >= 20) return { isNeon: false, color: 'var(--pf-speed-5)' };
+  if (mbps >= 15) return { isNeon: false, color: 'var(--pf-speed-4)' };
+  if (mbps >= 10) return { isNeon: false, color: 'var(--pf-speed-3)' };
+  if (mbps >= 5) return { isNeon: false, color: 'var(--pf-speed-2)' };
+  return { isNeon: false, color: 'var(--pf-speed-1)' };
+}
+
+interface EpisodePhaseInfo {
+  kind: 'download' | 'merge' | 'remux' | 'save' | 'done' | 'failed' | 'paused' | 'queued';
+  label: string;
+  barColor: string;
+  textColor: string;
+  barPercent: number;
+  activePulse: boolean;
+  hideLabelOnMobile: boolean;
+}
+
+function getEpisodePhase(ep: QueueEpisodeItem): EpisodePhaseInfo {
+  const status = ep.status.toLowerCase();
+  const speedLower = (ep.speed || '').toLowerCase();
+  const clampedPct = Math.min(100, Math.max(0, ep.percent));
+
+  if (status === 'done' || status === 'skipped') {
+    return {
+      kind: 'done',
+      label: ep.status,
+      barColor: 'var(--pf-ok)',
+      textColor: 'var(--pf-ok)',
+      barPercent: 100,
+      activePulse: false,
+      hideLabelOnMobile: false,
+    };
+  }
+  if (status === 'failed') {
+    return {
+      kind: 'failed',
+      label: 'Failed',
+      barColor: 'var(--pf-err)',
+      textColor: 'var(--pf-err)',
+      barPercent: clampedPct,
+      activePulse: false,
+      hideLabelOnMobile: false,
+    };
+  }
+  if (status === 'paused') {
+    return {
+      kind: 'paused',
+      label: 'Paused',
+      barColor: 'var(--pf-ink-faint)',
+      textColor: 'var(--pf-ink-muted)',
+      barPercent: clampedPct,
+      activePulse: false,
+      hideLabelOnMobile: false,
+    };
+  }
+  if (status === 'downloading') {
+    if (speedLower.includes('assembl') || speedLower.includes('merg')) {
+      return {
+        kind: 'merge',
+        label: 'Merging',
+        barColor: 'var(--pf-phase-merge)',
+        textColor: 'var(--pf-phase-merge)',
+        barPercent: Math.max(clampedPct, 100),
+        activePulse: true,
+        hideLabelOnMobile: false,
+      };
+    }
+    if (speedLower.includes('remux')) {
+      return {
+        kind: 'remux',
+        label: 'Remuxing',
+        barColor: 'var(--pf-phase-remux)',
+        textColor: 'var(--pf-phase-remux)',
+        barPercent: Math.max(clampedPct, 100),
+        activePulse: true,
+        hideLabelOnMobile: false,
+      };
+    }
+    if (speedLower.includes('sav') || speedLower.includes('final')) {
+      return {
+        kind: 'save',
+        label: speedLower.includes('final') ? 'Finalizing' : 'Saving',
+        barColor: 'var(--pf-phase-save)',
+        textColor: 'var(--pf-phase-save)',
+        barPercent: Math.max(clampedPct, 100),
+        activePulse: true,
+        hideLabelOnMobile: false,
+      };
+    }
+    return {
+      kind: 'download',
+      label: 'Downloading',
+      barColor: 'var(--pf-accent)',
+      textColor: 'var(--pf-accent)',
+      barPercent: clampedPct,
+      activePulse: false,
+      hideLabelOnMobile: true,
+    };
+  }
+  return {
+    kind: 'queued',
+    label: ep.status,
+    barColor: 'var(--pf-ink-faint)',
+    textColor: 'var(--pf-ink-muted)',
+    barPercent: clampedPct,
+    activePulse: false,
+    hideLabelOnMobile: false,
+  };
+}
 
 interface DownloadsViewProps {
   job: JobState;
@@ -69,6 +217,23 @@ export function DownloadsView({
     setExpandedFolders((prev) => ({ ...prev, [p]: !prev[p] }));
 
   const showResumeQueue = isQueueResumable(job);
+
+  const activeEpisodes = job.queue.flatMap((entry) =>
+    entry.episodeItems.filter((ep) => ep.status === 'downloading'),
+  );
+  const summedActiveBps = activeEpisodes.reduce((acc, ep) => acc + parseSpeedToBps(ep.speed), 0);
+  const totalSpeedBps =
+    summedActiveBps > 0 ? summedActiveBps : parseSpeedToBps(job.progress.speed);
+  const globalSpeedText = formatCombinedSpeed(totalSpeedBps);
+  const globalSpeedTier = getSpeedTier(totalSpeedBps);
+  const globalPercent =
+    activeEpisodes.length > 0
+      ? activeEpisodes.reduce((acc, ep) => acc + Math.min(100, Math.max(0, ep.percent)), 0) /
+        activeEpisodes.length
+      : Math.min(100, Math.max(0, job.progress.percent ?? 0));
+  const activePostPhases = activeEpisodes
+    .map((ep) => getEpisodePhase(ep))
+    .filter((p) => p.kind === 'merge' || p.kind === 'remux' || p.kind === 'save');
 
   return (
     <div className="space-y-6 pb-10">
@@ -181,24 +346,36 @@ export function DownloadsView({
         </div>
       )}
 
-      {/* Active Download Progress */}
+      {/* Global Download Throughput Bar */}
       {subTab === 'queue' && job.running && (
-        <section className="space-y-3 rounded-xl border border-border-subtle bg-surface p-5">
+        <section className="space-y-3 rounded-xl border border-border-subtle bg-surface p-4 sm:p-5">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="space-y-0.5">
-              <p className="font-display text-base font-semibold text-ink">
-                {job.anime.title || 'Active Download'}
-              </p>
-              <p className="text-xs text-ink-muted tabular-nums">
-                {job.episodes.current ? `Episode ${job.episodes.current}` : 'Preparing'}
-                {job.progress.file ? ` · ${job.progress.file}` : ''}
-                {job.progress.speed ? ` · ${job.progress.speed}` : ''}
-                {job.progress.size ? ` · ${job.progress.size}` : ''}
-              </p>
+            <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
+              <span
+                className={`font-mono text-lg font-bold tracking-tight tabular-nums ${
+                  globalSpeedTier.isNeon ? 'pf-speed-neon-text' : ''
+                }`}
+                style={globalSpeedTier.isNeon ? undefined : { color: globalSpeedTier.color }}
+              >
+                {globalSpeedText}
+              </span>
+              <span className="text-xs text-ink-muted tabular-nums">
+                {activeEpisodes.length > 0
+                  ? `${activeEpisodes.length} active download${activeEpisodes.length === 1 ? '' : 's'}`
+                  : 'Preparing'}
+                {activePostPhases.length > 0 && totalSpeedBps === 0
+                  ? ` · ${activePostPhases[0].label}`
+                  : ''}
+              </span>
             </div>
             <div className="flex items-center gap-3">
-              <span className="font-mono text-sm font-semibold text-accent tabular-nums">
-                {job.progress.percent !== null ? `${job.progress.percent.toFixed(1)}%` : '0.0%'}
+              <span
+                className={`font-mono text-sm font-semibold tabular-nums ${
+                  globalSpeedTier.isNeon ? 'pf-speed-neon-text' : ''
+                }`}
+                style={globalSpeedTier.isNeon ? undefined : { color: globalSpeedTier.color }}
+              >
+                {globalPercent.toFixed(1)}%
               </span>
               <button
                 type="button"
@@ -211,10 +388,15 @@ export function DownloadsView({
             </div>
           </div>
 
-          <div className="h-2 w-full overflow-hidden rounded-full bg-surface-elevated">
+          <div className="h-2.5 w-full overflow-hidden rounded-full bg-surface-elevated">
             <div
-              className="h-full rounded-full bg-accent transition-[width] duration-200"
-              style={{ width: `${Math.min(100, Math.max(0, job.progress.percent ?? 0))}%` }}
+              className={`h-full rounded-full transition-[width,background-color] duration-300 ${
+                globalSpeedTier.isNeon ? 'pf-speed-neon-bar' : ''
+              }`}
+              style={{
+                width: `${Math.min(100, Math.max(0, globalPercent))}%`,
+                ...(globalSpeedTier.isNeon ? {} : { backgroundColor: globalSpeedTier.color }),
+              }}
             />
           </div>
         </section>
@@ -358,31 +540,37 @@ export function DownloadsView({
                           entry.episodeItems
                             .slice(0, idx)
                             .some((prev) => prev.status === 'queued' || prev.status === 'paused');
+                        const phase = getEpisodePhase(ep);
+                        const showMobileBar =
+                          ep.status === 'downloading' ||
+                          ep.percent > 0 ||
+                          phase.kind === 'done';
                         return (
                           <div key={ep.epId} className="px-4 py-2.5 text-xs">
-                            <div className="flex flex-wrap items-center justify-between gap-3">
+                            <div className="flex items-center justify-between gap-3">
                               <div className="flex min-w-0 flex-1 items-center gap-3">
                                 <span className="w-14 shrink-0 font-mono font-medium text-ink tabular-nums">
                                   {ep.label}
                                 </span>
                                 <span
                                   className={`w-24 shrink-0 font-medium capitalize ${
-                                    ep.status === 'done' || ep.status === 'skipped'
-                                      ? 'text-ok'
-                                      : ep.status === 'failed'
-                                        ? 'text-err'
-                                        : ep.status === 'downloading'
-                                          ? 'text-accent'
-                                          : 'text-ink-muted'
+                                    phase.hideLabelOnMobile ? 'hidden sm:inline' : ''
                                   }`}
+                                  style={{ color: phase.textColor }}
                                 >
-                                  {ep.status}
+                                  {phase.label}
                                 </span>
-                                <div className="flex w-full min-w-0 flex-1 basis-full items-center gap-3 pl-[68px] sm:w-auto sm:basis-auto sm:pl-0">
+                                {/* Desktop / Landscape inline progress bar */}
+                                <div className="hidden min-w-0 flex-1 items-center gap-3 sm:flex">
                                   <div className="h-1.5 max-w-[180px] flex-1 overflow-hidden rounded-full bg-surface-elevated">
                                     <div
-                                      className="h-full bg-accent transition-[width] duration-200"
-                                      style={{ width: `${Math.min(100, Math.max(0, ep.percent))}%` }}
+                                      className={`h-full rounded-full transition-[width,background-color] duration-200 ${
+                                        phase.activePulse ? 'pf-phase-active' : ''
+                                      }`}
+                                      style={{
+                                        width: `${phase.barPercent}%`,
+                                        backgroundColor: phase.barColor,
+                                      }}
                                     />
                                   </div>
                                   <span className="font-mono text-[11px] text-ink-muted tabular-nums">
@@ -434,8 +622,28 @@ export function DownloadsView({
                                 </button>
                               </div>
                             </div>
+                            {/* Mobile portrait progress bar below episode row */}
+                            {showMobileBar && (
+                              <div className="mt-2 flex items-center gap-2.5 sm:hidden">
+                                <div className="h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-surface-elevated">
+                                  <div
+                                    className={`h-full rounded-full transition-[width,background-color] duration-200 ${
+                                      phase.activePulse ? 'pf-phase-active' : ''
+                                    }`}
+                                    style={{
+                                      width: `${phase.barPercent}%`,
+                                      backgroundColor: phase.barColor,
+                                    }}
+                                  />
+                                </div>
+                                <span className="shrink-0 font-mono text-[11px] text-ink-muted tabular-nums">
+                                  {ep.percent.toFixed(0)}%{ep.speed ? ` · ${ep.speed}` : ''}
+                                  {ep.size ? ` · ${ep.size}` : ''}
+                                </span>
+                              </div>
+                            )}
                             {ep.error && (
-                              <p className="mt-1 pl-[68px] text-[11px] text-err">{ep.error}</p>
+                              <p className="mt-1 text-[11px] text-err sm:pl-[68px]">{ep.error}</p>
                             )}
                           </div>
                         );

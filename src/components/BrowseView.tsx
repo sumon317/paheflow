@@ -667,7 +667,8 @@ export function BrowseView({
                   return (
                     <article
                       key={`${item.anime_session}-${epStr}-${item.session || ''}`}
-                      className="group overflow-hidden rounded-xl border border-border-subtle bg-surface transition-colors hover:border-border-strong"
+                      onClick={() => onSelectAnime(item.anime_session, item.anime_title)}
+                      className="group cursor-pointer overflow-hidden rounded-xl border border-border-subtle bg-surface transition-colors hover:border-border-strong"
                     >
                       <div className="relative aspect-video w-full overflow-hidden bg-surface-elevated">
                         <PosterThumb src={item.snapshot} title={item.anime_title} />
@@ -682,7 +683,10 @@ export function BrowseView({
                       <div className="space-y-2.5 p-4">
                         <button
                           type="button"
-                          onClick={() => onSelectAnime(item.anime_session, item.anime_title)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onSelectAnime(item.anime_session, item.anime_title);
+                          }}
                           className="line-clamp-1 text-left font-display text-sm font-semibold text-ink transition-colors group-hover:text-accent"
                         >
                           {item.anime_title}
@@ -693,14 +697,20 @@ export function BrowseView({
                         <div className="flex items-center gap-2 pt-1">
                           <button
                             type="button"
-                            onClick={() => onSelectAnime(item.anime_session, item.anime_title)}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onSelectAnime(item.anime_session, item.anime_title);
+                            }}
                             className="rounded-md border border-border-subtle bg-surface-elevated px-3 py-1.5 text-xs font-medium text-ink transition-colors hover:border-border-strong hover:bg-surface-hover"
                           >
                             All Episodes
                           </button>
                           <button
                             type="button"
-                            onClick={() => void toggleQueue(item.anime_session, item.anime_title)}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void toggleQueue(item.anime_session, item.anime_title);
+                            }}
                             className="rounded-md border border-border-subtle bg-surface px-3 py-1.5 text-xs font-medium text-ink-muted transition-colors hover:text-ink"
                           >
                             {queuedSlugs.has(item.anime_session) ? 'Queued' : 'Queue Series'}
