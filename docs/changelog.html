@@ -61,6 +61,22 @@
 
         <div class="faq-list">
           <details class="faq-item" open>
+            <summary>v2.1.3 &mdash; beta: Cloudflare and download performance fixes</summary>
+            <p>
+              Pre-release build. Install it for early access and report anything odd on
+              <a href="https://github.com/sumon317/paheflow/issues" target="_blank" rel="noopener noreferrer">GitHub</a>.
+            </p>
+            <ul>
+              <li>Android Cloudflare solver flushes cookies and retries settled pages automatically.</li>
+              <li>Cloudflare client hints and preferred IP family are preserved across sessions.</li>
+              <li>Latest-release pagination and metadata requests back off during Cloudflare errors.</li>
+              <li>HLS downloads use larger pools, in-place AES-128 decryption and separate disk-write concurrency.</li>
+              <li>TypeScript downloads stream HLS segments to disk instead of buffering whole episodes in RAM.</li>
+              <li>Download progress, retry slot handling and temporary mux-file cleanup are more reliable.</li>
+            </ul>
+          </details>
+
+          <details class="faq-item">
             <summary>v2.1.2 &mdash; beta: native download notifications &amp; HLS hardening</summary>
             <p>
               Pre-release build. Install it for early access and report anything odd on
