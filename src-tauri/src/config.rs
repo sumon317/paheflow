@@ -25,6 +25,10 @@ pub struct AppConfig {
     pub concurrent_episodes: usize,
     #[serde(default)]
     pub download_dir: Option<String>,
+    /// Cached IP family (0 = auto, 4 = IPv4, 6 = IPv6) that matched cf_clearance
+    /// across restarts/updates on dual-stack networks.
+    #[serde(default)]
+    pub preferred_ip_family: u8,
 }
 
 fn default_fragments() -> usize {
@@ -43,6 +47,7 @@ impl Default for AppConfig {
             concurrent_fragments: DEFAULT_FRAGMENTS,
             concurrent_episodes: DEFAULT_CONCURRENT_EPISODES,
             download_dir: None,
+            preferred_ip_family: 0,
         }
     }
 }
@@ -210,6 +215,16 @@ pub fn project_base_dir() -> PathBuf {
 
 pub fn config_path() -> PathBuf {
     data_dir().join("config.json")
+}
+
+/// Persists the winning IP family (0 = auto, 4 = IPv4, 6 = IPv6) in config.json
+/// only when it actually changes, preventing unnecessary disk writes.
+pub fn persist_preferred_ip_family(family: u8) {
+    let mut cfg = read_config();
+    if cfg.preferred_ip_family != family {
+        cfg.preferred_ip_family = family;
+        let _ = write_config(cfg);
+    }
 }
 
 pub fn clamp_fragments(val: usize) -> usize {

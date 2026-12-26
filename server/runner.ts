@@ -855,7 +855,11 @@ export class Runner extends EventEmitter {
           }
 
           this.state.progress.file = path.basename(outFile);
-          const chunks: Array<Buffer | null> = new Array(segUrls.length).fill(null);
+          const segTmpDir = path.join(
+            animeDir,
+            `.paheflow_segs_${epItem.epId.replace(/[^a-zA-Z0-9._-]/g, '_')}_${Date.now()}`,
+          );
+          fs.mkdirSync(segTmpDir, { recursive: true });
           let completedSegs = 0;
           let totalBytes = 0;
           const startedMs = Date.now();
@@ -936,7 +940,8 @@ export class Runner extends EventEmitter {
                 const decipher = crypto.createDecipheriv('aes-128-cbc', keyBuf, iv);
                 data = Buffer.concat([decipher.update(bytes), decipher.final()]);
               }
-              chunks[i] = data;
+              const segPath = path.join(segTmpDir, `${String(i).padStart(6, '0')}.ts`);
+              await fs.promises.writeFile(segPath, data);
               completedSegs++;
               totalBytes += data.length;
               const now = Date.now();
@@ -974,37 +979,74 @@ export class Runner extends EventEmitter {
             }
           };
 
-          const workers = Array.from({ length: Math.min(concurrency, segUrls.length) }, () => worker());
-          await Promise.all(workers);
-
-          if (this.cancelledEpKey === epKey) {
-            this.cancelledEpKey = null;
-            epItem.speed = '';
-            epItem.eta = '';
-            this.saveQueue();
-            this.emitState();
-            continue;
-          }
-
-          if (this.stopRequested || this.pauseRequested || this.pausedGroupSlug === entry.slug) {
-            epItem.speed = '';
-            epItem.eta = '';
-            if (epItem.status === 'downloading') {
-              epItem.status = this.pausedGroupSlug === entry.slug ? 'paused' : 'queued';
-            }
-            break;
-          }
-
           const tmpFile = `${outFile}.part`;
-          const ws = fs.createWriteStream(tmpFile);
-          for (const chunk of chunks) {
-            if (chunk) ws.write(chunk);
+          try {
+            const workers = Array.from({ length: Math.min(concurrency, segUrls.length) }, () => worker());
+            await Promise.all(workers);
+
+            if (this.cancelledEpKey === epKey) {
+              this.cancelledEpKey = null;
+              epItem.speed = '';
+              epItem.eta = '';
+              this.saveQueue();
+              this.emitState();
+              continue;
+            }
+
+            if (this.stopRequested || this.pauseRequested || this.pausedGroupSlug === entry.slug) {
+              epItem.speed = '';
+              epItem.eta = '';
+              if (epItem.status === 'downloading') {
+                epItem.status = this.pausedGroupSlug === entry.slug ? 'paused' : 'queued';
+              }
+              break;
+            }
+
+            // Stream-merge segment files directly from disk with a fixed 1 MiB buffer
+            // so peak RAM stays O(1) instead of holding the entire episode in memory.
+            const outHandle = await fs.promises.open(tmpFile, 'w');
+            const copyBuf = Buffer.allocUnsafe(1024 * 1024);
+            try {
+              for (let idx = 0; idx < segUrls.length; idx++) {
+                const segPath = path.join(segTmpDir, `${String(idx).padStart(6, '0')}.ts`);
+                let segHandle: fs.promises.FileHandle;
+                try {
+                  segHandle = await fs.promises.open(segPath, 'r');
+                } catch {
+                  continue;
+                }
+                try {
+                  while (true) {
+                    const { bytesRead } = await segHandle.read(copyBuf, 0, copyBuf.length, null);
+                    if (bytesRead <= 0) break;
+                    let offset = 0;
+                    while (offset < bytesRead) {
+                      const { bytesWritten } = await outHandle.write(copyBuf, offset, bytesRead - offset);
+                      offset += bytesWritten;
+                    }
+                  }
+                } finally {
+                  await segHandle.close();
+                }
+              }
+            } finally {
+              await outHandle.close();
+            }
+            fs.renameSync(tmpFile, outFile);
+          } finally {
+            try {
+              fs.rmSync(segTmpDir, { recursive: true, force: true });
+            } catch {
+              // ignore cleanup errors
+            }
+            if (fs.existsSync(tmpFile) && !fs.existsSync(outFile)) {
+              try {
+                fs.unlinkSync(tmpFile);
+              } catch {
+                // ignore cleanup errors
+              }
+            }
           }
-          await new Promise<void>((resolve, reject) => {
-            ws.end(() => resolve());
-            ws.on('error', reject);
-          });
-          fs.renameSync(tmpFile, outFile);
 
           const finalBytes = (() => {
             try {
