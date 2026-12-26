@@ -557,16 +557,28 @@ pub async fn latest_releases(
         if lp > 1 {
             let target_pages: Vec<u32> = (2..=lp.min(MAX_PAGES)).collect();
             for p in target_pages {
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                 let u = format!("{}?m=airing&page={}", API_URL, p);
-                if let Ok(page_json) = client.fetch_json(&u, None, cfg).await {
-                    if let Some(data) = page_json.get("data").and_then(|d| d.as_array()) {
-                        for it in data {
-                            if let Some(item) = parse_latest_release_item_with_pref(it, pref_res) {
-                                all_items.push(item);
+                match client.fetch_json(&u, None, cfg).await {
+                    Ok(page_json) => {
+                        if let Some(data) = page_json.get("data").and_then(|d| d.as_array()) {
+                            for it in data {
+                                if let Some(item) =
+                                    parse_latest_release_item_with_pref(it, pref_res)
+                                {
+                                    all_items.push(item);
+                                }
                             }
                         }
                     }
+                    Err(e)
+                        if crate::client::is_cloudflare_error(&e)
+                            || e.contains("429")
+                            || e.contains("1015") =>
+                    {
+                        break;
+                    }
+                    Err(_) => {}
                 }
             }
         }
@@ -640,14 +652,20 @@ pub async fn enrich_latest_item_meta(
     let capped: Vec<LatestMetaQuery> = queries
         .into_iter()
         .filter(|q| !q.slug.trim().is_empty() && !q.session.trim().is_empty())
-        .take(20)
+        .take(12)
         .collect();
+
+    let cf_tripped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     stream::iter(capped)
         .map(|q| {
             let client = client.clone();
             let cfg = cfg.clone();
+            let cf_tripped = cf_tripped.clone();
             async move {
+                if cf_tripped.load(std::sync::atomic::Ordering::Relaxed) {
+                    return None;
+                }
                 let ep_val = q
                     .episode
                     .trim()
@@ -660,7 +678,15 @@ pub async fn enrich_latest_item_meta(
                 .await
                 {
                     Ok(o) => o,
-                    Err(_) => return None,
+                    Err(e) => {
+                        if crate::client::is_cloudflare_error(&e)
+                            || e.contains("429")
+                            || e.contains("1015")
+                        {
+                            cf_tripped.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        return None;
+                    }
                 };
                 let (has_sub, has_dub) = audio_flags_from_list(&opts.audios, false);
                 let filesize = pick_preferred_filesize(&opts.resolutions, &opts.filesizes, "");
@@ -677,7 +703,7 @@ pub async fn enrich_latest_item_meta(
                 })
             }
         })
-        .buffer_unordered(3)
+        .buffer_unordered(2)
         .filter_map(|x| async move { x })
         .collect()
         .await

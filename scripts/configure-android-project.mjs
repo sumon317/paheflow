@@ -528,6 +528,10 @@ class WebViewSolverActivity : AppCompatActivity() {
     private var lastFailedCookie: String = ""
     private var lastFailedAt: Long = 0L
     private var lastFailedHard: Boolean = false
+    private var pollTicks: Int = 0
+    private var autoReloadCount: Int = 0
+    private var lastAutoReloadAt: Long = 0L
+    private var pendingReloadRunnable: Runnable? = null
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -683,6 +687,8 @@ class WebViewSolverActivity : AppCompatActivity() {
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
+                pendingReloadRunnable?.let { handler.removeCallbacks(it) }
+                pendingReloadRunnable = null
                 recordObservedUrl(url)
                 checkForClearance(url)
             }
@@ -704,7 +710,14 @@ class WebViewSolverActivity : AppCompatActivity() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 recordObservedUrl(url)
+                try {
+                    CookieManager.getInstance().flush()
+                } catch (_err: Throwable) {
+                }
                 checkForClearance(url)
+                if (!synced.get()) {
+                    scheduleAutoReloadIfSettled(url)
+                }
             }
 
             override fun shouldInterceptRequest(
@@ -834,15 +847,60 @@ class WebViewSolverActivity : AppCompatActivity() {
 
     private fun startCookiePoller() {
         pollRunnable?.let { handler.removeCallbacks(it) }
+        pollTicks = 0
         val task = object : Runnable {
             override fun run() {
                 if (synced.get() || isFinishing || isDestroyed) return
+                pollTicks += 1
+                if (pollTicks % 4 == 0) {
+                    try {
+                        CookieManager.getInstance().flush()
+                    } catch (_err: Throwable) {
+                    }
+                }
                 checkForClearance(webView.url)
                 handler.postDelayed(this, 300L)
             }
         }
         pollRunnable = task
         handler.postDelayed(task, 400L)
+    }
+
+    private fun scheduleAutoReloadIfSettled(url: String?) {
+        if (!sessionReady.get() || synced.get() || isFinishing || isDestroyed) return
+        val current = url ?: webView.url ?: return
+        if (!current.contains("animepahe", ignoreCase = true)) return
+        if (autoReloadCount >= 3) return
+        val now = System.currentTimeMillis()
+        if (now - lastAutoReloadAt < 2500L) return
+
+        webView.evaluateJavascript(
+            "(function(){var t=(document.title||'').toLowerCase();var b=(document.body&&document.body.innerText||'').slice(0,400).toLowerCase();var isChl=t.indexOf('just a moment')!==-1||t.indexOf('attention required')!==-1||b.indexOf('checking your browser')!==-1||b.indexOf('verify you are human')!==-1;return isChl?'challenge':'settled';})()"
+        ) { raw ->
+            if (synced.get() || isFinishing || isDestroyed) return@evaluateJavascript
+            val state = (raw ?: "").trim().trim('"')
+            if (state != "settled") return@evaluateJavascript
+
+            // Page already passed the Cloudflare challenge UI; flush CookieManager and
+            // check once more, then auto-reload once if WebView still hasn't exposed cf_clearance.
+            pendingReloadRunnable?.let { handler.removeCallbacks(it) }
+            val r = Runnable {
+                if (synced.get() || isFinishing || isDestroyed) return@Runnable
+                try {
+                    CookieManager.getInstance().flush()
+                } catch (_err: Throwable) {
+                }
+                checkForClearance(webView.url)
+                if (!synced.get() && autoReloadCount < 3) {
+                    autoReloadCount += 1
+                    lastAutoReloadAt = System.currentTimeMillis()
+                    statusView.text = "Syncing Cloudflare clearance (auto-reloading…)"
+                    webView.loadUrl(TARGET_URL)
+                }
+            }
+            pendingReloadRunnable = r
+            handler.postDelayed(r, 900L)
+        }
     }
 
     private fun syncAndFinish(cf: String, ua: String) {
@@ -860,39 +918,54 @@ class WebViewSolverActivity : AppCompatActivity() {
             return
         }
 
+        injectWebViewStatusCheck(0, cf, ua)
+    }
+
+    private fun injectWebViewStatusCheck(attempt: Int, cf: String, ua: String) {
         runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
             webView.evaluateJavascript(
                 "(function(){window.__pfStatus=-2;fetch('https://animepahe.pw/api?m=search&q=test',{credentials:'include'}).then(function(r){window.__pfStatus=r.status;}).catch(function(){window.__pfStatus=-1;});return 0;})()"
             ) { _ ->
-                readWebViewStatus(0, cf, ua)
+                readWebViewStatus(attempt, cf, ua)
             }
         }
     }
 
     private fun readWebViewStatus(attempt: Int, cf: String, ua: String) {
         handler.postDelayed({
+            if (isFinishing || isDestroyed) return@postDelayed
             webView.evaluateJavascript(
-                "(function(){var s=window.__pfStatus;return (typeof s==='number')?s:-2;})()"
+                "(function(){if(typeof window.__pfStatus==='undefined')return -3;var s=window.__pfStatus;return (typeof s==='number')?s:-2;})()"
             ) { raw ->
-                val wvStatus = (raw ?: "").trim().trim('"').toIntOrNull() ?: -2
-                if (wvStatus == -2 && attempt < 8) {
-                    // Page navigated or fetch still in flight - keep waiting.
+                val wvStatus = (raw ?: "").trim().trim('"').toIntOrNull() ?: -3
+                if (wvStatus == -3 && attempt < 8) {
+                    // Challenge redirect navigated the page and cleared window.__pfStatus;
+                    // re-inject the check immediately on the settled document.
+                    injectWebViewStatusCheck(attempt + 1, cf, ua)
+                } else if (wvStatus == -2 && attempt < 8) {
+                    // Fetch still in flight - keep waiting.
                     readWebViewStatus(attempt + 1, cf, ua)
                 } else if (wvStatus in 200..299) {
                     persistClearance(cf, ua, wvStatus)
                 } else {
                     lastFailedCookie = cf
                     lastFailedAt = System.currentTimeMillis()
-                    lastFailedHard = wvStatus != -2
+                    lastFailedHard = wvStatus != -2 && wvStatus != -3
                     synced.set(false)
-                    statusView.text = if (wvStatus == -2) {
+                    statusView.text = if (wvStatus == -2 || wvStatus == -3) {
                         "Page still settling - retrying verification…"
                     } else {
                         "Cloudflare API still returned $wvStatus - waiting for a fresh clearance…"
                     }
+                    if ((wvStatus == -2 || wvStatus == -3) && autoReloadCount < 3) {
+                        autoReloadCount += 1
+                        lastAutoReloadAt = System.currentTimeMillis()
+                        webView.loadUrl(TARGET_URL)
+                    }
                 }
             }
-        }, 700L)
+        }, 550L)
     }
 
     private fun persistClearance(cf: String, ua: String, wvStatus: Int) {
@@ -963,6 +1036,7 @@ class WebViewSolverActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         pollRunnable?.let { handler.removeCallbacks(it) }
+        pendingReloadRunnable?.let { handler.removeCallbacks(it) }
         pollRunnable = null
         try {
             webView.stopLoading()

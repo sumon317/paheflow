@@ -171,14 +171,18 @@ fn apply_hls_headers(
 }
 
 #[cfg(not(target_os = "android"))]
-const HLS_HTTP_POOL_SIZE: usize = 16;
+const HLS_HTTP_POOL_SIZE: usize = 32;
 #[cfg(target_os = "android")]
 const HLS_HTTP_POOL_SIZE: usize = 8;
 const GLOBAL_SEGMENT_CONCURRENCY: usize = 64;
-const POOL_REFRESH_EPISODES: usize = 3;
-const POOL_REFRESH_BYTES: u64 = 400 * 1024 * 1024;
+#[cfg(not(target_os = "android"))]
+const DISK_WRITE_CONCURRENCY: usize = 16;
+#[cfg(target_os = "android")]
+const DISK_WRITE_CONCURRENCY: usize = 8;
+const POOL_REFRESH_EPISODES: usize = 10;
+const POOL_REFRESH_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const POOL_REFRESH_COOLDOWN: Duration = Duration::from_secs(15);
-const PROACTIVE_REFRESH_COOLDOWN: Duration = Duration::from_secs(3);
+const PROACTIVE_REFRESH_COOLDOWN: Duration = Duration::from_secs(5);
 const SLOT_REPLACE_COOLDOWN: Duration = Duration::from_secs(5);
 const SEGMENT_TOTAL_TIMEOUT: Duration = Duration::from_secs(60);
 const SEGMENT_READ_TIMEOUT: Duration = Duration::from_secs(15);
@@ -189,7 +193,7 @@ const BROWSER_FALLBACK_PROBE_INTERVAL: usize = 32;
 #[cfg(target_os = "android")]
 const BROWSER_FALLBACK_CONCURRENCY: usize = 6;
 #[cfg(not(target_os = "android"))]
-const BROWSER_FALLBACK_CONCURRENCY: usize = 8;
+const BROWSER_FALLBACK_CONCURRENCY: usize = 16;
 
 /// Computes the deterministic 16-hex-char cache stem used under
 /// `<cache_dir>/fragments/` for a given `cache_key` (or `dest_path`).
@@ -351,7 +355,7 @@ async fn fetch_segment_via_browser(
         return Err("Empty fragment response from browser fallback".to_string());
     }
     if let (Some(key), Some(iv)) = (seg_key_bytes, seg_iv) {
-        decrypt_aes128_cbc(&bytes, key, iv)
+        decrypt_aes128_cbc_in_place(bytes, key, iv)
             .map_err(|e| format!("Decrypt failed (corrupt/truncated fragment): {}", e))
     } else {
         Ok(bytes)
@@ -367,11 +371,17 @@ fn build_hls_client(ua: &str, resolver: Arc<crate::dns::SmartDnsResolver>) -> re
         .dns_resolver(resolver)
         .tcp_nodelay(true)
         .http2_adaptive_window(true)
-        .http2_initial_stream_window_size(2 * 1024 * 1024)
-        .http2_initial_connection_window_size(8 * 1024 * 1024)
+        .http2_initial_stream_window_size(1024 * 1024)
+        .http2_initial_connection_window_size(4 * 1024 * 1024)
         .http2_keep_alive_interval(Some(Duration::from_secs(15)))
         .http2_keep_alive_timeout(Duration::from_secs(10))
-        .pool_max_idle_per_host(if HLS_HTTP_POOL_SIZE >= 16 { 4 } else { 8 })
+        .pool_max_idle_per_host(if HLS_HTTP_POOL_SIZE >= 32 {
+            2
+        } else if HLS_HTTP_POOL_SIZE >= 16 {
+            4
+        } else {
+            8
+        })
         .timeout(SEGMENT_TOTAL_TIMEOUT)
         .read_timeout(SEGMENT_READ_TIMEOUT)
         .connect_timeout(SEGMENT_CONNECT_TIMEOUT)
@@ -746,6 +756,7 @@ pub struct HlsDownloader {
     pool: Arc<HlsClientPool>,
     global_seg_sem: Arc<Semaphore>,
     browser_fallback_sem: Arc<Semaphore>,
+    disk_write_sem: Arc<Semaphore>,
 }
 
 impl Default for HlsDownloader {
@@ -764,6 +775,7 @@ impl HlsDownloader {
             pool: Arc::new(HlsClientPool::new(ua)),
             global_seg_sem: Arc::new(Semaphore::new(GLOBAL_SEGMENT_CONCURRENCY)),
             browser_fallback_sem: Arc::new(Semaphore::new(BROWSER_FALLBACK_CONCURRENCY)),
+            disk_write_sem: Arc::new(Semaphore::new(DISK_WRITE_CONCURRENCY)),
         }
     }
 
@@ -1283,6 +1295,7 @@ impl HlsDownloader {
             let pool = self.pool.clone();
             let global_sem = self.global_seg_sem.clone();
             let browser_sem = self.browser_fallback_sem.clone();
+            let dw_sem = self.disk_write_sem.clone();
             let referer_str = referer.map(|s| s.to_string());
             let browser_for_seg = browser_ctx.clone();
             let use_browser = use_browser_segments.clone();
@@ -1461,7 +1474,7 @@ impl HlsDownloader {
                                             } else if let (Some(ref key), Some(ref iv)) =
                                                 (&seg_key_bytes, &seg_iv)
                                             {
-                                                match decrypt_aes128_cbc(&bytes, key, iv) {
+                                                match decrypt_aes128_cbc_in_place(bytes, key, iv) {
                                                     Ok(dec) => {
                                                         direct_403.store(0, Ordering::Relaxed);
                                                         if use_browser.load(Ordering::Relaxed) {
@@ -1668,8 +1681,16 @@ impl HlsDownloader {
                         format!("Fragment {} failed after retries: {}", idx, last_err)
                     })?;
 
+                    // Release network concurrency permit before blocking disk I/O so
+                    // slow filesystem/AV flushes never stall active downloads.
+                    drop(_global_permit);
+
                     let byte_len = payload.len() as u64;
                     let seg_path_write = seg_path.clone();
+                    let _disk_permit = dw_sem
+                        .acquire()
+                        .await
+                        .map_err(|_| "Disk write semaphore closed".to_string())?;
                     tokio::task::spawn_blocking(move || -> Result<(), String> {
                         let tmp_seg = seg_path_write.with_extension("ts.tmp");
                         fs::write(&tmp_seg, &payload)
@@ -1685,8 +1706,7 @@ impl HlsDownloader {
                     })
                     .await
                     .map_err(|e| format!("Fragment {} write task failed: {}", idx, e))??;
-
-                    drop(_global_permit);
+                    drop(_disk_permit);
 
                     pool.record_bytes(byte_len);
                     let total_bytes = total_acc.fetch_add(byte_len, Ordering::Relaxed) + byte_len;
@@ -2321,29 +2341,40 @@ fn safe_replace_file_with_progress(
     Ok(())
 }
 
-/// Decrypts an AES-128-CBC PKCS7-padded segment buffer.
+/// Decrypts an AES-128-CBC PKCS7-padded segment buffer **in place**, eliminating
+/// both the input and output copies (reducing peak per-segment RAM from 3x to 1x).
 #[allow(clippy::manual_is_multiple_of)] // Keep compatibility with older Rust toolchains.
-pub fn decrypt_aes128_cbc(data: &[u8], key: &[u8], iv: &[u8; 16]) -> Result<Vec<u8>, String> {
+pub fn decrypt_aes128_cbc_in_place(
+    mut buf: Vec<u8>,
+    key: &[u8],
+    iv: &[u8; 16],
+) -> Result<Vec<u8>, String> {
     use aes::Aes128;
     use cbc::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
 
     if key.len() != 16 {
         return Err("AES-128 key must be exactly 16 bytes".to_string());
     }
-    if data.is_empty() || data.len() % 16 != 0 {
+    if buf.is_empty() || buf.len() % 16 != 0 {
         return Err(format!(
             "Encrypted data length ({}) is not a multiple of 16",
-            data.len()
+            buf.len()
         ));
     }
 
     let dec = cbc::Decryptor::<Aes128>::new_from_slices(key, iv)
         .map_err(|e| format!("Cipher init error: {}", e))?;
-    let mut buf = data.to_vec();
-    let pt = dec
+    let pt_len = dec
         .decrypt_padded_mut::<Pkcs7>(&mut buf)
-        .map_err(|e| format!("AES decryption/unpadding error: {}", e))?;
-    Ok(pt.to_vec())
+        .map_err(|e| format!("AES decryption/unpadding error: {}", e))?
+        .len();
+    buf.truncate(pt_len);
+    Ok(buf)
+}
+
+/// Decrypts an AES-128-CBC PKCS7-padded segment buffer.
+pub fn decrypt_aes128_cbc(data: &[u8], key: &[u8], iv: &[u8; 16]) -> Result<Vec<u8>, String> {
+    decrypt_aes128_cbc_in_place(data.to_vec(), key, iv)
 }
 
 /// Parses key/value attributes from an HLS tag (e.g. #EXT-X-KEY).
@@ -3159,8 +3190,9 @@ seg2.ts
         assert_eq!(dl.pool_generation(), 0);
 
         // Under threshold: no proactive rotation yet
-        dl.pool.on_episode_finish();
-        dl.pool.on_episode_finish();
+        for _ in 0..POOL_REFRESH_EPISODES.saturating_sub(1) {
+            dl.pool.on_episode_finish();
+        }
         assert!(!dl.pool.on_episode_start());
         assert_eq!(dl.pool_generation(), 0);
 

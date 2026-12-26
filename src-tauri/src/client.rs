@@ -178,6 +178,34 @@ pub(crate) fn impersonate_profile_for_ua(ua: &str) -> &'static str {
     }
 }
 
+/// Keeps `sec-ch-ua*` headers consistent with an explicit Chromium `-A` User-Agent
+/// so `--impersonate chrome145` never sends contradictory Client-Hints versions to Cloudflare.
+#[cfg(not(target_os = "android"))]
+fn apply_chrome_ch_headers_to_cmd(cmd: &mut Command, ua: &str) {
+    if let Some(major) = extract_chrome_major(ua) {
+        let sec_ch_ua = format!(
+            r#"sec-ch-ua: "Not A(Brand";v="99", "Google Chrome";v="{0}", "Chromium";v="{0}""#,
+            major
+        );
+        let is_mobile = if ua.contains("Mobile") { "?1" } else { "?0" };
+        let platform = if ua.contains("Android") {
+            r#""Android""#
+        } else if ua.contains("Windows") {
+            r#""Windows""#
+        } else if ua.contains("Mac OS") {
+            r#""macOS""#
+        } else {
+            r#""Linux""#
+        };
+        cmd.arg("-H")
+            .arg(sec_ch_ua)
+            .arg("-H")
+            .arg(format!("sec-ch-ua-mobile: {}", is_mobile))
+            .arg("-H")
+            .arg(format!("sec-ch-ua-platform: {}", platform));
+    }
+}
+
 #[derive(Clone)]
 pub struct HttpClient {
     last_request: Arc<AtomicU64>,
@@ -238,7 +266,9 @@ impl HttpClient {
             http_v4,
             #[cfg(target_os = "android")]
             http_v6,
-            preferred_ip_family: Arc::new(AtomicU8::new(0)),
+            preferred_ip_family: Arc::new(AtomicU8::new(
+                crate::config::read_config().preferred_ip_family,
+            )),
         }
     }
 
@@ -248,6 +278,7 @@ impl HttpClient {
 
     pub fn reset_cf_session_hints(&self) {
         self.preferred_ip_family.store(0, Ordering::Relaxed);
+        crate::config::persist_preferred_ip_family(0);
     }
 
     /// Locate a Cloudflare-capable HTTP client. Bundled `curl-impersonate` is
@@ -411,7 +442,10 @@ impl HttpClient {
                 {
                     Ok(body) => {
                         if ip_mode == 4 || ip_mode == 6 {
-                            self.preferred_ip_family.store(ip_mode, Ordering::Relaxed);
+                            if self.preferred_ip_family.swap(ip_mode, Ordering::Relaxed) != ip_mode
+                            {
+                                crate::config::persist_preferred_ip_family(ip_mode);
+                            }
                         }
                         return Ok(body);
                     }
@@ -522,7 +556,11 @@ impl HttpClient {
                     }
 
                     if !cfg.ua.trim().is_empty() {
-                        cmd.arg("-A").arg(cfg.ua.trim());
+                        let ua_trimmed = cfg.ua.trim();
+                        cmd.arg("-A").arg(ua_trimmed);
+                        if is_impersonate {
+                            apply_chrome_ch_headers_to_cmd(&mut cmd, ua_trimmed);
+                        }
                     }
 
                     let effective_ref = referer.or(if is_animepahe {
@@ -638,7 +676,11 @@ impl HttpClient {
 
                             if output.status.success() && http_ok {
                                 if ip_mode == 4 || ip_mode == 6 {
-                                    self.preferred_ip_family.store(ip_mode, Ordering::Relaxed);
+                                    if self.preferred_ip_family.swap(ip_mode, Ordering::Relaxed)
+                                        != ip_mode
+                                    {
+                                        crate::config::persist_preferred_ip_family(ip_mode);
+                                    }
                                 }
                                 return Ok(stdout_str);
                             } else {
@@ -745,7 +787,11 @@ impl HttpClient {
                 }
 
                 if !cfg.ua.trim().is_empty() {
-                    cmd.arg("-A").arg(cfg.ua.trim());
+                    let ua_trimmed = cfg.ua.trim();
+                    cmd.arg("-A").arg(ua_trimmed);
+                    if bin_lower.contains("impersonate") {
+                        apply_chrome_ch_headers_to_cmd(&mut cmd, ua_trimmed);
+                    }
                 }
 
                 if let Some(ref_url) = referer.filter(|r| !r.is_empty()) {
