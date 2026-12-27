@@ -4,13 +4,30 @@
 //! `android_webview_fetch_bytes`) and a post-download hook for `hls.rs` when
 //! building the Tauri Android shared library (`aarch64-linux-android`, etc.).
 
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-fn build_android_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|e| format!("Failed creating Android HTTP client: {e}"))
+static SHARED_ANDROID_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn shared_android_client() -> reqwest::Client {
+    SHARED_ANDROID_CLIENT
+        .get_or_init(|| {
+            let resolver = Arc::new(crate::dns::SmartDnsResolver::new());
+            reqwest::Client::builder()
+                .dns_resolver(resolver)
+                .tcp_nodelay(true)
+                .http2_adaptive_window(true)
+                .http2_initial_stream_window_size(2 * 1024 * 1024)
+                .http2_initial_connection_window_size(8 * 1024 * 1024)
+                .pool_max_idle_per_host(12)
+                .pool_idle_timeout(Duration::from_secs(30))
+                .tcp_keepalive(Duration::from_secs(20))
+                .connect_timeout(Duration::from_secs(12))
+                .timeout(Duration::from_secs(30))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
+        .clone()
 }
 
 fn format_cookie_header(cf_cookie: &str) -> String {
@@ -23,7 +40,7 @@ pub async fn android_webview_fetch(
     cf_cookie: &str,
     ua: &str,
 ) -> Result<String, String> {
-    let client = build_android_client()?;
+    let client = shared_android_client();
     let mut req = client.get(url);
 
     let effective_ua = if ua.trim().is_empty() {
@@ -101,7 +118,7 @@ pub async fn android_webview_fetch_bytes(
     cf_cookie: &str,
     ua: &str,
 ) -> Result<Vec<u8>, String> {
-    let client = build_android_client()?;
+    let client = shared_android_client();
     let mut req = client.get(url).header(reqwest::header::ACCEPT, "*/*");
 
     if !ua.trim().is_empty() {

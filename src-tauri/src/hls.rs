@@ -173,7 +173,7 @@ fn apply_hls_headers(
 #[cfg(not(target_os = "android"))]
 const HLS_HTTP_POOL_SIZE: usize = 32;
 #[cfg(target_os = "android")]
-const HLS_HTTP_POOL_SIZE: usize = 8;
+const HLS_HTTP_POOL_SIZE: usize = 24;
 const GLOBAL_SEGMENT_CONCURRENCY: usize = 64;
 #[cfg(not(target_os = "android"))]
 const DISK_WRITE_CONCURRENCY: usize = 16;
@@ -191,7 +191,7 @@ const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const DIRECT_403_FALLBACK_THRESHOLD: usize = 3;
 const BROWSER_FALLBACK_PROBE_INTERVAL: usize = 32;
 #[cfg(target_os = "android")]
-const BROWSER_FALLBACK_CONCURRENCY: usize = 6;
+const BROWSER_FALLBACK_CONCURRENCY: usize = 12;
 #[cfg(not(target_os = "android"))]
 const BROWSER_FALLBACK_CONCURRENCY: usize = 16;
 
@@ -371,8 +371,8 @@ fn build_hls_client(ua: &str, resolver: Arc<crate::dns::SmartDnsResolver>) -> re
         .dns_resolver(resolver)
         .tcp_nodelay(true)
         .http2_adaptive_window(true)
-        .http2_initial_stream_window_size(1024 * 1024)
-        .http2_initial_connection_window_size(4 * 1024 * 1024)
+        .http2_initial_stream_window_size(2 * 1024 * 1024)
+        .http2_initial_connection_window_size(8 * 1024 * 1024)
         .http2_keep_alive_interval(Some(Duration::from_secs(15)))
         .http2_keep_alive_timeout(Duration::from_secs(10))
         .pool_max_idle_per_host(if HLS_HTTP_POOL_SIZE >= 32 {
@@ -576,6 +576,7 @@ struct HlsClientPool {
     episodes_since_refresh: AtomicUsize,
     peak_bps: AtomicU64,
     rate_limit_until_ms: AtomicU64,
+    next_episode_slot_offset: AtomicUsize,
     slow_events_window: Mutex<(Instant, usize)>,
 }
 
@@ -599,6 +600,7 @@ impl HlsClientPool {
             episodes_since_refresh: AtomicUsize::new(0),
             peak_bps: AtomicU64::new(0),
             rate_limit_until_ms: AtomicU64::new(0),
+            next_episode_slot_offset: AtomicUsize::new(0),
             slow_events_window: Mutex::new((now, 0)),
         }
     }
@@ -606,6 +608,11 @@ impl HlsClientPool {
     fn client_for(&self, idx: usize) -> reqwest::Client {
         let guard = self.clients.read().unwrap_or_else(|e| e.into_inner());
         guard[idx % guard.len()].clone()
+    }
+
+    fn allocate_episode_slot_offset(&self, worker_count: usize) -> usize {
+        self.next_episode_slot_offset
+            .fetch_add(worker_count.max(1), Ordering::Relaxed)
     }
 
     fn generation(&self) -> u64 {
@@ -1286,6 +1293,71 @@ impl HlsDownloader {
         let adaptive_step_down_ms = Arc::new(AtomicU64::new(0));
         let clean_fast_streak = Arc::new(AtomicUsize::new(0));
         let collapse_since: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+        let ep_slot_offset = self.pool.allocate_episode_slot_offset(worker_count);
+
+        // Decouple segment disk writes from network workers via a bounded channel
+        // so workers immediately fetch the next fragment instead of blocking on
+        // flash/FUSE fs::write + fs::rename, while keeping buffered RAM strictly bounded.
+        let (write_tx, mut write_rx) =
+            tokio::sync::mpsc::channel::<(usize, PathBuf, Vec<u8>)>(DISK_WRITE_CONCURRENCY * 2);
+        let writer_dw_sem = self.disk_write_sem.clone();
+        let writer_stop = stop_signal.clone();
+        let writer_task: tokio::task::JoinHandle<Result<(), String>> = tokio::spawn(async move {
+            let mut active_writes: JoinSet<Result<(), String>> = JoinSet::new();
+            while let Some((idx, seg_path_write, payload)) = write_rx.recv().await {
+                if writer_stop.load(Ordering::Relaxed) {
+                    active_writes.abort_all();
+                    return Err("Cancelled by user".to_string());
+                }
+                while let Some(res) = active_writes.try_join_next() {
+                    match res {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            active_writes.abort_all();
+                            return Err(e);
+                        }
+                        Err(e) => {
+                            active_writes.abort_all();
+                            return Err(format!("Fragment write task failed: {}", e));
+                        }
+                    }
+                }
+                let permit = writer_dw_sem
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| "Disk write semaphore closed".to_string())?;
+                active_writes.spawn_blocking(move || -> Result<(), String> {
+                    let _permit = permit;
+                    let tmp_seg = seg_path_write.with_extension("ts.tmp");
+                    fs::write(&tmp_seg, &payload)
+                        .map_err(|e| format!("Writing fragment {} failed: {}", idx, e))?;
+                    if fs::rename(&tmp_seg, &seg_path_write).is_err() {
+                        if let Err(e) = fs::copy(&tmp_seg, &seg_path_write) {
+                            let _ = fs::remove_file(&tmp_seg);
+                            return Err(format!("Saving fragment {} failed: {}", idx, e));
+                        }
+                        let _ = fs::remove_file(&tmp_seg);
+                    }
+                    Ok(())
+                });
+            }
+            while let Some(res) = active_writes.join_next().await {
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        active_writes.abort_all();
+                        return Err(e);
+                    }
+                    Err(e) => {
+                        active_writes.abort_all();
+                        return Err(format!("Fragment write task failed: {}", e));
+                    }
+                }
+            }
+            Ok(())
+        });
+
         let mut join_set = JoinSet::new();
 
         for worker_id in 0..worker_count {
@@ -1295,7 +1367,7 @@ impl HlsDownloader {
             let pool = self.pool.clone();
             let global_sem = self.global_seg_sem.clone();
             let browser_sem = self.browser_fallback_sem.clone();
-            let dw_sem = self.disk_write_sem.clone();
+            let write_tx_w = write_tx.clone();
             let referer_str = referer.map(|s| s.to_string());
             let browser_for_seg = browser_ctx.clone();
             let use_browser = use_browser_segments.clone();
@@ -1392,9 +1464,10 @@ impl HlsDownloader {
                                 + fastrand::u64(50..250),
                         );
 
-                        // Shift across independent client pool slots on each retry so a
-                        // degraded or bandwidth-shaped TCP connection is avoided immediately.
-                        let slot_idx = idx
+                        // Pin each worker to its own dedicated client pool slot on attempt 1
+                        // (eliminating cross-worker HTTP/2 TCP head-of-line collisions), and
+                        // shift to a fresh slot on retries to escape throttled sockets immediately.
+                        let slot_idx = ep_slot_offset
                             .wrapping_add(worker_id)
                             .wrapping_add(attempt - 1);
 
@@ -1687,26 +1760,16 @@ impl HlsDownloader {
 
                     let byte_len = payload.len() as u64;
                     let seg_path_write = seg_path.clone();
-                    let _disk_permit = dw_sem
-                        .acquire()
-                        .await
-                        .map_err(|_| "Disk write semaphore closed".to_string())?;
-                    tokio::task::spawn_blocking(move || -> Result<(), String> {
-                        let tmp_seg = seg_path_write.with_extension("ts.tmp");
-                        fs::write(&tmp_seg, &payload)
-                            .map_err(|e| format!("Writing fragment {} failed: {}", idx, e))?;
-                        if fs::rename(&tmp_seg, &seg_path_write).is_err() {
-                            if let Err(e) = fs::copy(&tmp_seg, &seg_path_write) {
-                                let _ = fs::remove_file(&tmp_seg);
-                                return Err(format!("Saving fragment {} failed: {}", idx, e));
+                    tokio::select! {
+                        send_res = write_tx_w.send((idx, seg_path_write, payload)) => {
+                            if send_res.is_err() {
+                                return Err(format!("Fragment {} disk writer stopped unexpectedly", idx));
                             }
-                            let _ = fs::remove_file(&tmp_seg);
                         }
-                        Ok(())
-                    })
-                    .await
-                    .map_err(|e| format!("Fragment {} write task failed: {}", idx, e))??;
-                    drop(_disk_permit);
+                        _ = wait_for_stop(&stop, Some(&p_notify)) => {
+                            return Err("Cancelled by user".to_string());
+                        }
+                    }
 
                     pool.record_bytes(byte_len);
                     let total_bytes = total_acc.fetch_add(byte_len, Ordering::Relaxed) + byte_len;
@@ -1840,11 +1903,15 @@ impl HlsDownloader {
             });
         }
 
+        // Drop our sender handle so `writer_task` exits once all worker senders drop.
+        drop(write_tx);
+
         // Wait for all remaining fragments; abort all tasks immediately on
         // stop_signal or first permanent failure.
         loop {
             if stop_signal.load(Ordering::Relaxed) {
                 join_set.abort_all();
+                writer_task.abort();
                 while join_set.join_next().await.is_some() {}
                 return Err("Cancelled by user".to_string());
             }
@@ -1854,11 +1921,13 @@ impl HlsDownloader {
                         Some(Ok(Ok(()))) => {}
                         Some(Ok(Err(e))) => {
                             join_set.abort_all();
+                            writer_task.abort();
                             while join_set.join_next().await.is_some() {}
                             return Err(e);
                         }
                         Some(Err(e)) => {
                             join_set.abort_all();
+                            writer_task.abort();
                             while join_set.join_next().await.is_some() {}
                             return Err(format!("Task error: {}", e));
                         }
@@ -1867,10 +1936,19 @@ impl HlsDownloader {
                 }
                 _ = wait_for_stop(&stop_signal, Some(&pause_notify)) => {
                     join_set.abort_all();
+                    writer_task.abort();
                     while join_set.join_next().await.is_some() {}
                     return Err("Cancelled by user".to_string());
                 }
             }
+        }
+
+        // Ensure every buffered fragment has been written and renamed on disk
+        // before signalling completion or starting remuxing.
+        match writer_task.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(e),
+            Err(e) => return Err(format!("Disk writer task failed: {}", e)),
         }
 
         self.pool.on_episode_finish();
@@ -2540,6 +2618,9 @@ mod tests {
 
     type Aes128CbcEnc = cbc::Encryptor<Aes128>;
 
+    // Serialize download tests because one test overrides the process-wide cache dir.
+    static TEST_CACHE_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[test]
     fn test_parse_attributes() {
         let attrs =
@@ -2616,6 +2697,7 @@ seg2.ts
 
     #[tokio::test]
     async fn test_download_encrypted_stream_local_server() {
+        let _cache_env_guard = TEST_CACHE_ENV_LOCK.lock().await;
         use axum::{routing::get, Router};
         use cbc::cipher::{BlockEncryptMut, KeyIvInit};
 
@@ -2700,6 +2782,7 @@ seg2.ts
 
     #[tokio::test]
     async fn test_pause_resume_preserves_fragments_even_with_replace_existing() {
+        let _cache_env_guard = TEST_CACHE_ENV_LOCK.lock().await;
         use axum::{routing::get, Router};
         use cbc::cipher::{BlockEncryptMut, KeyIvInit};
 
@@ -2826,6 +2909,7 @@ seg2.ts
 
     #[tokio::test]
     async fn test_stop_signal_aborts_slow_playlist_fetch_immediately() {
+        let _cache_env_guard = TEST_CACHE_ENV_LOCK.lock().await;
         use axum::{routing::get, Router};
 
         let app = Router::new().route(
@@ -2881,6 +2965,7 @@ seg2.ts
 
     #[tokio::test]
     async fn test_corrupt_encrypted_segment_retries_and_succeeds() {
+        let _cache_env_guard = TEST_CACHE_ENV_LOCK.lock().await;
         use axum::{routing::get, Router};
         use cbc::cipher::{BlockEncryptMut, KeyIvInit};
 
@@ -2950,6 +3035,7 @@ seg2.ts
     #[tokio::test]
     #[ignore]
     async fn test_download_live_stream() {
+        let _cache_env_guard = TEST_CACHE_ENV_LOCK.lock().await;
         let downloader = HlsDownloader::new(None);
         let stop_signal = Arc::new(AtomicBool::new(false));
         let pause_signal = Arc::new(AtomicBool::new(false));
@@ -3001,6 +3087,7 @@ seg2.ts
 
     #[tokio::test]
     async fn test_download_sends_origin_and_referer_headers() {
+        let _cache_env_guard = TEST_CACHE_ENV_LOCK.lock().await;
         use axum::http::{HeaderMap, StatusCode};
         use axum::{routing::get, Router};
 

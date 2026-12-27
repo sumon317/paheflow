@@ -45,15 +45,25 @@ impl SmartDnsResolver {
 
     fn order_addrs(&self, ips: &[IpAddr]) -> Vec<SocketAddr> {
         let mut rotated = ips.to_vec();
-        let ipv4_count = rotated.iter().take_while(|ip| ip.is_ipv4()).count();
-        if ipv4_count > 1 {
-            let shift = self.rotation.fetch_add(1, Ordering::Relaxed) % ipv4_count;
-            rotated[..ipv4_count].rotate_left(shift);
-        } else if ipv4_count == 0 && rotated.len() > 1 {
-            let shift = self.rotation.fetch_add(1, Ordering::Relaxed) % rotated.len();
-            rotated.rotate_left(shift);
+        if let Some(first) = rotated.first() {
+            // Rotate within the leading address family (preserving OS RFC 6724
+            // preference: native IPv6 on IPv6-first networks like Jio 5G, or
+            // IPv4 on IPv4-first networks) while keeping the secondary family
+            // intact as automatic connect fallback.
+            let first_is_v6 = first.is_ipv6();
+            let lead_count = rotated
+                .iter()
+                .take_while(|ip| ip.is_ipv6() == first_is_v6)
+                .count();
+            if lead_count > 1 {
+                let shift = self.rotation.fetch_add(1, Ordering::Relaxed) % lead_count;
+                rotated[..lead_count].rotate_left(shift);
+            }
         }
-        rotated.into_iter().map(|ip| SocketAddr::new(ip, 0)).collect()
+        rotated
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, 0))
+            .collect()
     }
 
     fn get_cached(&self, lower: &str) -> Option<Vec<SocketAddr>> {
@@ -81,14 +91,14 @@ impl SmartDnsResolver {
 }
 
 fn filter_ips(ips: impl IntoIterator<Item = IpAddr>, is_localhost: bool) -> Vec<IpAddr> {
-    let mut out: Vec<IpAddr> = ips
-        .into_iter()
+    // Preserve the OS / RFC 6724 address order so IPv6-native networks (e.g. Jio 5G)
+    // connect over native IPv6 instead of being forced through congested NAT64/464XLAT
+    // IPv4 gateways, while still keeping secondary-family addresses as fallback.
+    let mut seen = std::collections::HashSet::new();
+    ips.into_iter()
         .filter(|ip| is_localhost || (!ip.is_loopback() && !ip.is_unspecified()))
-        .collect();
-    // Prefer IPv4 ahead of IPv6 so CDN connections avoid degraded/high-RTT IPv6 routes.
-    out.sort_by_key(|ip| ip.is_ipv6());
-    out.dedup();
-    out
+        .filter(|ip| seen.insert(*ip))
+        .collect()
 }
 
 fn anycast_fallback(lower: &str) -> Option<Vec<SocketAddr>> {
@@ -194,9 +204,14 @@ impl Resolve for SmartDnsResolver {
                 }
             }
 
-            // 3. Query Cloudflare DoH (1.1.1.1) directly by IP
-            let cf_url = format!("https://1.1.1.1/dns-query?name={}&type=A", lower);
-            let cf_ips = query_doh_ips(&resolver.doh_client, &cf_url, true, is_localhost).await;
+            // 3. Query Cloudflare DoH (1.1.1.1) for both A and AAAA records concurrently
+            let cf_a_url = format!("https://1.1.1.1/dns-query?name={}&type=A", lower);
+            let cf_aaaa_url = format!("https://1.1.1.1/dns-query?name={}&type=AAAA", lower);
+            let (cf_a, cf_aaaa) = tokio::join!(
+                query_doh_ips(&resolver.doh_client, &cf_a_url, true, is_localhost),
+                query_doh_ips(&resolver.doh_client, &cf_aaaa_url, true, is_localhost),
+            );
+            let cf_ips = filter_ips(cf_a.into_iter().chain(cf_aaaa), is_localhost);
             if !cf_ips.is_empty() {
                 resolver.put_cached(lower, cf_ips.clone());
                 let addrs = resolver.order_addrs(&cf_ips);
@@ -204,9 +219,14 @@ impl Resolve for SmartDnsResolver {
                 return Ok(iter);
             }
 
-            // 4. Query Google DoH (8.8.8.8) directly by IP
-            let gg_url = format!("https://8.8.8.8/resolve?name={}&type=A", lower);
-            let gg_ips = query_doh_ips(&resolver.doh_client, &gg_url, false, is_localhost).await;
+            // 4. Query Google DoH (8.8.8.8) for both A and AAAA records concurrently
+            let gg_a_url = format!("https://8.8.8.8/resolve?name={}&type=A", lower);
+            let gg_aaaa_url = format!("https://8.8.8.8/resolve?name={}&type=AAAA", lower);
+            let (gg_a, gg_aaaa) = tokio::join!(
+                query_doh_ips(&resolver.doh_client, &gg_a_url, false, is_localhost),
+                query_doh_ips(&resolver.doh_client, &gg_aaaa_url, false, is_localhost),
+            );
+            let gg_ips = filter_ips(gg_a.into_iter().chain(gg_aaaa), is_localhost);
             if !gg_ips.is_empty() {
                 resolver.put_cached(lower, gg_ips.clone());
                 let addrs = resolver.order_addrs(&gg_ips);
@@ -270,6 +290,29 @@ mod tests {
 
         resolver.clear_cache();
         assert!(resolver.get_cached("vault.owocdn.top").is_none());
+    }
+
+    #[test]
+    fn order_addrs_preserves_ipv6_first_when_os_prefers_ipv6() {
+        let resolver = SmartDnsResolver::new();
+        let raw: Vec<IpAddr> = vec![
+            "2606:4700:3030::6815:4f6b".parse().unwrap(),
+            "2606:4700:3030::ac43:9117".parse().unwrap(),
+            "172.67.145.23".parse().unwrap(),
+        ];
+        let filtered = filter_ips(raw, false);
+        assert!(filtered[0].is_ipv6());
+        assert!(filtered[1].is_ipv6());
+        assert!(filtered[2].is_ipv4());
+
+        resolver.put_cached("vault.owocdn.top".to_string(), filtered);
+        let first = resolver.get_cached("vault.owocdn.top").unwrap();
+        let second = resolver.get_cached("vault.owocdn.top").unwrap();
+        assert_eq!(first[0].ip().to_string(), "2606:4700:3030::6815:4f6b");
+        assert_eq!(second[0].ip().to_string(), "2606:4700:3030::ac43:9117");
+        // IPv4 remains as fallback after IPv6
+        assert!(first[2].ip().is_ipv4());
+        assert!(second[2].ip().is_ipv4());
     }
 
     #[test]
