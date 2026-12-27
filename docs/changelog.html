@@ -61,6 +61,19 @@
 
         <div class="faq-list">
           <details class="faq-item" open>
+            <summary>v2.1.4 &mdash; pre-release: DNS and download performance fixes</summary>
+            <p>
+              Pre-release build. Install it for early access and report anything odd on
+              <a href="https://github.com/sumon317/paheflow/issues" target="_blank" rel="noopener noreferrer">GitHub</a>.
+            </p>
+            <ul>
+              <li>DNS resolution preserves the operating system’s address order and queries A and AAAA records concurrently.</li>
+              <li>Android downloads reuse a shared HTTP client and use larger HLS and browser-fallback pools.</li>
+              <li>HLS fragment writes use a bounded background queue so network workers can continue fetching while disk writes complete.</li>
+            </ul>
+          </details>
+
+          <details class="faq-item">
             <summary>v2.1.3 &mdash; beta: Cloudflare and download performance fixes</summary>
             <p>
               Pre-release build. Install it for early access and report anything odd on
